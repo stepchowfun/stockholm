@@ -706,7 +706,7 @@ fn simulate_market_maker_day(
         }
         sell_orders.retain(|order| order.remaining_shares > 0.0_f64);
 
-        // Liquidate at the rounded close with any volume left by resting orders.
+        // Use leftover bar volume to fill unreserved shares at the close rounded up to cents.
         if bar.liquidate {
             let snapshot = market_maker_snapshot(bar.close, 0.0_f64, available_shares);
             if let Some(sell) = strategy.orders(&snapshot, true).sell {
@@ -796,7 +796,7 @@ fn expire_market_maker_orders(
         .extract_if(.., |order| should_cancel(Side::Sell, order))
         .map(|order| order.remaining_shares);
 
-    // Sum liquidation refunds before crediting balances to preserve historical rounding.
+    // Sum liquidation refunds first to preserve the simulator's floating-point addition order.
     if liquidating {
         *available_cash += cash_refunds.sum::<f64>();
         *available_shares += share_refunds.sum::<f64>();
@@ -1615,7 +1615,8 @@ mod tests {
         let mut args = market_maker_args(1_000.0, 3_600, 14_400);
         args.bar_volume_limit = 3.0_f64;
 
-        // The age-59 sell uses the first bar's volume. The released lot sells for $80.01 next.
+        // The older sell expires before fills on the first liquidation bar.
+        // The younger sell uses that bar's volume, so the released shares sell for $80.01 next.
         let result = market_maker(&files, &args).unwrap();
         assert!((result.final_value - 946.0_f64).abs() < 1e-9_f64);
     }

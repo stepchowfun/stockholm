@@ -11,7 +11,7 @@ pub const LIQUIDATION_END_TIME: Time = match Time::from_hms(20, 5, 0) {
     Err(_) => panic!("The liquidation end time must be valid."),
 };
 
-// This preset retains the existing prices and order lifetimes used by the live bot.
+// These are the default price offsets and normal order lifetimes for live trading.
 pub const LIVE_CONFIG: Config = Config::new(
     1.0_f64,
     0.5_f64,
@@ -48,7 +48,7 @@ pub struct Placements {
     pub sell: Option<Order>,
 }
 
-// These settings control pricing and expiration independently of order execution.
+// Both runners configure price offsets and normal order lifetimes.
 #[derive(Clone, Copy)]
 pub struct Config {
     discount_percent: f64,
@@ -86,7 +86,7 @@ impl Config {
                 (price > 0.0_f64 && shares >= 1.0_f64).then_some(Order { price, shares })
             });
 
-        // Round sell limits up to cents and drop the markup during liquidation.
+        // Round sell limits up to cents in all sessions and skip the markup during liquidation.
         let offer = snapshot
             .ask_price
             .zip(snapshot.sellable_shares)
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn expire_orders_at_the_lifetime_boundary() {
-        // Apply the inclusive expiry boundary to each side in both runners.
+        // Check cancellation immediately before and at each side's configured lifetime.
         let buy_ttl = Duration::seconds(5);
         let sell_ttl = Duration::seconds(120);
         let replay = Config::new(1.0_f64, 0.5_f64, buy_ttl, sell_ttl);
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn expire_liquidation_sells_at_one_minute() {
-        // Liquidation overrides the normal lifetimes in both runners.
+        // Check that liquidation overrides the configured buy and sell lifetimes.
         let replay = Config::new(0.25_f64, 0.25_f64, Duration::HOUR, Duration::hours(4));
         for config in [&LIVE_CONFIG, &replay] {
             assert!(config.should_cancel(Side::Buy, Duration::ZERO, true));
