@@ -17,9 +17,6 @@ pub const LIVE_CONFIG: Config = Config {
     markup_percent: 0.5_f64,
     buy_ttl: Duration::seconds(5),
     sell_ttl: Duration::seconds(120),
-    expiry: Expiry::AtLifetime {
-        liquidation_sell_ttl: Duration::minutes(1),
-    },
     round_to_cents: true,
 };
 
@@ -52,13 +49,6 @@ pub struct Placements {
     pub sell: Option<Order>,
 }
 
-// These presets pair each expiry boundary with its liquidation rules.
-#[derive(Clone, Copy)]
-enum Expiry {
-    AtLifetime { liquidation_sell_ttl: Duration },
-    AfterLifetime,
-}
-
 // These settings control pricing and expiration independently of order execution.
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -66,12 +56,11 @@ pub struct Config {
     markup_percent: f64,
     buy_ttl: Duration,
     sell_ttl: Duration,
-    expiry: Expiry,
     round_to_cents: bool,
 }
 
 impl Config {
-    // Supply the historical pricing and expiry conventions for one backtest candidate.
+    // Use unrounded prices and the candidate's order lifetimes in replay.
     pub fn backtest(
         discount_percent: f64,
         markup_percent: f64,
@@ -83,7 +72,6 @@ impl Config {
             markup_percent,
             buy_ttl,
             sell_ttl,
-            expiry: Expiry::AfterLifetime,
             round_to_cents: false,
         }
     }
@@ -129,26 +117,14 @@ impl Config {
 
     // Decide whether a working order is eligible for cancellation.
     pub fn should_cancel(&self, side: Side, age: Duration, liquidating: bool) -> bool {
-        // Select the normal lifetime for this side before applying any liquidation rules.
-        let lifetime = match side {
-            Side::Buy => self.buy_ttl,
-            Side::Sell => self.sell_ttl,
+        // During liquidation, buys expire immediately and sells expire at one minute of age.
+        let lifetime = match (liquidating, side) {
+            (true, Side::Buy) => Duration::ZERO,
+            (true, Side::Sell) => Duration::MINUTE,
+            (false, Side::Buy) => self.buy_ttl,
+            (false, Side::Sell) => self.sell_ttl,
         };
-
-        // The at-lifetime preset gives liquidation sells a separate lifetime.
-        match self.expiry {
-            Expiry::AfterLifetime => liquidating || age > lifetime,
-            Expiry::AtLifetime {
-                liquidation_sell_ttl,
-            } => {
-                let lifetime = match (liquidating, side) {
-                    (true, Side::Buy) => Duration::ZERO,
-                    (true, Side::Sell) => liquidation_sell_ttl,
-                    (false, _) => lifetime,
-                };
-                age >= lifetime
-            }
-        }
+        age >= lifetime
     }
 }
 
@@ -169,29 +145,27 @@ mod tests {
     use time::Duration;
 
     #[test]
-    fn preserve_expiry_at_the_lifetime_boundary() {
-        // Apply the existing live and replay boundaries to the same order lifetimes.
+    fn expire_orders_at_the_lifetime_boundary() {
+        // Apply the inclusive expiry boundary to each side in both runners.
         let buy_ttl = Duration::seconds(5);
         let sell_ttl = Duration::seconds(120);
         let replay = Config::backtest(1.0_f64, 0.5_f64, buy_ttl, sell_ttl);
-        for (side, ttl) in [(Side::Buy, buy_ttl), (Side::Sell, sell_ttl)] {
-            assert!(!LIVE_CONFIG.should_cancel(side, ttl - Duration::NANOSECOND, false));
-            assert!(LIVE_CONFIG.should_cancel(side, ttl, false));
-            assert!(!replay.should_cancel(side, ttl, false));
-            assert!(replay.should_cancel(side, ttl + Duration::SECOND, false));
+        for config in [&LIVE_CONFIG, &replay] {
+            for (side, ttl) in [(Side::Buy, buy_ttl), (Side::Sell, sell_ttl)] {
+                assert!(!config.should_cancel(side, ttl - Duration::NANOSECOND, false));
+                assert!(config.should_cancel(side, ttl, false));
+            }
         }
     }
 
     #[test]
-    fn preserve_liquidation_cancellation_rules() {
-        // The live preset requests immediate buy cancellation and gives sells one minute.
-        assert!(LIVE_CONFIG.should_cancel(Side::Buy, Duration::ZERO, true));
-        assert!(!LIVE_CONFIG.should_cancel(Side::Sell, Duration::seconds(59), true));
-        assert!(LIVE_CONFIG.should_cancel(Side::Sell, Duration::MINUTE, true));
-
-        // The replay preset requests cancellation on both sides during liquidation.
+    fn expire_liquidation_sells_at_one_minute() {
+        // Liquidation overrides the normal lifetimes in both runners.
         let replay = Config::backtest(0.25_f64, 0.25_f64, Duration::HOUR, Duration::hours(4));
-        assert!(replay.should_cancel(Side::Buy, Duration::ZERO, true));
-        assert!(replay.should_cancel(Side::Sell, Duration::ZERO, true));
+        for config in [&LIVE_CONFIG, &replay] {
+            assert!(config.should_cancel(Side::Buy, Duration::ZERO, true));
+            assert!(!config.should_cancel(Side::Sell, Duration::seconds(59), true));
+            assert!(config.should_cancel(Side::Sell, Duration::MINUTE, true));
+        }
     }
 }

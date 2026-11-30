@@ -673,18 +673,6 @@ fn simulate_market_maker_day(
             &mut sell_orders,
         );
 
-        // Simulate immediate liquidation at the close with the existing bar-volume cap.
-        if bar.liquidate {
-            let snapshot = market_maker_snapshot(bar.close, 0.0_f64, available_shares);
-            if let Some(sell) = strategy.orders(&snapshot, true).sell {
-                let filled_shares = sell.shares.min(config.bar_volume_limit);
-                available_cash += filled_shares * sell.price;
-                available_shares -= filled_shares;
-                logger.liquidation(bar.timestamp, filled_shares, sell.price);
-            }
-            continue;
-        }
-
         // Share one fill budget across every order eligible during this bar.
         let mut remaining_bar_volume = config.bar_volume_limit;
 
@@ -717,6 +705,18 @@ fn simulate_market_maker_day(
             }
         }
         sell_orders.retain(|order| order.remaining_shares > 0.0_f64);
+
+        // Liquidate unreserved shares at the close with any volume left by resting orders.
+        if bar.liquidate {
+            let snapshot = market_maker_snapshot(bar.close, 0.0_f64, available_shares);
+            if let Some(sell) = strategy.orders(&snapshot, true).sell {
+                let filled_shares = sell.shares.min(remaining_bar_volume);
+                available_cash += filled_shares * sell.price;
+                available_shares -= filled_shares;
+                logger.liquidation(bar.timestamp, filled_shares, sell.price);
+            }
+            continue;
+        }
 
         // Size new buys using only cash above the configured floor.
         let reserved_cash = buy_orders
@@ -1583,13 +1583,13 @@ mod tests {
     }
 
     #[test]
-    fn refund_expired_market_maker_orders() {
-        // Confirm canceling an expired buy restores its reserved cash.
+    fn expire_market_maker_buy_before_fill_at_its_lifetime() {
+        // The second bar crosses the buy limit exactly when the reservation must be refunded.
         let files = vec![(
             PathBuf::from("prices.csv"),
-            "date,low,high,close\n36000,100,100,100\n36001,200,200,200\n".to_string(),
+            "date,low,high,close\n36000,100,100,100\n36001,99,200,200\n".to_string(),
         )];
-        let args = market_maker_args(1_000.0, 0, 14_400);
+        let args = market_maker_args(1_000.0, 1, 14_400);
 
         let result = market_maker(&files, &args).unwrap();
         assert!((result.final_value - 1_000.0).abs() < f64::EPSILON);
@@ -1598,53 +1598,26 @@ mod tests {
 
     #[test]
     fn liquidate_market_maker_inventory() {
-        // Confirm the liquidation window cancels orders and sells every held share at the close.
-        let bars = vec![
-            Bar {
-                timestamp: 1_000,
-                open: 100.0,
-                low: 100.0,
-                high: 100.0,
-                close: 100.0,
-                liquidate: false,
-            },
-            Bar {
-                timestamp: 1_001,
-                open: 100.0,
-                low: 99.0,
-                high: 100.0,
-                close: 100.0,
-                liquidate: false,
-            },
-            Bar {
-                timestamp: 1_002,
-                open: 90.0,
-                low: 90.0,
-                high: 90.0,
-                close: 90.0,
-                liquidate: true,
-            },
-        ];
-        let config = MarketMakerConfig {
-            initial_cash: 1_000.0,
-            bar_volume_limit: 1_000.0,
-            buy_ttl: 3_600,
-            sell_ttl: 14_400,
-            discount_percent: 1.0,
-            markup_percent: 1.0,
-            bet_size: 100.0,
-        };
+        // Fill two three-share lots before liquidation and place their sells one second apart.
+        let files = vec![(
+            PathBuf::from("prices.csv"),
+            concat!(
+                "date,low,high,close\n",
+                "1786391039,100,100,100\n",
+                "1786391040,99,100,100\n",
+                "1786391041,99,100,99\n",
+                "1786391100,90,102,90\n",
+                "1786391101,80,80,80\n",
+                "1786391102,120,120,120\n",
+            )
+            .to_string(),
+        )];
+        let mut args = market_maker_args(1_000.0, 3_600, 14_400);
+        args.bar_volume_limit = 3.0_f64;
 
-        let result = simulate_market_maker(
-            &[Day {
-                filename: "prices.csv".to_string(),
-                bars,
-            }],
-            config,
-            false,
-        )
-        .unwrap();
-        assert!((result.final_value - 910.0).abs() < f64::EPSILON);
+        // The age-59 sell uses the first bar's volume. The age-60 sell releases its lot for $80.
+        let result = market_maker(&files, &args).unwrap();
+        assert!((result.final_value - 945.97_f64).abs() < 1e-9_f64);
     }
 
     #[test]
