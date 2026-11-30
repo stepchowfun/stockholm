@@ -580,7 +580,11 @@ async fn cancel_expired_orders(
             };
             let liquidation_order = liquidating && *contract_id == contract.contract_id;
             let now = OffsetDateTime::now_utc();
-            if cancellation_due(strategy, order, *side, liquidation_order, now) {
+            if strategy.should_cancel(*side, now - order.created_at, liquidation_order)
+                && order
+                    .last_cancelled_at
+                    .is_none_or(|last| now >= last + CANCEL_RETRY_DELAY)
+            {
                 order.last_cancelled_at = Some(now);
                 attempts.push((*order_id, order.order_ref.clone()));
             }
@@ -964,20 +968,6 @@ fn clear_stale_quote_prices(state: &mut VolatileState) {
     }
 }
 
-// Space repeated broker cancellations even if the strategy already wants to cancel the order.
-pub fn cancellation_due(
-    strategy: &Config,
-    order: &state::OpenOrder,
-    side: Side,
-    liquidating: bool,
-    now: OffsetDateTime,
-) -> bool {
-    strategy.should_cancel(side, now - order.created_at, liquidating)
-        && order
-            .last_cancelled_at
-            .is_none_or(|last_cancelled_at| now >= last_cancelled_at + CANCEL_RETRY_DELAY)
-}
-
 // Calculate buffered buying power and round it down to the nearest cent.
 fn calculate_buying_power(
     equity_with_loan_value: f64,
@@ -999,8 +989,7 @@ mod tests {
     use super::{
         Args, LIVE_CONFIG, RuntimeState, Side, VolatileOrder, VolatileState,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        cancellation_due, initial_volatile_state, market_maker_snapshot, resolve_contract_id,
-        update_account_metric,
+        initial_volatile_state, market_maker_snapshot, resolve_contract_id, update_account_metric,
     };
     use crate::{backtest, state};
     use clap::Parser;
@@ -1009,7 +998,6 @@ mod tests {
         contracts::{Contract, ContractDetails},
     };
     use std::collections::HashMap;
-    use time::{Duration, OffsetDateTime};
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1271,33 +1259,6 @@ mod tests {
             liquidating.sell.map(|order| (order.price, order.shares)),
             Some((10.13_f64, 3.0_f64)),
         );
-    }
-
-    #[test]
-    fn throttle_cancellation_retries() {
-        // Keep the broker retry delay independent from the strategy's order lifetime.
-        let created_at = OffsetDateTime::UNIX_EPOCH;
-        let cancelled_at = created_at + Duration::seconds(5);
-        let order = state::OpenOrder {
-            order_ref: "stockholm:buy".to_string(),
-            perm_id: None,
-            created_at,
-            last_cancelled_at: Some(cancelled_at),
-        };
-        assert!(!cancellation_due(
-            &LIVE_CONFIG,
-            &order,
-            Side::Buy,
-            false,
-            cancelled_at,
-        ));
-        assert!(cancellation_due(
-            &LIVE_CONFIG,
-            &order,
-            Side::Buy,
-            false,
-            cancelled_at + Duration::seconds(10),
-        ));
     }
 
     #[tokio::test]

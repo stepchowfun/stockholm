@@ -1266,9 +1266,7 @@ mod tests {
         is_unreliable_early_data, market_maker, market_maker_grid, model_order_scale, parse_days,
         reconcile_model_sell_orders, simulate_market_maker,
     };
-    use crate::{
-        Cli, Subcommand, infer::OutcomeProbabilities, market_maker::LIVE_CONFIG, run, state,
-    };
+    use crate::{Cli, Subcommand, infer::OutcomeProbabilities, market_maker::LIVE_CONFIG};
     use clap::Parser;
     use std::path::PathBuf;
     use time::{Duration, OffsetDateTime};
@@ -1496,21 +1494,15 @@ mod tests {
     }
 
     #[test]
-    fn match_live_cancellations_with_equivalent_order_ages() {
-        // Give each runner an equally old order without a pending cancellation request.
-        let live_order = state::OpenOrder {
-            order_ref: "stockholm:parity".to_string(),
-            perm_id: None,
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            last_cancelled_at: None,
-        };
+    fn replay_matches_shared_cancellation_policy() {
+        // Give each side the same placement timestamp.
         let replay_order = || LimitOrder {
             placed_timestamp: 0,
             price: 10.0_f64,
             remaining_shares: 1.0_f64,
         };
 
-        // Compare both adapters immediately before and at their configured expiry boundaries.
+        // Compare replay with the shared policy around its expiry boundaries.
         let checkpoints = [(4, false), (5, false), (120, false), (59, true), (60, true)];
         for (seconds, liquidating) in checkpoints {
             let mut buy_orders = vec![replay_order()];
@@ -1526,11 +1518,11 @@ mod tests {
                 &mut buy_orders,
                 &mut sell_orders,
             );
-            let now = live_order.created_at + Duration::seconds(seconds);
+            let age = Duration::seconds(seconds);
             for (side, orders) in [(Side::Buy, buy_orders), (Side::Sell, sell_orders)] {
                 assert_eq!(
                     orders.is_empty(),
-                    run::cancellation_due(&LIVE_CONFIG, &live_order, side, liquidating, now),
+                    LIVE_CONFIG.should_cancel(side, age, liquidating),
                 );
             }
         }
