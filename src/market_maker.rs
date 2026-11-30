@@ -96,7 +96,7 @@ impl Config {
                 } else {
                     ask * (1.0_f64 + self.markup_percent / 100.0_f64)
                 };
-                let price = (price * 100.0_f64).ceil() / 100.0_f64;
+                let price = round_up_to_cent(price);
                 (price > 0.0_f64 && shares > 0.0_f64).then_some(Order { price, shares })
             });
 
@@ -125,6 +125,11 @@ pub fn is_liquidating(now: OffsetDateTime) -> bool {
 // Floor dollar amounts to the cent boundary used for buying power and buy limits.
 pub fn round_down_to_cent(price: f64) -> f64 {
     (price * 100.0_f64).floor() / 100.0_f64
+}
+
+// Round sell limits up to a cent boundary.
+fn round_up_to_cent(price: f64) -> f64 {
+    (price * 100.0_f64).ceil() / 100.0_f64
 }
 
 #[cfg(test)]
