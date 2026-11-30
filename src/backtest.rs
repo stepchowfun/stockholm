@@ -611,7 +611,7 @@ fn simulate_market_maker(
     log_orders: bool,
 ) -> Result<MarketMakerResult, Box<dyn Error>> {
     // Use the same strategy settings for every day in this simulation.
-    let strategy = Config::backtest(
+    let strategy = Config::new(
         config.discount_percent,
         config.markup_percent,
         Duration::seconds(i64::try_from(config.buy_ttl)?),
@@ -706,7 +706,7 @@ fn simulate_market_maker_day(
         }
         sell_orders.retain(|order| order.remaining_shares > 0.0_f64);
 
-        // Liquidate unreserved shares at the close with any volume left by resting orders.
+        // Liquidate at the rounded close with any volume left by resting orders.
         if bar.liquidate {
             let snapshot = market_maker_snapshot(bar.close, 0.0_f64, available_shares);
             if let Some(sell) = strategy.orders(&snapshot, true).sell {
@@ -1464,22 +1464,22 @@ mod tests {
     }
 
     #[test]
-    fn fill_market_maker_orders() {
-        // Confirm discounted buys and marked-up sells reserve and return resources.
+    fn fill_market_maker_orders_at_cent_limits() {
+        // Use fractional-cent inputs to exercise rounding on both sides of a trade.
         let files = vec![(
             PathBuf::from("prices.csv"),
             concat!(
                 "date,low,high,close\n",
-                "36000,100,100,100\n",
-                "36001,99,100,100\n",
-                "36002,100,101,100\n",
+                "36000,100.005,100.005,100.005\n",
+                "36001,99,100.005,100.005\n",
+                "36002,100,101.01,100\n",
             )
             .to_string(),
         )];
         let args = market_maker_args(1_000.0, 3_600, 14_400);
 
         let result = market_maker(&files, &args).unwrap();
-        assert!((result.final_value - 1_020.0).abs() < f64::EPSILON);
+        assert!((result.final_value - 1_020.10_f64).abs() < 1e-9_f64);
         assert_eq!(result.annualized_sharpe, None);
     }
 
@@ -1607,7 +1607,7 @@ mod tests {
                 "1786391040,99,100,100\n",
                 "1786391041,99,100,99\n",
                 "1786391100,90,102,90\n",
-                "1786391101,80,80,80\n",
+                "1786391101,80.001,80.001,80.001\n",
                 "1786391102,120,120,120\n",
             )
             .to_string(),
@@ -1615,9 +1615,9 @@ mod tests {
         let mut args = market_maker_args(1_000.0, 3_600, 14_400);
         args.bar_volume_limit = 3.0_f64;
 
-        // The age-59 sell uses the first bar's volume. The age-60 sell releases its lot for $80.
+        // The age-59 sell uses the first bar's volume. The released lot sells for $80.01 next.
         let result = market_maker(&files, &args).unwrap();
-        assert!((result.final_value - 945.97_f64).abs() < 1e-9_f64);
+        assert!((result.final_value - 946.0_f64).abs() < 1e-9_f64);
     }
 
     #[test]

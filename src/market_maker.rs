@@ -12,13 +12,12 @@ pub const LIQUIDATION_END_TIME: Time = match Time::from_hms(20, 5, 0) {
 };
 
 // This preset retains the existing prices and order lifetimes used by the live bot.
-pub const LIVE_CONFIG: Config = Config {
-    discount_percent: 1.0_f64,
-    markup_percent: 0.5_f64,
-    buy_ttl: Duration::seconds(5),
-    sell_ttl: Duration::seconds(120),
-    round_to_cents: true,
-};
+pub const LIVE_CONFIG: Config = Config::new(
+    1.0_f64,
+    0.5_f64,
+    Duration::seconds(5),
+    Duration::seconds(120),
+);
 
 // These directions identify which resources a working order reserves.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -56,12 +55,11 @@ pub struct Config {
     markup_percent: f64,
     buy_ttl: Duration,
     sell_ttl: Duration,
-    round_to_cents: bool,
 }
 
 impl Config {
-    // Use unrounded prices and the candidate's order lifetimes in replay.
-    pub fn backtest(
+    // Set the price offsets and order lifetimes for one strategy instance.
+    pub const fn new(
         discount_percent: f64,
         markup_percent: f64,
         buy_ttl: Duration,
@@ -72,29 +70,23 @@ impl Config {
             markup_percent,
             buy_ttl,
             sell_ttl,
-            round_to_cents: false,
         }
     }
 
     // Price and size new orders using only the snapshot at the current decision.
     pub fn orders(&self, snapshot: &Snapshot, liquidating: bool) -> Placements {
-        // Size discounted whole-share buys outside the liquidation window.
+        // Round buy limits down to cents before sizing whole-share orders.
         let buy = snapshot
             .bid_price
             .zip(snapshot.buying_power)
             .filter(|_| !liquidating)
             .and_then(|(bid, buying_power)| {
-                let price = bid * (1.0_f64 - self.discount_percent / 100.0_f64);
-                let price = if self.round_to_cents {
-                    round_down_to_cent(price)
-                } else {
-                    price
-                };
+                let price = round_down_to_cent(bid * (1.0_f64 - self.discount_percent / 100.0_f64));
                 let shares = (buying_power / price).floor();
                 (price > 0.0_f64 && shares >= 1.0_f64).then_some(Order { price, shares })
             });
 
-        // Offer all unreserved inventory, dropping the ask markup during liquidation.
+        // Round sell limits up to cents and drop the markup during liquidation.
         let offer = snapshot
             .ask_price
             .zip(snapshot.sellable_shares)
@@ -104,11 +96,7 @@ impl Config {
                 } else {
                     ask * (1.0_f64 + self.markup_percent / 100.0_f64)
                 };
-                let price = if self.round_to_cents {
-                    (price * 100.0_f64).ceil() / 100.0_f64
-                } else {
-                    price
-                };
+                let price = (price * 100.0_f64).ceil() / 100.0_f64;
                 (price > 0.0_f64 && shares > 0.0_f64).then_some(Order { price, shares })
             });
 
@@ -149,7 +137,7 @@ mod tests {
         // Apply the inclusive expiry boundary to each side in both runners.
         let buy_ttl = Duration::seconds(5);
         let sell_ttl = Duration::seconds(120);
-        let replay = Config::backtest(1.0_f64, 0.5_f64, buy_ttl, sell_ttl);
+        let replay = Config::new(1.0_f64, 0.5_f64, buy_ttl, sell_ttl);
         for config in [&LIVE_CONFIG, &replay] {
             for (side, ttl) in [(Side::Buy, buy_ttl), (Side::Sell, sell_ttl)] {
                 assert!(!config.should_cancel(side, ttl - Duration::NANOSECOND, false));
@@ -161,7 +149,7 @@ mod tests {
     #[test]
     fn expire_liquidation_sells_at_one_minute() {
         // Liquidation overrides the normal lifetimes in both runners.
-        let replay = Config::backtest(0.25_f64, 0.25_f64, Duration::HOUR, Duration::hours(4));
+        let replay = Config::new(0.25_f64, 0.25_f64, Duration::HOUR, Duration::hours(4));
         for config in [&LIVE_CONFIG, &replay] {
             assert!(config.should_cancel(Side::Buy, Duration::ZERO, true));
             assert!(!config.should_cancel(Side::Sell, Duration::seconds(59), true));
