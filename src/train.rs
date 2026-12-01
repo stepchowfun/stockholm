@@ -16,8 +16,7 @@ use chrono::Local;
 use clap::Args as ClapArgs;
 use std::{
     error::Error,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -334,6 +333,28 @@ fn save_checkpoint(
     config: &ModelConfig,
     directory: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    // List the model directory followed by its ancestors, where an empty path refers to the
+    // working directory.
+    #[cfg(unix)]
+    let directories: Vec<&Path> = directory
+        .ancestors()
+        .map(|directory| {
+            if directory.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                directory
+            }
+        })
+        .collect();
+
+    // Count the directories that don't exist yet. Creating each one adds an entry to the directory
+    // above it.
+    #[cfg(unix)]
+    let missing = directories
+        .iter()
+        .take_while(|directory| !directory.exists())
+        .count();
+
     // Keep temporary and final files on the same filesystem so persistence stays atomic.
     fs::create_dir_all(directory)?;
     let parent = directory
@@ -357,6 +378,14 @@ fn save_checkpoint(
     persist_file(&staged_config, &directory.join("model.json"))?;
     persist_file(&staged_model, &directory.join("model.bpk"))?;
 
+    // Sync each directory that gained an entry when the model directory or its ancestors were
+    // created, so they survive a power loss. `persist_file` already synced the model directory.
+    // Windows can't open a directory with `File::open`, so this only happens on Unix.
+    #[cfg(unix)]
+    for directory in directories.iter().skip(1).take(missing) {
+        fs::File::open(directory)?.sync_all()?;
+    }
+
     Ok(())
 }
 
@@ -369,8 +398,14 @@ fn persist_file(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>>
     let mut source = fs::File::open(source)?;
     let mut temp_file = NamedTempFile::new_in(parent)?;
     io::copy(&mut source, &mut temp_file)?;
-    temp_file.flush()?;
+    temp_file.as_file().sync_all()?;
     temp_file.persist(destination)?;
+
+    // Sync the destination's directory, which the rename changed, so the rename survives a power
+    // loss before the next file is replaced. Windows can't open a directory with `File::open`, so
+    // this only happens on Unix.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
 
     Ok(())
 }
