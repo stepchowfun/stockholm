@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.52] - 2026-11-30
+
+### Changed
+
+- Update dependencies and development tooling.
+
+### Fixed
+
+- Sync the state file and model checkpoint files to disk before they replace the previous versions, and sync the directories involved, so a power loss or operating system crash can't leave them empty or partial or lose a saved open order.
+
 ## [0.2.51] - 2026-11-28
 
 ### Added
