@@ -35,4 +35,4 @@ docker container run \
   --publish 127.0.0.1:5900:5900 \
   --name "$CONTAINER_NAME" \
   --rm \
-  ghcr.io/gnzsnz/ib-gateway@sha256:8b1106efea6c27c14d1a53c881e149a124224e90b4565575334b7f305f7d35b3 # :10.45.1i
+  ghcr.io/gnzsnz/ib-gateway@sha256:3a2fe376a1bb8c77026e41246ec5655f766d58e33404a5df28ba31964198963d # :10.53.1a
