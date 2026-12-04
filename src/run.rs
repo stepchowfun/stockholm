@@ -35,7 +35,7 @@ const CANCEL_RETRY_DELAY: Duration = Duration::seconds(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 const SMART_EXCHANGE: &str = "SMART";
 
-// Orders that include the EARLY session need this server version, matching ibapi's private
+// Orders that include the EARLY session need this server version, matching ibapi's
 // `server_versions::EARLY_SESSION`.
 const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
 
@@ -369,7 +369,7 @@ async fn stream_order_updates(
     mut updates: Subscription<OrderUpdate>,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Note the start of the subscription established before the initial order reconciliation.
+    // Log the start of the stream subscribed before the initial order reconciliation.
     debug!("Streaming order updates…");
 
     // Process and log every order-related event while propagating stream failures.
@@ -459,7 +459,7 @@ async fn stream_tick_by_tick(
 
     // Update both sides atomically and propagate stream failures to the connection loop.
     while let Some(item) = quotes.next().await {
-        // Skip lost quotes rather than reconnecting, since each quote replaces both sides.
+        // Skip notices and lost quotes, since each quote replaces both sides.
         let quote = match item? {
             SubscriptionItem::Data(quote) => quote,
             SubscriptionItem::Notice(notice) => {
