@@ -2,7 +2,7 @@ use crate::{DEFAULT_SYMBOL, state};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
-    accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate, types::AccountGroup},
+    accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
@@ -204,7 +204,7 @@ async fn run_with_connection(
     // Resolve the instrument on the first connection and retain its ID across reconnects.
     if contract.contract_id == 0_i32 {
         let matches = client
-            .contract_details_stream(contract)
+            .contract_details(contract)
             .subscribe()
             .await?
             .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
@@ -302,7 +302,7 @@ async fn stream_account_summary(
 
     // Request every supported summary field across all accessible accounts.
     let subscription = client
-        .account_summary(&AccountGroup("All".to_string()), AccountSummaryTags::ALL)
+        .account_summary("All", AccountSummaryTags::ALL)
         .await?;
     let mut summaries = subscription.filter_data();
 
@@ -363,7 +363,7 @@ async fn stream_order_updates(
             OrderUpdate::OpenOrder(_)
             | OrderUpdate::OrderBound(_)
             | OrderUpdate::ExecutionData(_)
-            | OrderUpdate::CommissionReport(_) => {}
+            | OrderUpdate::CommissionAndFeesReport(_) => {}
         }
 
         debug!("Order update: {update:?}");
@@ -393,7 +393,7 @@ async fn stream_positions(
                 state.volatile.position_shares = Some(position.position);
             }
             PositionUpdate::Position(_) => {}
-            PositionUpdate::PositionEnd => {
+            PositionUpdate::End => {
                 state.volatile.position_shares.get_or_insert(0.0_f64);
             }
         }
@@ -421,7 +421,7 @@ async fn stream_tick_by_tick(
     // Subscribe to a continuous quote stream for the trading contract.
     let exchange = &contract.exchange;
     let subscription = client
-        .tick_by_tick(contract, 0)
+        .tick_by_tick(contract)
         .bid_ask(IgnoreSize::Yes)
         .await?;
     let mut quotes = subscription.filter_data();
@@ -435,9 +435,9 @@ async fn stream_tick_by_tick(
         let quote = quote?;
         {
             let mut state = runtime_state.write().await;
-            state.volatile.bid_price = (quote.bid_price > 0.0_f64).then_some(quote.bid_price);
+            state.volatile.bid_price = (quote.price_bid > 0.0_f64).then_some(quote.price_bid);
             state.volatile.bid_price_timestamp = state.volatile.bid_price.map(|_| quote.time);
-            state.volatile.ask_price = (quote.ask_price > 0.0_f64).then_some(quote.ask_price);
+            state.volatile.ask_price = (quote.price_ask > 0.0_f64).then_some(quote.price_ask);
             state.volatile.ask_price_timestamp = state.volatile.ask_price.map(|_| quote.time);
         }
         debug!(
@@ -603,7 +603,7 @@ async fn cancel_expired_orders(
     // Send every due cancellation and leave resources reserved until terminal updates arrive.
     for (order_id, order_ref) in cancellation_attempts {
         info!("Cancelling expired order {order_id} ({order_ref})…");
-        let _subscription = client.cancel_order(order_id, "").await?;
+        let _subscription = client.cancel_order(order_id).await?;
     }
 
     Ok(())
@@ -739,7 +739,7 @@ async fn fetch_orders(
     // Process and log only orders carrying Stockholm's reference prefix.
     while let Some(order) = orders.next().await {
         match order? {
-            Orders::OrderData(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
+            Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
                 order_count += 1;
                 open_order_refs.insert(data.order.order_ref.clone());
                 update_open_order(runtime_state, &data).await?;
@@ -748,7 +748,7 @@ async fn fetch_orders(
             Orders::OrderStatus(status) => {
                 update_order_status(runtime_state, &status).await?;
             }
-            Orders::OrderData(_) => {}
+            Orders::OpenOrder(_) => {}
         }
     }
 
@@ -848,7 +848,7 @@ async fn update_open_order(
     state
         .volatile
         .open_orders
-        .insert(data.order_id, volatile_order);
+        .insert(data.order.order_id, volatile_order);
     let changed = if let Some(order) = state
         .persistent
         .open_orders
