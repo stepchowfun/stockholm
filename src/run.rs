@@ -5,7 +5,8 @@ use ibapi::{
     accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
-    orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
+    notices::{CancelReply, Notice},
+    orders::{Action, Order, OrderData, OrderStatus, OrderUpdate, Orders, PlaceOrder},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
 use log::{debug, error, info, warn};
@@ -23,6 +24,7 @@ use uuid::Uuid;
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+const ORDER_ACKNOWLEDGMENT_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(5);
 const DEFAULT_BUYING_POWER_BUFFER: f64 = 20.0_f64;
 const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
 const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
@@ -135,6 +137,19 @@ struct VolatileOrder {
 enum Side {
     Buy,
     Sell,
+}
+
+// These outcomes describe how IBKR answered a newly placed order.
+#[derive(Debug, PartialEq)]
+enum Placement {
+    // IBKR created the order, and the order update stream tracks it from here.
+    Acknowledged,
+
+    // IBKR refused to create the order.
+    Rejected(Notice),
+
+    // IBKR said nothing conclusive about the order before the timeout.
+    Unconfirmed,
 }
 
 // Supply the same defaults when the run subcommand is omitted.
@@ -374,6 +389,16 @@ async fn stream_order_updates(
 
     // Process and log every order-related event while propagating stream failures.
     while let Some(item) = updates.next().await {
+        // Stop tracking an order that IBKR doesn't have when Stockholm tries to cancel it.
+        if let Ok(SubscriptionItem::Notice(notice)) = &item
+            && notice.cancel_reply() == Some(CancelReply::NotFound)
+            && let Some(order_id) = notice.request_id
+            && forget_order(runtime_state, order_id).await?
+        {
+            warn!("IBKR has no order {order_id}. Removed it from Stockholm's open orders.");
+        }
+
+        // Skip notices and resynchronize after lost updates.
         let Some(update) = data_or_resync(item?, "order updates")? else {
             continue;
         };
@@ -653,7 +678,8 @@ async fn cancel_expired_orders(
         attempts
     };
 
-    // Send every due cancellation and leave resources reserved until terminal updates arrive.
+    // Send every due cancellation and leave resources reserved until terminal updates arrive or
+    // IBKR reports that it has no such order.
     for (order_id, order_ref) in cancellation_attempts {
         info!("Cancelling expired order {order_id} ({order_ref})…");
         let _subscription = client.cancel_order(order_id).await?;
@@ -714,13 +740,19 @@ async fn place_limit_buy(
     }
 
     // Submit the order only after its state has been safely persisted.
-    client.submit_order(order_id, contract, &order).await?;
-    info!(
-        "Submitted limit buy {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
+    let description = format!(
+        "limit buy {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
         contract.symbol,
     );
-
-    Ok(())
+    place_and_confirm(
+        client,
+        contract,
+        order_id,
+        &order,
+        &description,
+        runtime_state,
+    )
+    .await
 }
 
 // Place a limit order to sell the requested number of shares.
@@ -768,13 +800,78 @@ async fn place_limit_sell(
     }
 
     // Submit the order only after its state has been safely persisted.
-    client.submit_order(order_id, contract, &order).await?;
-    info!(
-        "Submitted limit sell {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
+    let description = format!(
+        "limit sell {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
         contract.symbol,
     );
+    place_and_confirm(
+        client,
+        contract,
+        order_id,
+        &order,
+        &description,
+        runtime_state,
+    )
+    .await
+}
+
+// Place a recorded order and stop tracking it if IBKR refuses to create it.
+async fn place_and_confirm(
+    client: &Client,
+    contract: &Contract,
+    order_id: i32,
+    order: &Order,
+    description: &str,
+    runtime_state: &RwLock<RuntimeState>,
+) -> Result<(), Box<dyn Error>> {
+    // Send the order and wait for IBKR's first conclusive answer.
+    let replies = client.place_order(order_id, contract, order).await?;
+    info!("Submitted {description}");
+    match await_placement(replies).await? {
+        Placement::Acknowledged => {}
+        Placement::Rejected(notice) => {
+            warn!("IBKR rejected {description}: {notice}");
+            forget_order(runtime_state, order_id).await?;
+        }
+        Placement::Unconfirmed => {
+            warn!(
+                "IBKR didn't acknowledge {description} within {} seconds. Still tracking it.",
+                ORDER_ACKNOWLEDGMENT_TIMEOUT.as_secs(),
+            );
+        }
+    }
 
     Ok(())
+}
+
+// Wait until IBKR creates or refuses a newly placed order, or the timeout passes.
+async fn await_placement(
+    mut replies: Subscription<PlaceOrder>,
+) -> Result<Placement, Box<dyn Error>> {
+    // Share one deadline across replies that settle nothing, such as warnings.
+    let deadline = tokio::time::Instant::now() + ORDER_ACKNOWLEDGMENT_TIMEOUT;
+    loop {
+        let Ok(item) = tokio::time::timeout_at(deadline, replies.next()).await else {
+            return Ok(Placement::Unconfirmed);
+        };
+        let Some(item) = item else {
+            return Err(ibapi::Error::UnexpectedEndOfStream.into());
+        };
+        if let Some(placement) = placement_outcome(item)? {
+            return Ok(placement);
+        }
+    }
+}
+
+// Interpret one reply to a newly placed order, or return `None` when it settles nothing.
+fn placement_outcome(
+    item: Result<SubscriptionItem<PlaceOrder>, ibapi::Error>,
+) -> Result<Option<Placement>, Box<dyn Error>> {
+    // An error on the order's ID means IBKR refused it, and any order event means IBKR created it.
+    match item {
+        Err(ibapi::Error::Notice(notice)) => Ok(Some(Placement::Rejected(notice))),
+        item => Ok(data_or_resync(item?, "order placement")?.map(|_| Placement::Acknowledged)),
+    }
 }
 
 // Reconcile current open orders placed by Stockholm.
@@ -940,24 +1037,11 @@ async fn update_order_status(
     // Keep the state guard until both representations and durable state are updated.
     let mut state = runtime_state.write().await;
     let persistent_changed = if status.status.is_terminal() {
-        let order_ref = state
-            .volatile
-            .open_orders
-            .remove(&status.order_id)
-            .map(|order| order.order_ref);
-        let previous_len = state.persistent.open_orders.len();
-        if let Some(order_ref) = order_ref {
-            state
-                .persistent
-                .open_orders
-                .retain(|order| order.order_ref != order_ref);
-        } else if status.perm_id != 0 {
-            state
-                .persistent
-                .open_orders
-                .retain(|order| order.perm_id != Some(status.perm_id));
-        }
-        state.persistent.open_orders.len() != previous_len
+        remove_open_order(
+            &mut state,
+            status.order_id,
+            (status.perm_id != 0).then_some(status.perm_id),
+        )
     } else {
         if let Some(order) = state.volatile.open_orders.get_mut(&status.order_id) {
             order.filled_shares = status.filled;
@@ -970,6 +1054,42 @@ async fn update_order_status(
     }
 
     Ok(())
+}
+
+// Stop tracking an order that IBKR doesn't have, reporting whether Stockholm was tracking it.
+async fn forget_order(runtime_state: &RwLock<RuntimeState>, order_id: i32) -> io::Result<bool> {
+    // Remove both representations and persist the removal under one state guard.
+    let mut state = runtime_state.write().await;
+    let tracked = state.volatile.open_orders.contains_key(&order_id);
+    if remove_open_order(&mut state, order_id, None) {
+        state::save(&state.persistent)?;
+    }
+
+    Ok(tracked)
+}
+
+// Remove an order from both representations, reporting whether persistent state changed.
+fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i64>) -> bool {
+    // Match by the connection's order ID, or by permanent ID for orders without local details.
+    let order_ref = state
+        .volatile
+        .open_orders
+        .remove(&order_id)
+        .map(|order| order.order_ref);
+    let previous_len = state.persistent.open_orders.len();
+    if let Some(order_ref) = order_ref {
+        state
+            .persistent
+            .open_orders
+            .retain(|order| order.order_ref != order_ref);
+    } else if let Some(perm_id) = perm_id {
+        state
+            .persistent
+            .open_orders
+            .retain(|order| order.perm_id != Some(perm_id));
+    }
+
+    state.persistent.open_orders.len() != previous_len
 }
 
 // Parse a finite percentage that is strictly positive and at most one hundred.
@@ -1108,10 +1228,11 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
+        Args, Placement, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        data_or_resync, initial_volatile_state, require_early_session_support, resolve_contract_id,
-        round_down_to_cent, round_up_to_cent, update_account_metric,
+        data_or_resync, initial_volatile_state, placement_outcome, remove_open_order,
+        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
+        update_account_metric,
     };
     use crate::state;
     use clap::Parser;
@@ -1119,9 +1240,11 @@ mod tests {
         accounts::AccountSummaryTags,
         contracts::{Contract, ContractDetails},
         notices::Notice,
+        orders::{OrderStatus, PlaceOrder},
         prelude::{Gap, SubscriptionItem},
     };
     use std::collections::HashMap;
+    use time::OffsetDateTime;
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1229,6 +1352,81 @@ mod tests {
             )
             .is_err(),
         );
+    }
+
+    #[test]
+    fn interpret_placement_replies() {
+        // Model IBKR's refusal of an order that includes the EARLY session.
+        let rejection = Notice {
+            request_id: Some(1_i32),
+            code: 10378,
+            message: "EARLY order is not supported.".to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+        let warning = Notice {
+            code: 2109,
+            message: "Order Event Warning".to_string(),
+            ..rejection.clone()
+        };
+
+        // Treat order events as creation, order errors as refusal, and warnings as inconclusive.
+        assert_eq!(
+            placement_outcome(Ok(SubscriptionItem::Data(PlaceOrder::OrderStatus(
+                OrderStatus::default(),
+            ))))
+            .unwrap(),
+            Some(Placement::Acknowledged),
+        );
+        assert_eq!(
+            placement_outcome(Err(ibapi::Error::Notice(rejection.clone()))).unwrap(),
+            Some(Placement::Rejected(rejection)),
+        );
+        assert_eq!(
+            placement_outcome(Ok(SubscriptionItem::Notice(warning))).unwrap(),
+            None,
+        );
+
+        // Resynchronize when the connection drops events or fails.
+        assert!(placement_outcome(Ok(SubscriptionItem::Gap(Gap::Lagged { skipped: 1 }))).is_err());
+        assert!(placement_outcome(Err(ibapi::Error::UnexpectedEndOfStream)).is_err());
+    }
+
+    #[test]
+    fn remove_orders_by_order_or_permanent_id() {
+        // Track one order with connection details and one known only by its permanent ID.
+        let mut soxl = Contract::stock("SOXL").build();
+        soxl.contract_id = 101_i32;
+        let mut state = RuntimeState {
+            persistent: state::initial(),
+            volatile: initial_volatile_state(),
+        };
+        for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
+            state.persistent.open_orders.push(state::OpenOrder {
+                order_ref: order_ref.to_string(),
+                perm_id,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                last_cancelled_at: None,
+            });
+        }
+        state.volatile.open_orders.insert(
+            1_i32,
+            VolatileOrder {
+                order_ref: "stockholm:local".to_string(),
+                contract: soxl,
+                price: 10.0,
+                side: Side::Buy,
+                filled_shares: 0.0,
+                remaining_shares: 2.0,
+            },
+        );
+
+        // Remove each order through the identifier available for it, and nothing for unknown IDs.
+        assert!(!remove_open_order(&mut state, 2_i32, None));
+        assert!(remove_open_order(&mut state, 1_i32, None));
+        assert!(state.volatile.open_orders.is_empty());
+        assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
+        assert!(state.persistent.open_orders.is_empty());
     }
 
     #[test]

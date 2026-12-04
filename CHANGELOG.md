@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.54] - 2026-12-04
+
+### Fixed
+
+- Wait for Interactive Brokers to accept or reject each order, and stop tracking orders that Interactive Brokers rejects or reports it doesn't have, instead of reserving buying power and shares for them and retrying their cancellation indefinitely.
+
 ## [0.2.53] - 2026-12-04
 
 ### Changed
