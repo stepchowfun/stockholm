@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Wait for Interactive Brokers to accept or reject each order, and stop tracking orders that Interactive Brokers rejects or reports it doesn't have, instead of reserving buying power and shares for them and retrying their cancellation indefinitely.
+- Stop tracking orders that Interactive Brokers rejects or reports it doesn't have, and log why, instead of reserving buying power and shares for them and retrying their cancellation indefinitely.
 
 ## [0.2.53] - 2026-12-04
 
