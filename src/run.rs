@@ -6,7 +6,7 @@ use ibapi::{
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
-    prelude::{StreamExt, Subscription, SubscriptionItem, SubscriptionItemStreamExt},
+    prelude::{StreamExt, Subscription, SubscriptionItem},
 };
 use log::{debug, error, info, warn};
 use std::{
@@ -324,14 +324,16 @@ async fn stream_account_summary(
     debug!("Requesting account summary…");
 
     // Request every supported summary field across all accessible accounts.
-    let subscription = client
+    let mut summaries = client
         .account_summary("All", AccountSummaryTags::ALL)
         .await?;
-    let mut summaries = subscription.filter_data();
 
     // Log the initial summary and subsequent updates for the life of the connection.
-    while let Some(update) = summaries.next().await {
-        match update? {
+    while let Some(item) = summaries.next().await {
+        let Some(update) = data_or_resync(item?, "account summary updates")? else {
+            continue;
+        };
+        match update {
             AccountSummaryResult::Summary(summary) => {
                 // Retain valid account metrics for use by the control loop.
                 update_account_metric(runtime_state, &summary.tag, &summary.value).await?;
@@ -372,19 +374,8 @@ async fn stream_order_updates(
 
     // Process and log every order-related event while propagating stream failures.
     while let Some(item) = updates.next().await {
-        // Reconnect to rebuild order state from a fresh snapshot whenever updates were lost.
-        let update = match item? {
-            SubscriptionItem::Data(update) => update,
-            SubscriptionItem::Notice(notice) => {
-                debug!("Order update notice: {notice}");
-                continue;
-            }
-            SubscriptionItem::Gap(gap) => {
-                return Err(io::Error::other(format!(
-                    "Lost order updates ({gap}). Reconnecting to resynchronize.",
-                ))
-                .into());
-            }
+        let Some(update) = data_or_resync(item?, "order updates")? else {
+            continue;
         };
 
         // Keep persistent identities and volatile details synchronized for managed orders.
@@ -419,19 +410,8 @@ async fn stream_positions(
 
     // Retain the matching position and use zero when the initial snapshot omits the contract.
     while let Some(item) = updates.next().await {
-        // Reconnect to rebuild the position from a fresh snapshot whenever updates were lost.
-        let update = match item? {
-            SubscriptionItem::Data(update) => update,
-            SubscriptionItem::Notice(notice) => {
-                debug!("Position notice: {notice}");
-                continue;
-            }
-            SubscriptionItem::Gap(gap) => {
-                return Err(io::Error::other(format!(
-                    "Lost position updates ({gap}). Reconnecting to resynchronize.",
-                ))
-                .into());
-            }
+        let Some(update) = data_or_resync(item?, "position updates")? else {
+            continue;
         };
         let mut state = runtime_state.write().await;
         match update {
@@ -468,19 +448,29 @@ async fn stream_tick_by_tick(
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to a continuous quote stream for the trading contract.
     let exchange = &contract.exchange;
-    let subscription = client
+    let mut quotes = client
         .tick_by_tick(contract)
         .bid_ask(IgnoreSize::Yes)
         .await?;
-    let mut quotes = subscription.filter_data();
     debug!(
         "Streaming tick-by-tick quotes for {} from {exchange}…",
         contract.symbol,
     );
 
     // Update both sides atomically and propagate stream failures to the connection loop.
-    while let Some(quote) = quotes.next().await {
-        let quote = quote?;
+    while let Some(item) = quotes.next().await {
+        // Skip lost quotes rather than reconnecting, since each quote replaces both sides.
+        let quote = match item? {
+            SubscriptionItem::Data(quote) => quote,
+            SubscriptionItem::Notice(notice) => {
+                debug!("Notice on tick-by-tick quotes: {notice}");
+                continue;
+            }
+            SubscriptionItem::Gap(gap) => {
+                warn!("Lost tick-by-tick quotes ({gap}). Continuing with the next quote.");
+                continue;
+            }
+        };
         {
             let mut state = runtime_state.write().await;
             state.volatile.bid_price = (quote.price_bid > 0.0_f64).then_some(quote.price_bid);
@@ -495,6 +485,21 @@ async fn stream_tick_by_tick(
     }
 
     Err(ibapi::Error::UnexpectedEndOfStream.into())
+}
+
+// Unwrap a subscription item, logging notices and reporting lost items as an error so the
+// connection loop reconnects and rebuilds state from fresh snapshots.
+fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Option<T>> {
+    match item {
+        SubscriptionItem::Data(data) => Ok(Some(data)),
+        SubscriptionItem::Notice(notice) => {
+            debug!("Notice on {stream}: {notice}");
+            Ok(None)
+        }
+        SubscriptionItem::Gap(gap) => Err(io::Error::other(format!(
+            "Lost {stream} ({gap}). Reconnecting to resynchronize.",
+        ))),
+    }
 }
 
 // Run one control-loop step and submit orders for currently available resources.
@@ -788,18 +793,8 @@ async fn fetch_orders(
     // Process and log only orders carrying Stockholm's reference prefix.
     while let Some(item) = orders.next().await {
         // Refuse an incomplete snapshot, which would prune orders that are still open.
-        let order = match item? {
-            SubscriptionItem::Data(order) => order,
-            SubscriptionItem::Notice(notice) => {
-                debug!("Open order notice: {notice}");
-                continue;
-            }
-            SubscriptionItem::Gap(gap) => {
-                return Err(io::Error::other(format!(
-                    "Lost open orders ({gap}). Reconnecting to resynchronize.",
-                ))
-                .into());
-            }
+        let Some(order) = data_or_resync(item?, "open orders")? else {
+            continue;
         };
         match order {
             Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
@@ -1115,7 +1110,7 @@ mod tests {
     use super::{
         Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        initial_volatile_state, require_early_session_support, resolve_contract_id,
+        data_or_resync, initial_volatile_state, require_early_session_support, resolve_contract_id,
         round_down_to_cent, round_up_to_cent, update_account_metric,
     };
     use crate::state;
@@ -1123,6 +1118,8 @@ mod tests {
     use ibapi::{
         accounts::AccountSummaryTags,
         contracts::{Contract, ContractDetails},
+        notices::Notice,
+        prelude::{Gap, SubscriptionItem},
     };
     use std::collections::HashMap;
     use tokio::sync::RwLock;
@@ -1204,6 +1201,34 @@ mod tests {
         let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 200.0);
 
         assert!((buying_power - 733.33_f64).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn resynchronize_only_after_lost_items() {
+        // Pass data through, skip notices, and reject gaps so the connection loop reconnects.
+        let notice = Notice {
+            request_id: None,
+            code: 2104,
+            message: "Market data farm connection is OK".to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+
+        assert_eq!(
+            data_or_resync(SubscriptionItem::Data(7_i32), "test updates").unwrap(),
+            Some(7_i32),
+        );
+        assert_eq!(
+            data_or_resync(SubscriptionItem::<i32>::Notice(notice), "test updates").unwrap(),
+            None,
+        );
+        assert!(
+            data_or_resync(
+                SubscriptionItem::<i32>::Gap(Gap::Lagged { skipped: 3 }),
+                "test updates",
+            )
+            .is_err(),
+        );
     }
 
     #[test]
