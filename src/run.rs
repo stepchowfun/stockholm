@@ -165,30 +165,12 @@ fn initial_volatile_state() -> VolatileState {
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
-    // Use one instrument for quotes and order placement across all connections.
-    let mut contract = Contract::stock(&args.symbol)
-        .on_exchange(SMART_EXCHANGE)
-        .build();
-
-    // Load persisted state once and pair it with empty connection-local state.
-    let runtime_state = RwLock::new(RuntimeState {
-        persistent: state::load().unwrap_or_else(|error| {
-            warn!(
-                "Unable to load state from disk. Proceeding with initial state. Details: {error}",
-            );
-            state::initial()
-        }),
-        volatile: initial_volatile_state(),
-    });
-
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
         // Connect to the configured TWS or IB Gateway instance for this attempt.
         match Client::connect(address, client_id).await {
             Ok(client) => {
-                if let Err(error) =
-                    run_with_connection(&client, &mut contract, args, &runtime_state).await
-                {
+                if let Err(error) = run_with_connection(&client, args).await {
                     error!("{error}");
                 }
             }
@@ -200,52 +182,56 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 }
 
 // Run the control and streaming futures together on one connection.
-async fn run_with_connection(
-    client: &Client,
-    contract: &mut Contract,
-    args: &Args,
-    runtime_state: &RwLock<RuntimeState>,
-) -> Result<(), Box<dyn Error>> {
+async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
-    // Resolve the instrument on the first connection and retain its ID across reconnects.
-    if contract.contract_id == 0_i32 {
-        let matches = client
-            .contract_details(contract)
-            .subscribe()
-            .await?
-            .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
-            .await?;
-        contract.contract_id = resolve_contract_id(contract, &matches)?;
-        info!(
-            "Resolved {} to IBKR contract ID {}.",
-            contract.symbol,
-            contract.contract_id,
-        );
-    }
+    // Resolve the instrument used for quotes and order placement.
+    let mut contract = Contract::stock(&args.symbol)
+        .on_exchange(SMART_EXCHANGE)
+        .build();
+    let matches = client
+        .contract_details(&contract)
+        .subscribe()
+        .await?
+        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
+        .await?;
+    contract.contract_id = resolve_contract_id(&contract, &matches)?;
+    info!(
+        "Resolved {} to IBKR contract ID {}.",
+        contract.symbol,
+        contract.contract_id,
+    );
 
-    // Discard details from the previous connection before rebuilding broker snapshots.
-    runtime_state.write().await.volatile = initial_volatile_state();
+    // Load persisted state and pair it with empty state for this connection's broker details.
+    let runtime_state = RwLock::new(RuntimeState {
+        persistent: state::load().unwrap_or_else(|error| {
+            warn!(
+                "Unable to load state from disk. Proceeding with initial state. Details: {error}",
+            );
+            state::initial()
+        }),
+        volatile: initial_volatile_state(),
+    });
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
-    fetch_orders(client, runtime_state).await?;
+    fetch_orders(client, &runtime_state).await?;
 
     // Keep every operating loop alive until any one of them requires a reconnect.
     tokio::try_join!(
         control_loop(
             client,
-            runtime_state,
-            contract,
+            &runtime_state,
+            &contract,
             args.buying_power_buffer,
             args.initial_margin_requirement,
         ),
-        stream_account_summary(client, runtime_state),
-        stream_order_updates(order_updates, runtime_state),
-        stream_positions(client, contract, runtime_state),
-        stream_tick_by_tick(client, contract, runtime_state),
-        clear_stale_quotes(runtime_state),
+        stream_account_summary(client, &runtime_state),
+        stream_order_updates(order_updates, &runtime_state),
+        stream_positions(client, &contract, &runtime_state),
+        stream_tick_by_tick(client, &contract, &runtime_state),
+        clear_stale_quotes(&runtime_state),
     )?;
 
     Ok(())
