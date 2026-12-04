@@ -5,6 +5,7 @@ use ibapi::{
     accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
+    notices::{CancelReply, Notice},
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
@@ -164,30 +165,12 @@ fn initial_volatile_state() -> VolatileState {
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
-    // Use one instrument for quotes and order placement across all connections.
-    let mut contract = Contract::stock(&args.symbol)
-        .on_exchange(SMART_EXCHANGE)
-        .build();
-
-    // Load persisted state once and pair it with empty connection-local state.
-    let runtime_state = RwLock::new(RuntimeState {
-        persistent: state::load().unwrap_or_else(|error| {
-            warn!(
-                "Unable to load state from disk. Proceeding with initial state. Details: {error}",
-            );
-            state::initial()
-        }),
-        volatile: initial_volatile_state(),
-    });
-
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
         // Connect to the configured TWS or IB Gateway instance for this attempt.
         match Client::connect(address, client_id).await {
             Ok(client) => {
-                if let Err(error) =
-                    run_with_connection(&client, &mut contract, args, &runtime_state).await
-                {
+                if let Err(error) = run_with_connection(&client, args).await {
                     error!("{error}");
                 }
             }
@@ -199,52 +182,56 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 }
 
 // Run the control and streaming futures together on one connection.
-async fn run_with_connection(
-    client: &Client,
-    contract: &mut Contract,
-    args: &Args,
-    runtime_state: &RwLock<RuntimeState>,
-) -> Result<(), Box<dyn Error>> {
+async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
-    // Resolve the instrument on the first connection and retain its ID across reconnects.
-    if contract.contract_id == 0_i32 {
-        let matches = client
-            .contract_details(contract)
-            .subscribe()
-            .await?
-            .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
-            .await?;
-        contract.contract_id = resolve_contract_id(contract, &matches)?;
-        info!(
-            "Resolved {} to IBKR contract ID {}.",
-            contract.symbol,
-            contract.contract_id,
-        );
-    }
+    // Resolve the instrument used for quotes and order placement.
+    let mut contract = Contract::stock(&args.symbol)
+        .on_exchange(SMART_EXCHANGE)
+        .build();
+    let matches = client
+        .contract_details(&contract)
+        .subscribe()
+        .await?
+        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
+        .await?;
+    contract.contract_id = resolve_contract_id(&contract, &matches)?;
+    info!(
+        "Resolved {} to IBKR contract ID {}.",
+        contract.symbol,
+        contract.contract_id,
+    );
 
-    // Discard details from the previous connection before rebuilding broker snapshots.
-    runtime_state.write().await.volatile = initial_volatile_state();
+    // Load persisted state and pair it with empty state for this connection's broker details.
+    let runtime_state = RwLock::new(RuntimeState {
+        persistent: state::load().unwrap_or_else(|error| {
+            warn!(
+                "Unable to load state from disk. Proceeding with initial state. Details: {error}",
+            );
+            state::initial()
+        }),
+        volatile: initial_volatile_state(),
+    });
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
-    fetch_orders(client, runtime_state).await?;
+    fetch_orders(client, &runtime_state).await?;
 
     // Keep every operating loop alive until any one of them requires a reconnect.
     tokio::try_join!(
         control_loop(
             client,
-            runtime_state,
-            contract,
+            &runtime_state,
+            &contract,
             args.buying_power_buffer,
             args.initial_margin_requirement,
         ),
-        stream_account_summary(client, runtime_state),
-        stream_order_updates(order_updates, runtime_state),
-        stream_positions(client, contract, runtime_state),
-        stream_tick_by_tick(client, contract, runtime_state),
-        clear_stale_quotes(runtime_state),
+        stream_account_summary(client, &runtime_state),
+        stream_order_updates(order_updates, &runtime_state),
+        stream_positions(client, &contract, &runtime_state),
+        stream_tick_by_tick(client, &contract, &runtime_state),
+        clear_stale_quotes(&runtime_state),
     )?;
 
     Ok(())
@@ -374,6 +361,15 @@ async fn stream_order_updates(
 
     // Process and log every order-related event while propagating stream failures.
     while let Some(item) = updates.next().await {
+        // Stop tracking an order that IBKR rejected or reports it doesn't have.
+        if let Ok(SubscriptionItem::Notice(notice)) = &item
+            && let Some(order_id) = notice.request_id
+            && forget_missing_order(runtime_state, order_id, notice).await?
+        {
+            warn!("Stopped tracking order {order_id}, which IBKR doesn't have: {notice}");
+        }
+
+        // Skip notices and resynchronize after lost updates.
         let Some(update) = data_or_resync(item?, "order updates")? else {
             continue;
         };
@@ -653,7 +649,8 @@ async fn cancel_expired_orders(
         attempts
     };
 
-    // Send every due cancellation and leave resources reserved until terminal updates arrive.
+    // Send every due cancellation and leave resources reserved until terminal updates arrive or
+    // IBKR reports that it has no such order.
     for (order_id, order_ref) in cancellation_attempts {
         info!("Cancelling expired order {order_id} ({order_ref})…");
         let _subscription = client.cancel_order(order_id).await?;
@@ -940,24 +937,11 @@ async fn update_order_status(
     // Keep the state guard until both representations and durable state are updated.
     let mut state = runtime_state.write().await;
     let persistent_changed = if status.status.is_terminal() {
-        let order_ref = state
-            .volatile
-            .open_orders
-            .remove(&status.order_id)
-            .map(|order| order.order_ref);
-        let previous_len = state.persistent.open_orders.len();
-        if let Some(order_ref) = order_ref {
-            state
-                .persistent
-                .open_orders
-                .retain(|order| order.order_ref != order_ref);
-        } else if status.perm_id != 0 {
-            state
-                .persistent
-                .open_orders
-                .retain(|order| order.perm_id != Some(status.perm_id));
-        }
-        state.persistent.open_orders.len() != previous_len
+        remove_open_order(
+            &mut state,
+            status.order_id,
+            (status.perm_id != 0).then_some(status.perm_id),
+        )
     } else {
         if let Some(order) = state.volatile.open_orders.get_mut(&status.order_id) {
             order.filled_shares = status.filled;
@@ -970,6 +954,70 @@ async fn update_order_status(
     }
 
     Ok(())
+}
+
+// Stop tracking an order when a notice shows IBKR doesn't have it, and report whether it stopped.
+async fn forget_missing_order(
+    runtime_state: &RwLock<RuntimeState>,
+    order_id: i32,
+    notice: &Notice,
+) -> io::Result<bool> {
+    // Consider only orders tracked on this connection, noting whether IBKR has acknowledged them.
+    let mut state = runtime_state.write().await;
+    let Some(order_ref) = state
+        .volatile
+        .open_orders
+        .get(&order_id)
+        .map(|order| order.order_ref.clone())
+    else {
+        return Ok(false);
+    };
+    let acknowledged = state
+        .persistent
+        .open_orders
+        .iter()
+        .any(|order| order.order_ref == order_ref && order.perm_id.is_some());
+    if !order_missing_at_ibkr(notice, acknowledged) {
+        return Ok(false);
+    }
+
+    // Remove both representations and persist the removal under one state guard.
+    if remove_open_order(&mut state, order_id, None) {
+        state::save(&state.persistent)?;
+    }
+
+    Ok(true)
+}
+
+// Decide whether an order notice means IBKR doesn't have the order: a cancellation found no such
+// order, or an error arrived before IBKR acknowledged the order, which means IBKR refused it.
+fn order_missing_at_ibkr(notice: &Notice, acknowledged: bool) -> bool {
+    notice.cancel_reply() == Some(CancelReply::NotFound)
+        || (!acknowledged && notice.is_error() && !notice.is_order_change_rejection())
+}
+
+// Remove an order from both representations, reporting whether persistent state changed.
+fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i64>) -> bool {
+    // Match by the connection's order ID, or by permanent ID for orders without local details.
+    let order_ref = state
+        .volatile
+        .open_orders
+        .remove(&order_id)
+        .map(|order| order.order_ref);
+    let previous_len = state.persistent.open_orders.len();
+    if let Some(order_ref) = order_ref {
+        state
+            .persistent
+            .open_orders
+            .retain(|order| order.order_ref != order_ref);
+    } else if let Some(perm_id) = perm_id {
+        state
+            .persistent
+            .open_orders
+            .retain(|order| order.perm_id != Some(perm_id));
+    }
+
+    state.persistent.open_orders.len() != previous_len
 }
 
 // Parse a finite percentage that is strictly positive and at most one hundred.
@@ -1110,8 +1158,9 @@ mod tests {
     use super::{
         Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        data_or_resync, initial_volatile_state, require_early_session_support, resolve_contract_id,
-        round_down_to_cent, round_up_to_cent, update_account_metric,
+        data_or_resync, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
+        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
+        update_account_metric,
     };
     use crate::state;
     use clap::Parser;
@@ -1122,6 +1171,7 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use std::collections::HashMap;
+    use time::OffsetDateTime;
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1229,6 +1279,79 @@ mod tests {
             )
             .is_err(),
         );
+    }
+
+    #[test]
+    fn recognize_orders_missing_at_ibkr() {
+        // Model order notices IBKR sends with the order's ID.
+        let notice = |code, message: &str| Notice {
+            request_id: Some(1_i32),
+            code,
+            message: message.to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+        let rejection = notice(10_378_i32, "EARLY order is not supported.");
+        let not_found = notice(
+            10_147_i32,
+            "OrderId 1 that needs to be cancelled is not found.",
+        );
+        let finished = notice(
+            10_148_i32,
+            "OrderId 1 that needs to be cancelled cannot be cancelled, state: Filled.",
+        );
+        let warning = notice(2_109_i32, "Order Event Warning");
+        let cancelled = notice(202_i32, "Order Canceled - reason:");
+
+        // Treat errors before acknowledgment as refusals, but never refused cancellations.
+        assert!(order_missing_at_ibkr(&rejection, false));
+        assert!(!order_missing_at_ibkr(&rejection, true));
+        assert!(!order_missing_at_ibkr(&finished, false));
+
+        // Treat a cancellation that found no order as missing whether or not it was acknowledged.
+        assert!(order_missing_at_ibkr(&not_found, false));
+        assert!(order_missing_at_ibkr(&not_found, true));
+
+        // Leave informational notices to the order's statuses.
+        assert!(!order_missing_at_ibkr(&warning, false));
+        assert!(!order_missing_at_ibkr(&cancelled, false));
+    }
+
+    #[test]
+    fn remove_orders_by_order_or_permanent_id() {
+        // Track one order with connection details and one known only by its permanent ID.
+        let mut soxl = Contract::stock("SOXL").build();
+        soxl.contract_id = 101_i32;
+        let mut state = RuntimeState {
+            persistent: state::initial(),
+            volatile: initial_volatile_state(),
+        };
+        for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
+            state.persistent.open_orders.push(state::OpenOrder {
+                order_ref: order_ref.to_string(),
+                perm_id,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                last_cancelled_at: None,
+            });
+        }
+        state.volatile.open_orders.insert(
+            1_i32,
+            VolatileOrder {
+                order_ref: "stockholm:local".to_string(),
+                contract: soxl,
+                price: 10.0,
+                side: Side::Buy,
+                filled_shares: 0.0,
+                remaining_shares: 2.0,
+            },
+        );
+
+        // Remove each order through the identifier available for it, and nothing for unknown IDs.
+        assert!(!remove_open_order(&mut state, 2_i32, None));
+        assert!(remove_open_order(&mut state, 1_i32, None));
+        assert!(state.volatile.open_orders.is_empty());
+        assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
+        assert!(state.persistent.open_orders.is_empty());
     }
 
     #[test]
