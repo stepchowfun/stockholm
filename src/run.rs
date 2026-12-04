@@ -35,6 +35,10 @@ const CANCEL_RETRY_DELAY: Duration = Duration::seconds(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 const SMART_EXCHANGE: &str = "SMART";
 
+// Orders that include the EARLY session need this server version, matching ibapi's private
+// `server_versions::EARLY_SESSION`.
+const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
+
 // These Eastern times bound the daily liquidation window.
 pub const LIQUIDATION_START_TIME: Time = match Time::from_hms(15, 45, 0) {
     Ok(time) => time,
@@ -201,6 +205,9 @@ async fn run_with_connection(
     args: &Args,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
+    // Stop before trading on a gateway that ibapi would refuse to send our orders to.
+    require_early_session_support(client.server_version())?;
+
     // Resolve the instrument on the first connection and retain its ID across reconnects.
     if contract.contract_id == 0_i32 {
         let matches = client
@@ -239,6 +246,22 @@ async fn run_with_connection(
         stream_tick_by_tick(client, contract, runtime_state),
         clear_stale_quotes(runtime_state),
     )?;
+
+    Ok(())
+}
+
+// Reject gateways too old for orders that include the EARLY session.
+fn require_early_session_support(server_version: i32) -> io::Result<()> {
+    if server_version < EARLY_SESSION_SERVER_VERSION {
+        return Err(io::Error::other(format!(
+            concat!(
+                "IB Gateway reports server version {}, but orders that include the EARLY ",
+                "session require server version {} or later.",
+            ),
+            server_version,
+            EARLY_SESSION_SERVER_VERSION,
+        )));
+    }
 
     Ok(())
 }
@@ -624,16 +647,17 @@ async fn place_limit_buy(
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Build an order with a stable Stockholm-generated correlation reference.
+    // Build an order eligible for every trading session, with a stable Stockholm-generated
+    // correlation reference.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let mut order = client
         .order(contract)
         .buy(shares)
         .limit(limit)
         .outside_rth()
+        .order_ref(&order_ref)
         .build()?;
-    order.order_ref.clone_from(&order_ref);
-    order.include_overnight = true;
+    order.include_early = true;
 
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
@@ -677,16 +701,17 @@ async fn place_limit_sell(
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Build an order with a stable Stockholm-generated correlation reference.
+    // Build an order eligible for every trading session, with a stable Stockholm-generated
+    // correlation reference.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let mut order = client
         .order(contract)
         .sell(shares)
         .limit(limit)
         .outside_rth()
+        .order_ref(&order_ref)
         .build()?;
-    order.order_ref.clone_from(&order_ref);
-    order.include_overnight = true;
+    order.include_early = true;
 
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
@@ -1052,8 +1077,8 @@ mod tests {
     use super::{
         Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        initial_volatile_state, resolve_contract_id, round_down_to_cent, round_up_to_cent,
-        update_account_metric,
+        initial_volatile_state, require_early_session_support, resolve_contract_id,
+        round_down_to_cent, round_up_to_cent, update_account_metric,
     };
     use crate::state;
     use clap::Parser;
@@ -1141,6 +1166,14 @@ mod tests {
         let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 200.0);
 
         assert!((buying_power - 733.33_f64).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn require_early_session_server_version() {
+        // Accept the first server version that supports EARLY-session orders and reject older ones.
+        assert!(require_early_session_support(228_i32).is_ok());
+        assert!(require_early_session_support(229_i32).is_ok());
+        assert!(require_early_session_support(227_i32).is_err());
     }
 
     #[test]
