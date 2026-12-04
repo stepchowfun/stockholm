@@ -87,9 +87,9 @@ async fn fetch_data(client: &Client, args: &Args) -> Result<(), Box<dyn Error>> 
                 bar.high.to_string(),
                 bar.low.to_string(),
                 bar.close.to_string(),
-                bar.volume.to_string(),
-                bar.wap.to_string(),
-                bar.count.to_string(),
+                optional_field(bar.volume),
+                optional_field(bar.wap),
+                optional_field(bar.count),
             ])?;
         }
         chunk_start = chunk_end;
@@ -106,6 +106,11 @@ fn bar_unix_timestamp(timestamp: BarTimestamp) -> i64 {
         BarTimestamp::Date(date) => date.midnight().assume_utc().unix_timestamp(),
         BarTimestamp::DateTime(datetime) => datetime.unix_timestamp(),
     }
+}
+
+// Leave a CSV field empty when IBKR reports no value for it.
+fn optional_field<T: ToString>(value: Option<T>) -> String {
+    value.map_or_else(String::new, |value| value.to_string())
 }
 
 // Include the preceding second while requesting enough time for the selected bar size.

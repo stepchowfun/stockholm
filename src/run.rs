@@ -2,11 +2,11 @@ use crate::{DEFAULT_SYMBOL, state};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
-    accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate, types::AccountGroup},
+    accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
-    prelude::{StreamExt, Subscription, SubscriptionItemStreamExt},
+    prelude::{StreamExt, Subscription, SubscriptionItem},
 };
 use log::{debug, error, info, warn};
 use std::{
@@ -34,6 +34,10 @@ const QUOTE_MAX_AGE: Duration = Duration::minutes(5);
 const CANCEL_RETRY_DELAY: Duration = Duration::seconds(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 const SMART_EXCHANGE: &str = "SMART";
+
+// Orders that include the EARLY session need this server version, matching ibapi's
+// `server_versions::EARLY_SESSION`.
+const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
 
 // These Eastern times bound the daily liquidation window.
 pub const LIQUIDATION_START_TIME: Time = match Time::from_hms(15, 45, 0) {
@@ -201,10 +205,13 @@ async fn run_with_connection(
     args: &Args,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
+    // Stop before trading on a gateway that ibapi would refuse to send our orders to.
+    require_early_session_support(client.server_version())?;
+
     // Resolve the instrument on the first connection and retain its ID across reconnects.
     if contract.contract_id == 0_i32 {
         let matches = client
-            .contract_details_stream(contract)
+            .contract_details(contract)
             .subscribe()
             .await?
             .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
@@ -239,6 +246,22 @@ async fn run_with_connection(
         stream_tick_by_tick(client, contract, runtime_state),
         clear_stale_quotes(runtime_state),
     )?;
+
+    Ok(())
+}
+
+// Reject gateways too old for orders that include the EARLY session.
+fn require_early_session_support(server_version: i32) -> io::Result<()> {
+    if server_version < EARLY_SESSION_SERVER_VERSION {
+        return Err(io::Error::other(format!(
+            concat!(
+                "IB Gateway reports server version {}, but orders that include the EARLY ",
+                "session require server version {} or later.",
+            ),
+            server_version,
+            EARLY_SESSION_SERVER_VERSION,
+        )));
+    }
 
     Ok(())
 }
@@ -301,14 +324,16 @@ async fn stream_account_summary(
     debug!("Requesting account summary…");
 
     // Request every supported summary field across all accessible accounts.
-    let subscription = client
-        .account_summary(&AccountGroup("All".to_string()), AccountSummaryTags::ALL)
+    let mut summaries = client
+        .account_summary("All", AccountSummaryTags::ALL)
         .await?;
-    let mut summaries = subscription.filter_data();
 
     // Log the initial summary and subsequent updates for the life of the connection.
-    while let Some(update) = summaries.next().await {
-        match update? {
+    while let Some(item) = summaries.next().await {
+        let Some(update) = data_or_resync(item?, "account summary updates")? else {
+            continue;
+        };
+        match update {
             AccountSummaryResult::Summary(summary) => {
                 // Retain valid account metrics for use by the control loop.
                 update_account_metric(runtime_state, &summary.tag, &summary.value).await?;
@@ -341,16 +366,17 @@ async fn stream_account_summary(
 
 // Stream order updates for the life of the connection.
 async fn stream_order_updates(
-    subscription: Subscription<OrderUpdate>,
+    mut updates: Subscription<OrderUpdate>,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Consume the subscription established before the initial order reconciliation.
-    let mut updates = subscription.filter_data();
+    // Log the start of the stream subscribed before the initial order reconciliation.
     debug!("Streaming order updates…");
 
     // Process and log every order-related event while propagating stream failures.
-    while let Some(update) = updates.next().await {
-        let update: OrderUpdate = update?;
+    while let Some(item) = updates.next().await {
+        let Some(update) = data_or_resync(item?, "order updates")? else {
+            continue;
+        };
 
         // Keep persistent identities and volatile details synchronized for managed orders.
         match &update {
@@ -363,7 +389,7 @@ async fn stream_order_updates(
             OrderUpdate::OpenOrder(_)
             | OrderUpdate::OrderBound(_)
             | OrderUpdate::ExecutionData(_)
-            | OrderUpdate::CommissionReport(_) => {}
+            | OrderUpdate::CommissionAndFeesReport(_) => {}
         }
 
         debug!("Order update: {update:?}");
@@ -379,21 +405,23 @@ async fn stream_positions(
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to an initial snapshot followed by incremental position updates.
-    let subscription = client.positions().await?;
-    let mut updates = subscription.filter_data();
+    let mut updates = client.positions().await?;
     debug!("Streaming positions for {}…", contract.symbol);
 
     // Retain the matching position and use zero when the initial snapshot omits the contract.
-    while let Some(update) = updates.next().await {
+    while let Some(item) = updates.next().await {
+        let Some(update) = data_or_resync(item?, "position updates")? else {
+            continue;
+        };
         let mut state = runtime_state.write().await;
-        match update? {
+        match update {
             PositionUpdate::Position(position)
                 if position.contract.contract_id == contract.contract_id =>
             {
                 state.volatile.position_shares = Some(position.position);
             }
             PositionUpdate::Position(_) => {}
-            PositionUpdate::PositionEnd => {
+            PositionUpdate::End => {
                 state.volatile.position_shares.get_or_insert(0.0_f64);
             }
         }
@@ -420,24 +448,34 @@ async fn stream_tick_by_tick(
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to a continuous quote stream for the trading contract.
     let exchange = &contract.exchange;
-    let subscription = client
-        .tick_by_tick(contract, 0)
+    let mut quotes = client
+        .tick_by_tick(contract)
         .bid_ask(IgnoreSize::Yes)
         .await?;
-    let mut quotes = subscription.filter_data();
     debug!(
         "Streaming tick-by-tick quotes for {} from {exchange}…",
         contract.symbol,
     );
 
     // Update both sides atomically and propagate stream failures to the connection loop.
-    while let Some(quote) = quotes.next().await {
-        let quote = quote?;
+    while let Some(item) = quotes.next().await {
+        // Skip notices and lost quotes, since each quote replaces both sides.
+        let quote = match item? {
+            SubscriptionItem::Data(quote) => quote,
+            SubscriptionItem::Notice(notice) => {
+                debug!("Notice on tick-by-tick quotes: {notice}");
+                continue;
+            }
+            SubscriptionItem::Gap(gap) => {
+                warn!("Lost tick-by-tick quotes ({gap}). Continuing with the next quote.");
+                continue;
+            }
+        };
         {
             let mut state = runtime_state.write().await;
-            state.volatile.bid_price = (quote.bid_price > 0.0_f64).then_some(quote.bid_price);
+            state.volatile.bid_price = (quote.price_bid > 0.0_f64).then_some(quote.price_bid);
             state.volatile.bid_price_timestamp = state.volatile.bid_price.map(|_| quote.time);
-            state.volatile.ask_price = (quote.ask_price > 0.0_f64).then_some(quote.ask_price);
+            state.volatile.ask_price = (quote.price_ask > 0.0_f64).then_some(quote.price_ask);
             state.volatile.ask_price_timestamp = state.volatile.ask_price.map(|_| quote.time);
         }
         debug!(
@@ -447,6 +485,21 @@ async fn stream_tick_by_tick(
     }
 
     Err(ibapi::Error::UnexpectedEndOfStream.into())
+}
+
+// Unwrap a subscription item, logging notices and reporting lost items as an error so the
+// connection loop reconnects and rebuilds state from fresh snapshots.
+fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Option<T>> {
+    match item {
+        SubscriptionItem::Data(data) => Ok(Some(data)),
+        SubscriptionItem::Notice(notice) => {
+            debug!("Notice on {stream}: {notice}");
+            Ok(None)
+        }
+        SubscriptionItem::Gap(gap) => Err(io::Error::other(format!(
+            "Lost {stream} ({gap}). Reconnecting to resynchronize.",
+        ))),
+    }
 }
 
 // Run one control-loop step and submit orders for currently available resources.
@@ -603,7 +656,7 @@ async fn cancel_expired_orders(
     // Send every due cancellation and leave resources reserved until terminal updates arrive.
     for (order_id, order_ref) in cancellation_attempts {
         info!("Cancelling expired order {order_id} ({order_ref})…");
-        let _subscription = client.cancel_order(order_id, "").await?;
+        let _subscription = client.cancel_order(order_id).await?;
     }
 
     Ok(())
@@ -624,16 +677,17 @@ async fn place_limit_buy(
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Build an order with a stable Stockholm-generated correlation reference.
+    // Build an order eligible for every trading session, with a stable Stockholm-generated
+    // correlation reference.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let mut order = client
         .order(contract)
         .buy(shares)
         .limit(limit)
         .outside_rth()
+        .order_ref(&order_ref)
         .build()?;
-    order.order_ref.clone_from(&order_ref);
-    order.include_overnight = true;
+    order.include_early = true;
 
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
@@ -677,16 +731,17 @@ async fn place_limit_sell(
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Build an order with a stable Stockholm-generated correlation reference.
+    // Build an order eligible for every trading session, with a stable Stockholm-generated
+    // correlation reference.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let mut order = client
         .order(contract)
         .sell(shares)
         .limit(limit)
         .outside_rth()
+        .order_ref(&order_ref)
         .build()?;
-    order.order_ref.clone_from(&order_ref);
-    order.include_overnight = true;
+    order.include_early = true;
 
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
@@ -731,15 +786,18 @@ async fn fetch_orders(
     debug!("Requesting Stockholm open orders…");
 
     // Request every current open order across associated accounts and API clients.
-    let subscription = client.all_open_orders().await?;
-    let mut orders = subscription.filter_data();
+    let mut orders = client.all_open_orders().await?;
     let mut order_count: usize = 0;
     let mut open_order_refs = HashSet::new();
 
     // Process and log only orders carrying Stockholm's reference prefix.
-    while let Some(order) = orders.next().await {
-        match order? {
-            Orders::OrderData(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
+    while let Some(item) = orders.next().await {
+        // Refuse an incomplete snapshot, which would prune orders that are still open.
+        let Some(order) = data_or_resync(item?, "open orders")? else {
+            continue;
+        };
+        match order {
+            Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
                 order_count += 1;
                 open_order_refs.insert(data.order.order_ref.clone());
                 update_open_order(runtime_state, &data).await?;
@@ -748,7 +806,7 @@ async fn fetch_orders(
             Orders::OrderStatus(status) => {
                 update_order_status(runtime_state, &status).await?;
             }
-            Orders::OrderData(_) => {}
+            Orders::OpenOrder(_) => {}
         }
     }
 
@@ -848,7 +906,7 @@ async fn update_open_order(
     state
         .volatile
         .open_orders
-        .insert(data.order_id, volatile_order);
+        .insert(data.order.order_id, volatile_order);
     let changed = if let Some(order) = state
         .persistent
         .open_orders
@@ -1052,14 +1110,16 @@ mod tests {
     use super::{
         Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        initial_volatile_state, resolve_contract_id, round_down_to_cent, round_up_to_cent,
-        update_account_metric,
+        data_or_resync, initial_volatile_state, require_early_session_support, resolve_contract_id,
+        round_down_to_cent, round_up_to_cent, update_account_metric,
     };
     use crate::state;
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
         contracts::{Contract, ContractDetails},
+        notices::Notice,
+        prelude::{Gap, SubscriptionItem},
     };
     use std::collections::HashMap;
     use tokio::sync::RwLock;
@@ -1141,6 +1201,42 @@ mod tests {
         let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 200.0);
 
         assert!((buying_power - 733.33_f64).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn resynchronize_only_after_lost_items() {
+        // Pass data through, skip notices, and reject gaps so the connection loop reconnects.
+        let notice = Notice {
+            request_id: None,
+            code: 2104,
+            message: "Market data farm connection is OK".to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+
+        assert_eq!(
+            data_or_resync(SubscriptionItem::Data(7_i32), "test updates").unwrap(),
+            Some(7_i32),
+        );
+        assert_eq!(
+            data_or_resync(SubscriptionItem::<i32>::Notice(notice), "test updates").unwrap(),
+            None,
+        );
+        assert!(
+            data_or_resync(
+                SubscriptionItem::<i32>::Gap(Gap::Lagged { skipped: 3 }),
+                "test updates",
+            )
+            .is_err(),
+        );
+    }
+
+    #[test]
+    fn require_early_session_server_version() {
+        // Accept the first server version that supports EARLY-session orders and reject older ones.
+        assert!(require_early_session_support(228_i32).is_ok());
+        assert!(require_early_session_support(229_i32).is_ok());
+        assert!(require_early_session_support(227_i32).is_err());
     }
 
     #[test]
