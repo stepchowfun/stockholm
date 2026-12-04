@@ -6,7 +6,7 @@ use ibapi::{
     contracts::{Contract, ContractDetails},
     market_data::IgnoreSize,
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
-    prelude::{StreamExt, Subscription, SubscriptionItemStreamExt},
+    prelude::{StreamExt, Subscription, SubscriptionItem, SubscriptionItemStreamExt},
 };
 use log::{debug, error, info, warn};
 use std::{
@@ -364,16 +364,28 @@ async fn stream_account_summary(
 
 // Stream order updates for the life of the connection.
 async fn stream_order_updates(
-    subscription: Subscription<OrderUpdate>,
+    mut updates: Subscription<OrderUpdate>,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Consume the subscription established before the initial order reconciliation.
-    let mut updates = subscription.filter_data();
+    // Note the start of the subscription established before the initial order reconciliation.
     debug!("Streaming order updates…");
 
     // Process and log every order-related event while propagating stream failures.
-    while let Some(update) = updates.next().await {
-        let update: OrderUpdate = update?;
+    while let Some(item) = updates.next().await {
+        // Reconnect to rebuild order state from a fresh snapshot whenever updates were lost.
+        let update = match item? {
+            SubscriptionItem::Data(update) => update,
+            SubscriptionItem::Notice(notice) => {
+                debug!("Order update notice: {notice}");
+                continue;
+            }
+            SubscriptionItem::Gap(gap) => {
+                return Err(io::Error::other(format!(
+                    "Lost order updates ({gap}). Reconnecting to resynchronize.",
+                ))
+                .into());
+            }
+        };
 
         // Keep persistent identities and volatile details synchronized for managed orders.
         match &update {
@@ -402,14 +414,27 @@ async fn stream_positions(
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to an initial snapshot followed by incremental position updates.
-    let subscription = client.positions().await?;
-    let mut updates = subscription.filter_data();
+    let mut updates = client.positions().await?;
     debug!("Streaming positions for {}…", contract.symbol);
 
     // Retain the matching position and use zero when the initial snapshot omits the contract.
-    while let Some(update) = updates.next().await {
+    while let Some(item) = updates.next().await {
+        // Reconnect to rebuild the position from a fresh snapshot whenever updates were lost.
+        let update = match item? {
+            SubscriptionItem::Data(update) => update,
+            SubscriptionItem::Notice(notice) => {
+                debug!("Position notice: {notice}");
+                continue;
+            }
+            SubscriptionItem::Gap(gap) => {
+                return Err(io::Error::other(format!(
+                    "Lost position updates ({gap}). Reconnecting to resynchronize.",
+                ))
+                .into());
+            }
+        };
         let mut state = runtime_state.write().await;
-        match update? {
+        match update {
             PositionUpdate::Position(position)
                 if position.contract.contract_id == contract.contract_id =>
             {
@@ -756,14 +781,27 @@ async fn fetch_orders(
     debug!("Requesting Stockholm open orders…");
 
     // Request every current open order across associated accounts and API clients.
-    let subscription = client.all_open_orders().await?;
-    let mut orders = subscription.filter_data();
+    let mut orders = client.all_open_orders().await?;
     let mut order_count: usize = 0;
     let mut open_order_refs = HashSet::new();
 
     // Process and log only orders carrying Stockholm's reference prefix.
-    while let Some(order) = orders.next().await {
-        match order? {
+    while let Some(item) = orders.next().await {
+        // Refuse an incomplete snapshot, which would prune orders that are still open.
+        let order = match item? {
+            SubscriptionItem::Data(order) => order,
+            SubscriptionItem::Notice(notice) => {
+                debug!("Open order notice: {notice}");
+                continue;
+            }
+            SubscriptionItem::Gap(gap) => {
+                return Err(io::Error::other(format!(
+                    "Lost open orders ({gap}). Reconnecting to resynchronize.",
+                ))
+                .into());
+            }
+        };
+        match order {
             Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
                 order_count += 1;
                 open_order_refs.insert(data.order.order_ref.clone());

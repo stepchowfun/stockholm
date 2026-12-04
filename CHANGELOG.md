@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Leave the `volume`, `wap`, and `count` columns of historical CSVs empty when Interactive Brokers reports no value for them.
 - Make orders eligible for the new EARLY session in place of the OVERNIGHT session, which Interactive Brokers retires on December 6, 2026.
 
+### Fixed
+
+- Reconnect and rebuild order and position state when updates from Interactive Brokers are lost, instead of continuing with stale state or pruning orders that are still open.
+
 ## [0.2.52] - 2026-11-30
 
 ### Changed
