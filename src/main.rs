@@ -5,9 +5,9 @@ mod run;
 mod state;
 mod train;
 
-use chrono::Local;
 use clap::{ArgAction, Parser, Subcommand as ClapSubcommand};
 use env_logger::{Builder, fmt::style::Effects};
+use jiff::ZonedDateTime;
 use log::LevelFilter;
 use std::{env, error::Error, io::Write, str::FromStr};
 
@@ -33,7 +33,7 @@ fn set_up_logging() {
             writeln!(
                 buf,
                 "{style}[{} {}]{style:#} {}",
-                Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
+                ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z"),
                 record.level(),
                 record.args(),
             )
