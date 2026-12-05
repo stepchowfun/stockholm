@@ -12,8 +12,8 @@ use burn::{
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
 };
-use chrono::Local;
 use clap::Args as ClapArgs;
+use jiff::ZonedDateTime;
 use std::{
     error::Error,
     fs, io,
@@ -317,7 +317,8 @@ fn train(device: &Device, args: &Args, data: &PreparedData) -> Result<(), Box<dy
             args.model_directory.display(),
         );
         save_checkpoint(model.clone(), &config, &args.model_directory)?;
-        let saved_at = Local::now().to_rfc3339();
+        let now = ZonedDateTime::now();
+        let saved_at = now.timestamp().display_with_offset(now.offset());
         println!(
             "Saved model after epoch {epoch} to {} at {saved_at}.",
             args.model_directory.display(),
