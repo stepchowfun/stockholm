@@ -13,7 +13,7 @@ use log::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
-    io,
+    io, mem,
 };
 use time::{Duration, OffsetDateTime, Time};
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
@@ -79,8 +79,9 @@ struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier.
     open_orders: HashMap<i32, VolatileOrder>,
 
-    // The current position in the configured contract after its initial snapshot arrives.
-    position_shares: Option<f64>,
+    // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
+    // Afterward, contracts absent from the map hold no position.
+    position_shares: Option<HashMap<i32, f64>>,
 
     // The most recently reported account equity including loan value.
     equity_with_loan_value: Option<f64>,
@@ -88,17 +89,21 @@ struct VolatileState {
     // The most recently reported initial margin requirement.
     init_margin_req: Option<f64>,
 
-    // The most recently observed bid price, if one is available.
-    bid_price: Option<f64>,
+    // The most recent valid bid for each contract, keyed by contract ID.
+    bids: HashMap<i32, Quote>,
 
-    // The source timestamp of the most recently observed valid bid price.
-    bid_price_timestamp: Option<OffsetDateTime>,
+    // The most recent valid ask for each contract, keyed by contract ID.
+    asks: HashMap<i32, Quote>,
+}
 
-    // The most recently observed ask price, if one is available.
-    ask_price: Option<f64>,
+// This price is one side of a quote, paired with its source timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quote {
+    // The quoted price.
+    price: f64,
 
-    // The source timestamp of the most recently observed valid ask price.
-    ask_price_timestamp: Option<OffsetDateTime>,
+    // The source timestamp of the quote.
+    timestamp: OffsetDateTime,
 }
 
 // This runtime state keeps durable and connection-local data behind one lock.
@@ -156,10 +161,8 @@ fn initial_volatile_state() -> VolatileState {
         position_shares: None,
         equity_with_loan_value: None,
         init_margin_req: None,
-        bid_price: None,
-        bid_price_timestamp: None,
-        ask_price: None,
-        ask_price_timestamp: None,
+        bids: HashMap::new(),
+        asks: HashMap::new(),
     }
 }
 
@@ -229,7 +232,7 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         ),
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
-        stream_positions(client, &contract, &runtime_state),
+        stream_positions(client, &runtime_state),
         stream_tick_by_tick(client, &contract, &runtime_state),
         clear_stale_quotes(&runtime_state),
     )?;
@@ -394,31 +397,37 @@ async fn stream_order_updates(
     Err(ibapi::Error::UnexpectedEndOfStream.into())
 }
 
-// Stream positions for the configured contract for the life of the connection.
+// Stream positions in every contract for the life of the connection.
 async fn stream_positions(
     client: &Client,
-    contract: &Contract,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to an initial snapshot followed by incremental position updates.
     let mut updates = client.positions().await?;
-    debug!("Streaming positions for {}…", contract.symbol);
+    debug!("Streaming positions…");
 
-    // Retain the matching position and use zero when the initial snapshot omits the contract.
+    // Collect the initial snapshot locally and publish it once complete, then apply later updates
+    // directly.
+    let mut snapshot = HashMap::new();
     while let Some(item) = updates.next().await {
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
         };
         let mut state = runtime_state.write().await;
         match update {
-            PositionUpdate::Position(position)
-                if position.contract.contract_id == contract.contract_id =>
-            {
-                state.volatile.position_shares = Some(position.position);
+            PositionUpdate::Position(position) => {
+                state
+                    .volatile
+                    .position_shares
+                    .as_mut()
+                    .unwrap_or(&mut snapshot)
+                    .insert(position.contract.contract_id, position.position);
             }
-            PositionUpdate::Position(_) => {}
             PositionUpdate::End => {
-                state.volatile.position_shares.get_or_insert(0.0_f64);
+                state
+                    .volatile
+                    .position_shares
+                    .get_or_insert_with(|| mem::take(&mut snapshot));
             }
         }
     }
@@ -432,7 +441,7 @@ async fn clear_stale_quotes(runtime_state: &RwLock<RuntimeState>) -> Result<(), 
         // Reuse the control cadence so stale prices disappear promptly after crossing the limit.
         tokio::time::sleep(RUN_DELAY).await;
         let mut state = runtime_state.write().await;
-        clear_stale_quote_prices(&mut state.volatile);
+        clear_stale_quote_prices(&mut state.volatile, OffsetDateTime::now_utc());
     }
 }
 
@@ -469,10 +478,19 @@ async fn stream_tick_by_tick(
         };
         {
             let mut state = runtime_state.write().await;
-            state.volatile.bid_price = (quote.price_bid > 0.0_f64).then_some(quote.price_bid);
-            state.volatile.bid_price_timestamp = state.volatile.bid_price.map(|_| quote.time);
-            state.volatile.ask_price = (quote.price_ask > 0.0_f64).then_some(quote.price_ask);
-            state.volatile.ask_price_timestamp = state.volatile.ask_price.map(|_| quote.time);
+            let state = &mut state.volatile;
+            update_quote(
+                &mut state.bids,
+                contract.contract_id,
+                quote.price_bid,
+                quote.time,
+            );
+            update_quote(
+                &mut state.asks,
+                contract.contract_id,
+                quote.price_ask,
+                quote.time,
+            );
         }
         debug!(
             "Tick-by-tick quote for {} ({exchange}): {quote:?}",
@@ -529,9 +547,21 @@ async fn run_control_step(
                     )
                 });
         let reserved_sell_shares = calculate_open_sell_shares(&state.open_orders, contract);
-        let sellable_shares = state
-            .position_shares
-            .map(|shares| (shares - reserved_sell_shares).max(0.0_f64).floor());
+        let sellable_shares = state.position_shares.as_ref().map(|positions| {
+            let shares = positions
+                .get(&contract.contract_id)
+                .copied()
+                .unwrap_or(0.0_f64);
+            (shares - reserved_sell_shares).max(0.0_f64).floor()
+        });
+        let bid_price = state
+            .bids
+            .get(&contract.contract_id)
+            .map(|quote| quote.price);
+        let ask_price = state
+            .asks
+            .get(&contract.contract_id)
+            .map(|quote| quote.price);
         let open_orders = format_open_orders(&state.open_orders);
         info!(
             concat!(
@@ -543,20 +573,11 @@ async fn run_control_step(
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
             buying_power.map_or_else(|| "unavailable".to_string(), |power| power.to_string()),
             open_orders,
-            state
-                .bid_price
-                .map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
-            state
-                .ask_price
-                .map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
+            bid_price.map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
+            ask_price.map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
             liquidating,
         );
-        (
-            buying_power,
-            state.bid_price,
-            state.ask_price,
-            sellable_shares,
-        )
+        (buying_power, bid_price, ask_price, sellable_shares)
     };
 
     // Choose ordinary market-making limits or a liquidation limit at the ask.
@@ -1082,27 +1103,25 @@ fn calculate_order_limits(
     }
 }
 
+// Record one side of a contract's quote, or forget it when IBKR reports no valid price.
+fn update_quote(
+    quotes: &mut HashMap<i32, Quote>,
+    contract_id: i32,
+    price: f64,
+    timestamp: OffsetDateTime,
+) {
+    if price > 0.0_f64 {
+        quotes.insert(contract_id, Quote { price, timestamp });
+    } else {
+        quotes.remove(&contract_id);
+    }
+}
+
 // Clear each quote side independently once its source timestamp exceeds the age limit.
-fn clear_stale_quote_prices(state: &mut VolatileState) {
-    let cutoff = OffsetDateTime::now_utc() - QUOTE_MAX_AGE;
-
-    // Clear a stale bid and its timestamp together.
-    if state
-        .bid_price_timestamp
-        .is_some_and(|timestamp| timestamp < cutoff)
-    {
-        state.bid_price = None;
-        state.bid_price_timestamp = None;
-    }
-
-    // Clear a stale ask and its timestamp together.
-    if state
-        .ask_price_timestamp
-        .is_some_and(|timestamp| timestamp < cutoff)
-    {
-        state.ask_price = None;
-        state.ask_price_timestamp = None;
-    }
+fn clear_stale_quote_prices(state: &mut VolatileState, now: OffsetDateTime) {
+    let cutoff = now - QUOTE_MAX_AGE;
+    state.bids.retain(|_, quote| quote.timestamp >= cutoff);
+    state.asks.retain(|_, quote| quote.timestamp >= cutoff);
 }
 
 // Determine whether an open order has expired and is eligible for another cancellation attempt.
@@ -1156,11 +1175,11 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, RuntimeState, Side, VolatileOrder, calculate_buying_power,
+        Args, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        data_or_resync, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
-        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
-        update_account_metric,
+        clear_stale_quote_prices, data_or_resync, initial_volatile_state, order_missing_at_ibkr,
+        remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
+        round_up_to_cent, update_account_metric, update_quote,
     };
     use crate::state;
     use clap::Parser;
@@ -1171,7 +1190,7 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use std::collections::HashMap;
-    use time::OffsetDateTime;
+    use time::{Duration, OffsetDateTime};
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1446,6 +1465,48 @@ mod tests {
             calculate_order_limits(Some(10.129_f64), None, true),
             (None, None),
         );
+    }
+
+    #[test]
+    fn track_quotes_per_contract() {
+        // Record valid prices for two contracts without either affecting the other.
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut quotes = HashMap::new();
+        update_quote(&mut quotes, 101_i32, 10.0_f64, now);
+        update_quote(&mut quotes, 102_i32, 20.0_f64, now);
+        assert_eq!(
+            quotes.get(&101_i32),
+            Some(&Quote {
+                price: 10.0_f64,
+                timestamp: now,
+            }),
+        );
+
+        // Forget only the contract whose latest quote has no valid price.
+        update_quote(&mut quotes, 101_i32, 0.0_f64, now);
+        assert!(!quotes.contains_key(&101_i32));
+        assert!(quotes.contains_key(&102_i32));
+    }
+
+    #[test]
+    fn clear_only_stale_quotes() {
+        // Give each contract a bid and ask on opposite sides of the age limit.
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+        let expired = now - QUOTE_MAX_AGE - Duration::seconds(1);
+        let mut state = initial_volatile_state();
+        update_quote(&mut state.bids, 101_i32, 10.0_f64, expired);
+        update_quote(&mut state.asks, 101_i32, 10.1_f64, now);
+        update_quote(&mut state.bids, 102_i32, 20.0_f64, now);
+        update_quote(&mut state.asks, 102_i32, 20.1_f64, expired);
+
+        // Clear each stale side while keeping fresh sides, including at the exact limit.
+        update_quote(&mut state.bids, 103_i32, 30.0_f64, now - QUOTE_MAX_AGE);
+        clear_stale_quote_prices(&mut state, now);
+        assert!(!state.bids.contains_key(&101_i32));
+        assert!(state.asks.contains_key(&101_i32));
+        assert!(state.bids.contains_key(&102_i32));
+        assert!(!state.asks.contains_key(&102_i32));
+        assert!(state.bids.contains_key(&103_i32));
     }
 
     #[test]
