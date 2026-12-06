@@ -47,6 +47,12 @@ Use the `run` subcommand to trade a symbol with the live strategy:
 stockholm run --symbol AAPL
 ```
 
+Add `--dry-run` to log the orders and cancellations the bot would send without sending them. A dry run doesn't write the state file either, so it can run next to a live instance that uses a different `--client-id`.
+
+```sh
+stockholm run --symbol AAPL --dry-run
+```
+
 Use the `historical` subcommand to fetch historical bars as CSV. The `date` column contains Unix timestamps in seconds. Bars with only a calendar date use midnight UTC on that date.
 
 ```sh
