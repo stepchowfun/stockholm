@@ -13,7 +13,7 @@ use log::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
-    io,
+    io, mem,
 };
 use time::{Duration, OffsetDateTime, Time};
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
@@ -79,9 +79,9 @@ struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier.
     open_orders: HashMap<i32, VolatileOrder>,
 
-    // Current positions keyed by contract ID. A traded contract is present once the initial
-    // snapshot establishes its position.
-    position_shares: HashMap<i32, f64>,
+    // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
+    // Afterward, contracts absent from the map hold no position.
+    position_shares: Option<HashMap<i32, f64>>,
 
     // The most recently reported account equity including loan value.
     equity_with_loan_value: Option<f64>,
@@ -158,7 +158,7 @@ impl Default for Args {
 fn initial_volatile_state() -> VolatileState {
     VolatileState {
         open_orders: HashMap::new(),
-        position_shares: HashMap::new(),
+        position_shares: None,
         equity_with_loan_value: None,
         init_margin_req: None,
         bids: HashMap::new(),
@@ -232,7 +232,7 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         ),
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
-        stream_positions(client, &contract, &runtime_state),
+        stream_positions(client, &runtime_state),
         stream_tick_by_tick(client, &contract, &runtime_state),
         clear_stale_quotes(&runtime_state),
     )?;
@@ -400,14 +400,15 @@ async fn stream_order_updates(
 // Stream positions in every contract for the life of the connection.
 async fn stream_positions(
     client: &Client,
-    contract: &Contract,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to an initial snapshot followed by incremental position updates.
     let mut updates = client.positions().await?;
     debug!("Streaming positions…");
 
-    // Retain every position and use zero when the initial snapshot omits the traded contract.
+    // Collect the initial snapshot locally and publish it once complete, then apply later updates
+    // directly.
+    let mut snapshot = HashMap::new();
     while let Some(item) = updates.next().await {
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
@@ -418,14 +419,15 @@ async fn stream_positions(
                 state
                     .volatile
                     .position_shares
+                    .as_mut()
+                    .unwrap_or(&mut snapshot)
                     .insert(position.contract.contract_id, position.position);
             }
             PositionUpdate::End => {
                 state
                     .volatile
                     .position_shares
-                    .entry(contract.contract_id)
-                    .or_insert(0.0_f64);
+                    .get_or_insert_with(|| mem::take(&mut snapshot));
             }
         }
     }
@@ -545,10 +547,13 @@ async fn run_control_step(
                     )
                 });
         let reserved_sell_shares = calculate_open_sell_shares(&state.open_orders, contract);
-        let sellable_shares = state
-            .position_shares
-            .get(&contract.contract_id)
-            .map(|shares| (shares - reserved_sell_shares).max(0.0_f64).floor());
+        let sellable_shares = state.position_shares.as_ref().map(|positions| {
+            let shares = positions
+                .get(&contract.contract_id)
+                .copied()
+                .unwrap_or(0.0_f64);
+            (shares - reserved_sell_shares).max(0.0_f64).floor()
+        });
         let bid_price = state
             .bids
             .get(&contract.contract_id)
