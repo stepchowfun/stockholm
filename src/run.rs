@@ -118,7 +118,9 @@ struct RuntimeState {
     // The state rebuilt from Interactive Brokers for each connection.
     volatile: VolatileState,
 
-    // Whether orders and cancellations are only logged and state changes stay in memory.
+    // Whether orders and cancellations are only logged and state changes stay in memory. This is a
+    // setting fixed for the whole run rather than state; it lives here so every function that
+    // saves state can see it.
     dry_run: bool,
 }
 
