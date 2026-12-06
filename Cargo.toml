@@ -1,6 +1,6 @@
 [package]
 name = "stockholm"
-version = "0.2.55"
+version = "0.2.56"
 edition = "2024"
 description = "A laboratory for algorithmic trading."
 documentation = "https://github.com/stepchowfun/stockholm"

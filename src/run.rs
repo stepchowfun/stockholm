@@ -72,6 +72,10 @@ pub struct Args {
         value_parser = parse_positive_percent
     )]
     initial_margin_requirement: f64,
+
+    /// Log orders and cancellations instead of sending them, and leave the state file untouched.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 // This connection-local state tracks values that do not need to survive a restart.
@@ -113,6 +117,9 @@ struct RuntimeState {
 
     // The state rebuilt from Interactive Brokers for each connection.
     volatile: VolatileState,
+
+    // Whether orders and cancellations are only logged and state changes stay in memory.
+    dry_run: bool,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -150,7 +157,17 @@ impl Default for Args {
             symbol: DEFAULT_SYMBOL.to_string(),
             buying_power_buffer: DEFAULT_BUYING_POWER_BUFFER,
             initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
+            dry_run: false,
         }
+    }
+}
+
+// Save the persistent state, except in a dry run, which must not disturb a live instance's file.
+fn save_state(state: &RuntimeState) -> io::Result<()> {
+    if state.dry_run {
+        Ok(())
+    } else {
+        state::save(&state.persistent)
     }
 }
 
@@ -168,6 +185,11 @@ fn initial_volatile_state() -> VolatileState {
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+    // Make it clear from the start that no orders will reach Interactive Brokers.
+    if args.dry_run {
+        info!("Dry run: orders and cancellations will be logged but not sent.");
+    }
+
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
         // Connect to the configured TWS or IB Gateway instance for this attempt.
@@ -215,6 +237,7 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
             state::initial()
         }),
         volatile: initial_volatile_state(),
+        dry_run: args.dry_run,
     });
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
@@ -640,7 +663,7 @@ async fn cancel_expired_orders(
     liquidating: bool,
 ) -> Result<(), Box<dyn Error>> {
     // Join order representations and persist cancellation attempts under one state guard.
-    let cancellation_attempts = {
+    let (cancellation_attempts, dry_run) = {
         let mut state = runtime_state.write().await;
         let volatile_orders = state
             .volatile
@@ -665,16 +688,20 @@ async fn cancel_expired_orders(
             }
         }
         if !attempts.is_empty() {
-            state::save(&state.persistent)?;
+            save_state(&state)?;
         }
-        attempts
+        (attempts, state.dry_run)
     };
 
     // Send every due cancellation and leave resources reserved until terminal updates arrive or
-    // IBKR reports that it has no such order.
+    // IBKR reports that it has no such order. A dry run only logs the cancellations.
     for (order_id, order_ref) in cancellation_attempts {
-        info!("Cancelling expired order {order_id} ({order_ref})…");
-        let _subscription = client.cancel_order(order_id).await?;
+        if dry_run {
+            info!("Dry run: would cancel expired order {order_id} ({order_ref}).");
+        } else {
+            info!("Cancelling expired order {order_id} ({order_ref})…");
+            let _subscription = client.cancel_order(order_id).await?;
+        }
     }
 
     Ok(())
@@ -707,6 +734,15 @@ async fn place_limit_buy(
         .build()?;
     order.include_early = true;
 
+    // Log the order instead of recording and submitting it during a dry run.
+    if runtime_state.read().await.dry_run {
+        info!(
+            "Dry run: would submit limit buy ({order_ref}): {shares} {} @ ${limit:.2}",
+            contract.symbol,
+        );
+        return Ok(());
+    }
+
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
     {
@@ -728,7 +764,7 @@ async fn place_limit_buy(
                 remaining_shares: shares,
             },
         );
-        state::save(&state.persistent)?;
+        save_state(&state)?;
     }
 
     // Submit the order only after its state has been safely persisted.
@@ -761,6 +797,15 @@ async fn place_limit_sell(
         .build()?;
     order.include_early = true;
 
+    // Log the order instead of recording and submitting it during a dry run.
+    if runtime_state.read().await.dry_run {
+        info!(
+            "Dry run: would submit limit sell ({order_ref}): {shares} {} @ ${limit:.2}",
+            contract.symbol,
+        );
+        return Ok(());
+    }
+
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
     {
@@ -782,7 +827,7 @@ async fn place_limit_sell(
                 remaining_shares: shares,
             },
         );
-        state::save(&state.persistent)?;
+        save_state(&state)?;
     }
 
     // Submit the order only after its state has been safely persisted.
@@ -841,7 +886,7 @@ async fn fetch_orders(
             .open_orders
             .retain(|_, order| open_order_refs.contains(&order.order_ref));
         if state.persistent.open_orders.len() != previous_len {
-            state::save(&state.persistent)?;
+            save_state(&state)?;
         }
     }
 
@@ -944,7 +989,7 @@ async fn update_open_order(
         true
     };
     if changed {
-        state::save(&state.persistent)?;
+        save_state(&state)?;
     }
 
     Ok(())
@@ -971,7 +1016,7 @@ async fn update_order_status(
         false
     };
     if persistent_changed {
-        state::save(&state.persistent)?;
+        save_state(&state)?;
     }
 
     Ok(())
@@ -1004,7 +1049,7 @@ async fn forget_missing_order(
 
     // Remove both representations and persist the removal under one state guard.
     if remove_open_order(&mut state, order_id, None) {
-        state::save(&state.persistent)?;
+        save_state(&state)?;
     }
 
     Ok(true)
@@ -1208,6 +1253,15 @@ mod tests {
         assert_eq!(cli.args.symbol, "SOXL");
         assert!((cli.args.buying_power_buffer - 20.0_f64).abs() < f64::EPSILON);
         assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
+        assert!(!cli.args.dry_run);
+    }
+
+    #[test]
+    fn dry_run_flag() {
+        // Confirm the run command accepts the dry-run flag.
+        let cli = TestCli::try_parse_from(["run", "--dry-run"]).unwrap();
+
+        assert!(cli.args.dry_run);
     }
 
     #[test]
@@ -1344,6 +1398,7 @@ mod tests {
         let mut state = RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
+            dry_run: false,
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
             state.persistent.open_orders.push(state::OpenOrder {
@@ -1522,6 +1577,7 @@ mod tests {
         let state = RwLock::new(RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
+            dry_run: false,
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
             .await
