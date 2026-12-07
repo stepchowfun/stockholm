@@ -94,7 +94,7 @@ pub struct Args {
     dropout: f64,
 
     /// Seed used for model initialization and training-data shuffling.
-    #[arg(long, default_value_t = 42)]
+    #[arg(long, default_value_t = 0)]
     seed: u64,
 
     /// Directory where the trained model and its configuration will be saved.
@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(args.epochs, 5);
         assert!((args.learning_rate - 1e-4_f64).abs() < f64::EPSILON);
         assert!((args.dropout - 0.5_f64).abs() < f64::EPSILON);
-        assert_eq!(args.seed, 42);
+        assert_eq!(args.seed, 0);
         assert_eq!(args.model_directory, PathBuf::from("model"));
     }
 

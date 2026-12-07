@@ -52,6 +52,13 @@ stockholm backtest --strategy market-maker-grid --data-paths historical_data/202
 stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
+Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. Run either subcommand with `--help` for its data and configuration options.
+
+```sh
+stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
+stockholm infer --input-path historical_data/2026-12-04.csv.gz
+```
+
 Use the `run` subcommand to trade a symbol with the live strategy:
 
 ```sh
@@ -62,13 +69,6 @@ Add `--dry-run` to log the orders and cancellations the bot would send without s
 
 ```sh
 stockholm run --symbol AAPL --dry-run
-```
-
-Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate timestamped probabilities for the lower barrier being reached first, the upper barrier being reached first, or neither barrier being reached. Run either subcommand with `--help` for its data and configuration options.
-
-```sh
-stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
-stockholm infer --input-path historical_data/2026-12-04.csv.gz
 ```
 
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:
