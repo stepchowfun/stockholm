@@ -18,17 +18,16 @@ Here are the supported command-line options:
 Usage: stockholm [OPTIONS] [COMMAND]
 
 Commands:
-  backtest    Backtest a trading strategy
-  run         Run the trading bot (default)
-  historical  Fetch historical market data as CSV
-  infer       Run inference with a trained neural network
-  train       Train a neural network on historical stock data
-  help        Print this message or the help of the given subcommand(s)
+  backtest  Backtest a trading strategy
+  run       Run the trading bot (default)
+  infer     Run inference with a trained neural network
+  train     Train a neural network on historical stock data
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
+  -v, --version                Print version
       --address <ADDRESS>      Address of the running TWS or IB Gateway API [default: 127.0.0.1:4001]
       --client-id <CLIENT_ID>  Client ID to use for the API connection [default: 100]
-  -v, --version                Print version
   -h, --help                   Print help
 ```
 
@@ -51,12 +50,6 @@ Add `--dry-run` to log the orders and cancellations the bot would send without s
 
 ```sh
 stockholm run --symbol AAPL --dry-run
-```
-
-Use the `historical` subcommand to fetch historical bars as CSV. The `date` column contains Unix timestamps in seconds. Bars with only a calendar date use midnight UTC on that date.
-
-```sh
-stockholm historical --start 2026-07-31T13:30:00Z --end 2026-07-31T20:00:00Z --symbol SOXL --interval MIN5
 ```
 
 Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate timestamped probabilities for the lower barrier being reached first, the upper barrier being reached first, or neither barrier being reached. Run either subcommand with `--help` for its data and configuration options.
