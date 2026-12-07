@@ -147,8 +147,10 @@ tasks:
     excluded_input_paths:
       - .git
 
-      # Keep this in sync with [group:excluded_input_paths].
+      # Keep this in sync with [group:excluded_input_paths]. Unlike `.gitignore`, this also leaves
+      # out the example data, which the linters don't need.
       - artifacts
+      - historical_data
       - inference
       - model
       - target
@@ -178,6 +180,34 @@ tasks:
         echo 'There are lines spanning more than 100 columns.' >&2
         exit 1
       fi
+
+  test_examples:
+    description: Run every data subcommand on the example data.
+    dependencies:
+      - build
+    input_paths:
+      - historical_data/examples
+    command: |
+      # Use the example days in chronological order, holding out the last one for validation.
+      days=(historical_data/examples/*.csv.gz)
+      training_days=("${days[@]:0:${#days[@]}-1}")
+      validation_day="${days[${#days[@]}-1]}"
+      work="$(mktemp -d)"
+
+      # Run each backtest strategy that doesn't need a model, with a small grid for speed.
+      cargo-offline run -- backtest --strategy buy-and-hold --data-paths "${days[@]}"
+      cargo-offline run -- backtest --strategy market-maker --data-paths "${days[@]}"
+      cargo-offline run -- backtest --strategy market-maker-grid --data-paths "${days[@]}" \
+        --buy-ttls 60,300 --sell-ttls 60,300 --discount-percentages 0.1,1 \
+        --markup-percentages 0.1,1 --bet-sizes 100
+
+      # Train a model briefly, then use it for inference and the neural-net backtest.
+      cargo-offline run -- train --training-paths "${training_days[@]}" \
+        --validation-paths "$validation_day" --epochs 1 --model-directory "$work/model"
+      cargo-offline run -- infer --model-directory "$work/model" \
+        --input-path "$validation_day" --output-path "$work/inference.csv"
+      cargo-offline run -- backtest --strategy neural-net --model-directory "$work/model" \
+        --data-paths "${days[@]}"
 
   run:
     description: Run the program.

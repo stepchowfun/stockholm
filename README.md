@@ -31,13 +31,25 @@ Options:
   -h, --help                   Print help
 ```
 
-You can evaluate the buy-and-hold, market-maker, and market-maker grid-search strategies over historical CSV files with the `backtest` subcommand. Run `stockholm backtest --help` for the available strategy parameters.
+The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol` (AAPL by default). Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download them with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials and skips weekends, market holidays, and days already downloaded:
 
 ```sh
-stockholm backtest --strategy buy-and-hold --data-paths historical_data/validation/*.csv
-stockholm backtest --strategy market-maker --data-paths historical_data/validation/*.csv
-stockholm backtest --strategy market-maker-grid --data-paths historical_data/training/*.csv
-stockholm backtest --strategy neural-net --data-paths historical_data/validation/*.csv
+./download_data.rb 2026-11-02 2026-12-04
+```
+
+The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. CI runs every data subcommand on those examples. They contain only AAPL and MSFT and were created with the `--tickers` option:
+
+```sh
+./download_data.rb --tickers AAPL,MSFT --output-directory historical_data/examples 2026-11-30 2026-12-04
+```
+
+You can evaluate the buy-and-hold, market-maker, market-maker grid-search, and neural-net strategies with the `backtest` subcommand. Run `stockholm backtest --help` for the available strategy parameters.
+
+```sh
+stockholm backtest --strategy buy-and-hold --data-paths historical_data/2026-12-*.csv.gz
+stockholm backtest --strategy market-maker --data-paths historical_data/2026-12-*.csv.gz
+stockholm backtest --strategy market-maker-grid --data-paths historical_data/2026-11-*.csv.gz
+stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
 Use the `run` subcommand to trade a symbol with the live strategy:
@@ -55,15 +67,8 @@ stockholm run --symbol AAPL --dry-run
 Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate timestamped probabilities for the lower barrier being reached first, the upper barrier being reached first, or neither barrier being reached. Run either subcommand with `--help` for its data and configuration options.
 
 ```sh
-stockholm train --training-paths monday.csv tuesday.csv --validation-paths wednesday.csv
-stockholm infer
-```
-
-Generate SVG overlays of the open price and `upper_probability - lower_probability` for every validation file with the plotting script. Pass one or more CSV paths to plot a different selection.
-
-```sh
-./plot_inference.rb
-./plot_inference.rb historical_data/training/SOXL-2026-06-15.csv
+stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
+stockholm infer --input-path historical_data/2026-12-04.csv.gz
 ```
 
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:

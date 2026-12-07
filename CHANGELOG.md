@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.58] - 2026-12-06
+
+### Added
+
+- Add `download_data.rb`, which downloads daily files of minute aggregates from Massive.
+- Add a `--symbol` option to the `backtest`, `train`, and `infer` subcommands.
+
+### Changed
+
+- Read market data from Massive's minute aggregates, which cover every ticker and can be gzip-compressed, instead of per-ticker CSVs of one-second bars. Models trained on one-second bars need to be retrained.
+- Change the default `--symbol` from SOXL to AAPL.
+
+### Removed
+
+- Remove the bundled one-second SOXL data, keeping a few small example days of AAPL and MSFT data from Massive instead.
+- Remove `plot_inference.rb`.
+
 ## [0.2.57] - 2026-12-06
 
 ### Removed

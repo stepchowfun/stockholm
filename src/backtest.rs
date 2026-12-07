@@ -1,24 +1,18 @@
 use crate::{
+    DEFAULT_SYMBOL,
     infer::{OutcomeProbabilities, Predictor},
+    market_data::{BAR_SECONDS, Bar as MarketBar, load_bars},
     run::{LIQUIDATION_END_TIME, LIQUIDATION_START_TIME},
-    train::{INPUTS, MARKET_CLOSE_TIME, MARKET_OPEN_TIME, MAXIMUM_DECREASE, TARGET_INCREASE},
+    train::{
+        INPUTS, MARKET_CLOSE_TIME, MARKET_OPEN_TIME, MAXIMUM_DECREASE, TARGET_INCREASE, model_price,
+    },
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use log::info;
 use rayon::prelude::*;
-use std::{error::Error, fs, path::PathBuf, sync::Mutex};
-use time::{OffsetDateTime, Time};
+use std::{error::Error, path::PathBuf, sync::Mutex};
+use time::OffsetDateTime;
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
-
-// These Eastern times bound the unreliable early-morning trade-reporting window.
-pub const UNRELIABLE_DATA_START_TIME: Time = match Time::from_hms(4, 0, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The unreliable data start time must be valid."),
-};
-pub const UNRELIABLE_DATA_END_TIME: Time = match Time::from_hms(4, 15, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The unreliable data end time must be valid."),
-};
 
 // This convention annualizes statistics calculated from one return per trading day.
 const TRADING_DAYS_PER_YEAR: f64 = 252.0_f64;
@@ -39,9 +33,13 @@ pub struct Args {
     #[arg(long, value_enum)]
     strategy: Strategy,
 
-    /// CSV files containing historical market data. Required by every strategy.
+    /// Massive minute-aggregate files (`.csv` or `.csv.gz`), one per trading day.
     #[arg(long, required = true, num_args = 1..)]
     data_paths: Vec<PathBuf>,
+
+    /// Ticker whose bars are simulated.
+    #[arg(long, default_value = DEFAULT_SYMBOL)]
+    symbol: String,
 
     /// Starting cash used by every strategy.
     #[arg(long, default_value_t = 1_000_000.0, value_parser = parse_positive_f64)]
@@ -131,7 +129,7 @@ pub struct Args {
 // This bar contains the timestamp and prices needed to simulate order timing and fills.
 struct Bar {
     timestamp: i64,
-    open: f32,
+    open: f64,
     low: f64,
     high: f64,
     close: f64,
@@ -214,36 +212,26 @@ struct GridResult {
 
 // Backtest a trading strategy.
 pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
-    // Sort by filename so every strategy receives data in one deterministic order.
-    let mut data_paths = args.data_paths.iter().collect::<Vec<_>>();
-    data_paths.sort();
-
-    // Load every sorted file before dispatching to the selected strategy.
-    let files = data_paths
-        .into_iter()
-        .map(|path| {
-            let contents = fs::read_to_string(path)
-                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-            Ok((path.clone(), contents))
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    // Load every trading day once, before dispatching to the selected strategy.
+    let days = load_days(&args.data_paths, &args.symbol)?;
 
     // Evaluate the selected strategy and print its result to standard output.
     match args.strategy {
         Strategy::BuyAndHold => {
-            let final_value = buy_and_hold(&files, args.initial_cash)?;
+            let final_value = buy_and_hold(&days, args.initial_cash)?;
             println!("{final_value}");
         }
         Strategy::MarketMaker => {
-            let result = market_maker(&files, args)?;
-            print_market_maker_result(None, &result, market_maker_config(args));
+            let config = market_maker_config(args);
+            let result = simulate_market_maker(&days, config, true)?;
+            print_market_maker_result(None, &result, config);
         }
         Strategy::MarketMakerGrid => {
-            let result = market_maker_grid(&files, args)?;
+            let result = market_maker_grid(&days, args)?;
             print_grid_result(&result);
         }
         Strategy::NeuralNet => {
-            let result = model_strategy(&files, args)?;
+            let result = model_strategy(&days, args)?;
             print_model_result(&result, args);
         }
     }
@@ -252,16 +240,12 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
 }
 
 // Backtest confidence-weighted orders produced by one saved model.
-fn model_strategy(
-    files: &[(PathBuf, String)],
-    args: &Args,
-) -> Result<MarketMakerResult, Box<dyn Error>> {
-    // Parse market data and restore the model only once for the complete simulation.
-    let days = parse_days(files)?;
+fn model_strategy(days: &[Day], args: &Args) -> Result<MarketMakerResult, Box<dyn Error>> {
+    // Restore the model only once for the complete simulation.
     let predictor = Predictor::load(&args.model_directory)?;
     let mut final_value = args.initial_cash;
     let mut daily_returns = Vec::with_capacity(days.len());
-    for day in &days {
+    for day in days {
         let initial_value = final_value;
         final_value = simulate_model_day(day, initial_value, args, &predictor)?;
         daily_returns.push(final_value / initial_value - 1.0_f64);
@@ -326,10 +310,11 @@ fn simulate_model_day(
         if !is_model_market_hours(bar.timestamp)? {
             continue;
         }
-        if previous_model_timestamp.is_none_or(|timestamp| timestamp + 1 != bar.timestamp) {
+        if previous_model_timestamp.is_none_or(|timestamp| timestamp + BAR_SECONDS != bar.timestamp)
+        {
             model_prices.clear();
         }
-        model_prices.push(bar.open);
+        model_prices.push(model_price(bar.open));
         previous_model_timestamp = Some(bar.timestamp);
         if model_prices.len() < INPUTS + 1 {
             continue;
@@ -495,24 +480,8 @@ fn is_model_market_hours(timestamp: i64) -> Result<bool, Box<dyn Error>> {
     Ok(eastern_time >= MARKET_OPEN_TIME && eastern_time < MARKET_CLOSE_TIME)
 }
 
-// Simulate repeatedly buying below and selling above the current market price.
-fn market_maker(
-    files: &[(PathBuf, String)],
-    args: &Args,
-) -> Result<MarketMakerResult, Box<dyn Error>> {
-    // Parse each chronological trading day before changing the simulated portfolio.
-    let days = parse_days(files)?;
-    simulate_market_maker(&days, market_maker_config(args), true)
-}
-
 // Evaluate nearby parameter combinations and return the winners by return and Sharpe ratio.
-fn market_maker_grid(
-    files: &[(PathBuf, String)],
-    args: &Args,
-) -> Result<GridResult, Box<dyn Error>> {
-    // Parse the historical days once because every candidate uses identical market data.
-    let days = parse_days(files)?;
-
+fn market_maker_grid(days: &[Day], args: &Args) -> Result<GridResult, Box<dyn Error>> {
     // Count the Cartesian product before allocating its configurations.
     let total_candidates = args.buy_ttls.len()
         * args.sell_ttls.len()
@@ -549,7 +518,7 @@ fn market_maker_grid(
         .par_iter()
         .map(|&config| {
             let result =
-                simulate_market_maker(&days, config, false).map_err(|error| error.to_string())?;
+                simulate_market_maker(days, config, false).map_err(|error| error.to_string())?;
             let mut completed_candidates = completed_candidates
                 .lock()
                 .map_err(|error| format!("failed to lock grid-search progress: {error}"))?;
@@ -975,81 +944,25 @@ fn print_config_fields(config: MarketMakerConfig) {
     println!("  Bet size: {}%", config.bet_size);
 }
 
-// Parse the timestamped bars needed to simulate each input file as one trading day.
-fn parse_days(files: &[(PathBuf, String)]) -> Result<Vec<Day>, Box<dyn Error>> {
-    // Preserve sorted day and record order while validating each price.
-    let mut days = Vec::with_capacity(files.len());
-    for (path, contents) in files {
-        let mut reader = csv::Reader::from_reader(contents.as_bytes());
-        let headers = reader.headers()?;
-        let timestamp_index = column_index(headers, path, "date")?;
-        let open_index = headers.iter().position(|header| header == "open");
-        let low_index = column_index(headers, path, "low")?;
-        let high_index = column_index(headers, path, "high")?;
-        let close_index = column_index(headers, path, "close")?;
-        let records = reader.records().collect::<Result<Vec<_>, _>>()?;
-        if records.is_empty() {
-            return Err(format!("{} must contain at least one data row", path.display()).into());
-        }
-        let mut bars = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let line = index + 2;
-            let timestamp = parse_timestamp(
-                record.get(timestamp_index),
-                path,
-                &format!("date on line {line}"),
-            )?;
-            if is_unreliable_early_data(timestamp) {
-                continue;
-            }
-            let open = match open_index {
-                Some(open_index) => parse_model_price(
-                    record.get(open_index),
-                    path,
-                    &format!("open on line {line}"),
-                )?,
-                None => parse_model_price(
-                    record.get(close_index),
-                    path,
-                    &format!("close on line {line}"),
-                )?,
-            };
-            bars.push(Bar {
-                timestamp: timestamp.unix_timestamp(),
-                open,
-                low: parse_price(record.get(low_index), path, &format!("low on line {line}"))?,
-                high: parse_price(
-                    record.get(high_index),
-                    path,
-                    &format!("high on line {line}"),
-                )?,
-                close: parse_price(
-                    record.get(close_index),
-                    path,
-                    &format!("close on line {line}"),
-                )?,
-                liquidate: is_liquidating(timestamp),
-            });
-        }
+// Load one ticker's bars from each file as one trading day, in filename order.
+fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>> {
+    // Sort by filename so every strategy receives the days in one deterministic order.
+    let mut paths = paths.iter().collect::<Vec<_>>();
+    paths.sort();
 
-        // Require at least one usable bar after applying the early-data filter.
-        if bars.is_empty() {
-            return Err(format!(
-                "{} must contain at least one row outside the unreliable early-data window",
-                path.display(),
-            )
-            .into());
-        }
-
-        let filename = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_str()
-            .ok_or_else(|| format!("{} is not a valid UTF-8 path", path.display()))?
-            .to_owned();
-
-        days.push(Day { filename, bars });
-    }
+    // Name each day after its source file for event logs.
+    let days = paths
+        .into_iter()
+        .map(|path| {
+            let filename = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_str()
+                .ok_or_else(|| format!("{} is not a valid UTF-8 path", path.display()))?
+                .to_owned();
+            day(filename, &load_bars(path, symbol)?)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     if days.is_empty() {
         return Err("at least one data file is required".into());
     }
@@ -1057,26 +970,23 @@ fn parse_days(files: &[(PathBuf, String)]) -> Result<Vec<Day>, Box<dyn Error>> {
     Ok(days)
 }
 
-// Parse one required Unix timestamp with a contextual error.
-fn parse_timestamp(
-    value: Option<&str>,
-    path: &std::path::Path,
-    description: &str,
-) -> Result<OffsetDateTime, Box<dyn Error>> {
-    // Reject missing, noninteger, and out-of-range timestamps before simulation.
-    let value = value.ok_or_else(|| format!("{} is missing its {description}", path.display()))?;
-    let timestamp = value
-        .parse::<i64>()
-        .map_err(|error| format!("invalid {description} in {}: {error}", path.display()))?;
-    OffsetDateTime::from_unix_timestamp(timestamp)
-        .map_err(|error| format!("invalid {description} in {}: {error}", path.display()).into())
-}
+// Mark which of one day's bars fall in the liquidation window.
+fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
+    let bars = bars
+        .iter()
+        .map(|bar| {
+            Ok(Bar {
+                timestamp: bar.timestamp,
+                open: bar.open,
+                low: bar.low,
+                high: bar.high,
+                close: bar.close,
+                liquidate: is_liquidating(OffsetDateTime::from_unix_timestamp(bar.timestamp)?),
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
 
-// Identify trade reports that cannot be treated as contemporaneous fill opportunities.
-fn is_unreliable_early_data(timestamp: OffsetDateTime) -> bool {
-    let eastern_time = timestamp.to_timezone(NEW_YORK).time();
-
-    eastern_time >= UNRELIABLE_DATA_START_TIME && eastern_time < UNRELIABLE_DATA_END_TIME
+    Ok(Day { filename, bars })
 }
 
 // Identify bars inside the shared Eastern-time liquidation window.
@@ -1086,116 +996,20 @@ fn is_liquidating(timestamp: OffsetDateTime) -> bool {
     eastern_time >= LIQUIDATION_START_TIME && eastern_time < LIQUIDATION_END_TIME
 }
 
-// Locate one required CSV column.
-fn column_index(
-    headers: &csv::StringRecord,
-    path: &std::path::Path,
-    name: &str,
-) -> Result<usize, Box<dyn Error>> {
-    // Report the source file when a required market-data field is absent.
-    headers
-        .iter()
-        .position(|header| header == name)
-        .ok_or_else(|| format!("{} must contain a {name} column", path.display()).into())
-}
+// Calculate the final value produced by buying at the first open and marking to the final close.
+fn buy_and_hold(days: &[Day], initial_cash: f64) -> Result<f64, Box<dyn Error>> {
+    let first_open = days
+        .first()
+        .and_then(|day| day.bars.first())
+        .ok_or("at least one bar is required")?
+        .open;
+    let last_close = days
+        .last()
+        .and_then(|day| day.bars.last())
+        .ok_or("at least one bar is required")?
+        .close;
 
-// Calculate the final value produced by buying first and marking to the final close.
-fn buy_and_hold(files: &[(PathBuf, String)], initial_cash: f64) -> Result<f64, Box<dyn Error>> {
-    // Read the first open and final close while requiring data in every input file.
-    let mut first_open = None;
-    let mut last_close = None;
-    for (path, contents) in files {
-        let mut reader = csv::Reader::from_reader(contents.as_bytes());
-        let headers = reader.headers()?;
-        let timestamp_index = column_index(headers, path, "date")?;
-        let open_index = headers
-            .iter()
-            .position(|header| header == "open")
-            .ok_or_else(|| format!("{} must contain an open column", path.display()))?;
-        let close_index = headers
-            .iter()
-            .position(|header| header == "close")
-            .ok_or_else(|| format!("{} must contain a close column", path.display()))?;
-        let records = reader.records().collect::<Result<Vec<_>, _>>()?;
-        let mut first_record = None;
-        let mut last_record = None;
-        for (index, record) in records.iter().enumerate() {
-            let line = index + 2;
-            let timestamp = parse_timestamp(
-                record.get(timestamp_index),
-                path,
-                &format!("date on line {line}"),
-            )?;
-            if is_unreliable_early_data(timestamp) {
-                continue;
-            }
-            first_record.get_or_insert(record);
-            last_record = Some(record);
-        }
-        let first_record = first_record.ok_or_else(|| {
-            format!(
-                "{} must contain at least one row outside the unreliable early-data window",
-                path.display(),
-            )
-        })?;
-        let last_record = last_record.unwrap();
-
-        // Parse finite positive prices before using the boundary records.
-        let open = parse_price(first_record.get(open_index), path, "opening")?;
-        let close = parse_price(last_record.get(close_index), path, "closing")?;
-        first_open.get_or_insert(open);
-        last_close = Some(close);
-    }
-
-    let first_open = first_open.ok_or("at least one data file is required")?;
-    let shares = initial_cash / first_open;
-    Ok(shares * last_close.unwrap())
-}
-
-// Parse one required boundary price with a contextual error.
-fn parse_price(
-    value: Option<&str>,
-    path: &std::path::Path,
-    description: &str,
-) -> Result<f64, Box<dyn Error>> {
-    // Reject missing, nonnumeric, nonfinite, and nonpositive prices consistently.
-    let value =
-        value.ok_or_else(|| format!("{} is missing its {description} price", path.display()))?;
-    let price = value
-        .parse::<f64>()
-        .map_err(|error| format!("invalid {description} price in {}: {error}", path.display()))?;
-    if !price.is_finite() || price <= 0.0_f64 {
-        return Err(format!(
-            "{description} price in {} must be finite and positive",
-            path.display(),
-        )
-        .into());
-    }
-
-    Ok(price)
-}
-
-// Parse one model input price directly at the precision used during training.
-fn parse_model_price(
-    value: Option<&str>,
-    path: &std::path::Path,
-    description: &str,
-) -> Result<f32, Box<dyn Error>> {
-    // Apply the same finite-positive validation as the simulation price parser.
-    let value =
-        value.ok_or_else(|| format!("{} is missing its {description} price", path.display()))?;
-    let price = value
-        .parse::<f32>()
-        .map_err(|error| format!("invalid {description} price in {}: {error}", path.display()))?;
-    if !price.is_finite() || price <= 0.0_f32 {
-        return Err(format!(
-            "{description} price in {} must be finite and positive",
-            path.display(),
-        )
-        .into());
-    }
-
-    Ok(price)
+    Ok(initial_cash / first_open * last_close)
 }
 
 // Parse a finite positive floating-point command-line argument.
@@ -1246,14 +1060,12 @@ fn parse_percent(value: &str) -> Result<f64, String> {
 mod tests {
     use super::{
         Args, Bar, Day, MarketMakerConfig, ModelSellKind, OwnedLot, Strategy,
-        TRADING_DAYS_PER_YEAR, annualized_sharpe_ratio, buy_and_hold, is_unreliable_early_data,
-        market_maker, market_maker_grid, model_order_scale, parse_days,
-        reconcile_model_sell_orders, simulate_market_maker,
+        TRADING_DAYS_PER_YEAR, annualized_sharpe_ratio, buy_and_hold, day, market_maker_config,
+        market_maker_grid, model_order_scale, reconcile_model_sell_orders, simulate_market_maker,
     };
-    use crate::{Cli, Subcommand, infer::OutcomeProbabilities};
+    use crate::{Cli, Subcommand, infer::OutcomeProbabilities, market_data::Bar as MarketBar};
     use clap::Parser;
     use std::path::PathBuf;
-    use time::OffsetDateTime;
 
     #[test]
     fn parse_backtest_subcommand() {
@@ -1283,6 +1095,7 @@ mod tests {
         assert!((args.discount_percent - 0.25).abs() < f64::EPSILON);
         assert!((args.markup_percent - 0.25).abs() < f64::EPSILON);
         assert!((args.bet_size - 80.0).abs() < f64::EPSILON);
+        assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.model_directory, PathBuf::from("model"));
         assert!((args.order_density - 1.0).abs() < f64::EPSILON);
         assert_eq!(args.buy_ttls.len(), 12);
@@ -1351,116 +1164,62 @@ mod tests {
     #[test]
     fn mark_liquidation_by_eastern_time() {
         // Apply the shared inclusive start and exclusive end to historical bars.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,low,high,close\n",
-                "1786391099,100,100,100\n",
-                "1786391100,100,100,100\n",
-                "1786406699,100,100,100\n",
-                "1786406700,100,100,100\n",
-            )
-            .to_string(),
-        )];
-
-        let days = parse_days(&files).unwrap();
-        let liquidation_flags = days[0]
-            .bars
-            .iter()
-            .map(|bar| bar.liquidate)
-            .collect::<Vec<_>>();
+        let day = prices_day(
+            "prices.csv",
+            &[
+                row(1_786_391_099, 100.0, 100.0, 100.0),
+                row(1_786_391_100, 100.0, 100.0, 100.0),
+                row(1_786_406_699, 100.0, 100.0, 100.0),
+                row(1_786_406_700, 100.0, 100.0, 100.0),
+            ],
+        );
+        let liquidation_flags = day.bars.iter().map(|bar| bar.liquidate).collect::<Vec<_>>();
 
         assert_eq!(liquidation_flags, vec![false, true, true, false]);
     }
 
     #[test]
-    fn exclude_early_data_across_eastern_time_offsets() {
-        // Apply the same inclusive start and exclusive end in daylight and standard time.
-        for start in [1_784_016_000_i64, 1_767_949_200_i64] {
-            assert!(!is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start - 1).unwrap(),
-            ));
-            assert!(is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start).unwrap(),
-            ));
-            assert!(is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start + 899).unwrap(),
-            ));
-            assert!(!is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start + 900).unwrap(),
-            ));
-        }
-    }
-
-    #[test]
-    fn discard_unreliable_rows_before_parsing_market_maker_prices() {
-        // Ignore malformed prices in the excluded window and retain the 4:15 a.m. boundary.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,low,high,close\n",
-                "1784016000,invalid,invalid,invalid\n",
-                "1784016899,invalid,invalid,invalid\n",
-                "1784016900,100,101,100\n",
-            )
-            .to_string(),
-        )];
-
-        let days = parse_days(&files).unwrap();
-
-        assert_eq!(days[0].bars.len(), 1);
-        assert_eq!(days[0].bars[0].timestamp, 1_784_016_900);
-    }
-
-    #[test]
-    fn calculate_buy_and_hold_from_chronological_files() {
+    fn calculate_buy_and_hold_from_chronological_days() {
         // Confirm the strategy uses the first open and final close it receives.
-        let files = vec![
-            (
-                PathBuf::from("monday.csv"),
-                "date,open,close\n1000,100,110\n1001,110,120\n".to_string(),
-            ),
-            (
-                PathBuf::from("tuesday.csv"),
-                "date,open,close\n2000,200,210\n2001,210,230\n".to_string(),
-            ),
+        fn bar(timestamp: i64, open: f64, close: f64) -> MarketBar {
+            MarketBar {
+                timestamp,
+                open,
+                high: open,
+                low: close,
+                close,
+            }
+        }
+        let days = [
+            day(
+                "monday.csv".to_string(),
+                &[bar(1_000, 100.0, 110.0), bar(1_060, 110.0, 120.0)],
+            )
+            .unwrap(),
+            day(
+                "tuesday.csv".to_string(),
+                &[bar(2_000, 200.0, 210.0), bar(2_060, 210.0, 230.0)],
+            )
+            .unwrap(),
         ];
 
-        assert!((buy_and_hold(&files, 1_000.0).unwrap() - 2_300.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn discard_unreliable_rows_before_parsing_buy_and_hold_prices() {
-        // Invest at the first reliable open without validating excluded trade-report prices.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,open,close\n",
-                "1784016000,invalid,invalid\n",
-                "1784016900,100,120\n",
-            )
-            .to_string(),
-        )];
-
-        assert!((buy_and_hold(&files, 1_000.0).unwrap() - 1_200.0).abs() < f64::EPSILON);
+        assert!((buy_and_hold(&days, 1_000.0).unwrap() - 2_300.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn fill_market_maker_orders() {
         // Confirm discounted buys and marked-up sells reserve and return resources.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,low,high,close\n",
-                "36000,100,100,100\n",
-                "36001,99,100,100\n",
-                "36002,100,101,100\n",
-            )
-            .to_string(),
+        let days = [prices_day(
+            "prices.csv",
+            &[
+                row(36_000, 100.0, 100.0, 100.0),
+                row(36_001, 99.0, 100.0, 100.0),
+                row(36_002, 100.0, 101.0, 100.0),
+            ],
         )];
         let args = market_maker_args(1_000.0, 3_600, 14_400);
 
-        let result = market_maker(&files, &args).unwrap();
+        let result = simulate_market_maker(&days, market_maker_config(&args), false).unwrap();
         assert!((result.final_value - 1_020.0).abs() < f64::EPSILON);
         assert_eq!(result.annualized_sharpe, None);
     }
@@ -1468,41 +1227,45 @@ mod tests {
     #[test]
     fn limit_market_maker_bet_size() {
         // Confirm the configured cash floor limits the size of new buy orders.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,low,high,close\n",
-                "36000,100,100,100\n",
-                "36001,99,100,100\n",
-                "36002,100,101,100\n",
-            )
-            .to_string(),
+        let days = [prices_day(
+            "prices.csv",
+            &[
+                row(36_000, 100.0, 100.0, 100.0),
+                row(36_001, 99.0, 100.0, 100.0),
+                row(36_002, 100.0, 101.0, 100.0),
+            ],
         )];
         let mut args = market_maker_args(1_000.0, 3_600, 14_400);
         args.bet_size = 80.0_f64;
 
-        let result = market_maker(&files, &args).unwrap();
+        let result = simulate_market_maker(&days, market_maker_config(&args), false).unwrap();
         assert!((result.final_value - 1_016.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn compound_market_maker_days() {
-        // Confirm each file produces one daily return and passes its final value to the next day.
-        let files = vec![
-            (
-                PathBuf::from("monday.csv"),
-                "date,low,high,close\n36000,100,100,100\n36001,99,100,100\n36002,100,101,100\n"
-                    .to_string(),
+        // Confirm each day produces one daily return and passes its final value to the next day.
+        let days = [
+            prices_day(
+                "monday.csv",
+                &[
+                    row(36_000, 100.0, 100.0, 100.0),
+                    row(36_001, 99.0, 100.0, 100.0),
+                    row(36_002, 100.0, 101.0, 100.0),
+                ],
             ),
-            (
-                PathBuf::from("tuesday.csv"),
-                "date,low,high,close\n122400,100,100,100\n122401,99,100,100\n122402,100,101,100\n"
-                    .to_string(),
+            prices_day(
+                "tuesday.csv",
+                &[
+                    row(122_400, 100.0, 100.0, 100.0),
+                    row(122_401, 99.0, 100.0, 100.0),
+                    row(122_402, 100.0, 101.0, 100.0),
+                ],
             ),
         ];
         let args = market_maker_args(1_000.0, 3_600, 14_400);
 
-        let result = market_maker(&files, &args).unwrap();
+        let result = simulate_market_maker(&days, market_maker_config(&args), false).unwrap();
         assert!((result.final_value - 1_040.0).abs() < f64::EPSILON);
         assert!(
             result
@@ -1514,13 +1277,16 @@ mod tests {
     #[test]
     fn refund_expired_market_maker_orders() {
         // Confirm canceling an expired buy restores its reserved cash.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            "date,low,high,close\n36000,100,100,100\n36001,200,200,200\n".to_string(),
+        let days = [prices_day(
+            "prices.csv",
+            &[
+                row(36_000, 100.0, 100.0, 100.0),
+                row(36_001, 200.0, 200.0, 200.0),
+            ],
         )];
         let args = market_maker_args(1_000.0, 0, 14_400);
 
-        let result = market_maker(&files, &args).unwrap();
+        let result = simulate_market_maker(&days, market_maker_config(&args), false).unwrap();
         assert!((result.final_value - 1_000.0).abs() < f64::EPSILON);
         assert_eq!(result.annualized_sharpe, None);
     }
@@ -1579,18 +1345,16 @@ mod tests {
     #[test]
     fn select_best_market_maker_grid_candidate() {
         // Confirm the grid chooses the reproducible parameters with the highest final value.
-        let files = vec![(
-            PathBuf::from("prices.csv"),
-            concat!(
-                "date,low,high,close\n",
-                "36000,100,100,100\n",
-                "36001,99,100,100\n",
-                "36002,100,102,100\n",
-            )
-            .to_string(),
+        let days = [prices_day(
+            "prices.csv",
+            &[
+                row(36_000, 100.0, 100.0, 100.0),
+                row(36_001, 99.0, 100.0, 100.0),
+                row(36_002, 100.0, 102.0, 100.0),
+            ],
         )];
         let args = market_maker_args(1_000.0, 10, 10);
-        let result = market_maker_grid(&files, &args).unwrap();
+        let result = market_maker_grid(&days, &args).unwrap();
 
         assert!((result.highest_return.result.final_value - 1_020.0).abs() < f64::EPSILON);
         assert!((result.highest_return.config.discount_percent - 1.0).abs() < f64::EPSILON);
@@ -1743,11 +1507,28 @@ mod tests {
         assert_eq!(annualized_sharpe_ratio(&[0.1_f64]).unwrap(), None);
     }
 
+    // Build a bar whose opening price equals its closing price.
+    fn row(timestamp: i64, low: f64, high: f64, close: f64) -> MarketBar {
+        MarketBar {
+            timestamp,
+            open: close,
+            high,
+            low,
+            close,
+        }
+    }
+
+    // Build one day from the given bars.
+    fn prices_day(filename: &str, bars: &[MarketBar]) -> Day {
+        day(filename.to_string(), bars).unwrap()
+    }
+
     // Construct focused market-maker settings without invoking command-line parsing.
     fn market_maker_args(initial_cash: f64, buy_ttl: u64, sell_ttl: u64) -> Args {
         Args {
             strategy: Strategy::MarketMaker,
             data_paths: Vec::new(),
+            symbol: "AAPL".to_string(),
             initial_cash,
             buy_ttl,
             sell_ttl,

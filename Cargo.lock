@@ -6513,13 +6513,14 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stockholm"
-version = "0.2.57"
+version = "0.2.58"
 dependencies = [
  "burn",
  "clap",
  "csv",
  "dirs 7.0.0",
  "env_logger",
+ "flate2",
  "ibapi",
  "jiff",
  "log",

@@ -1252,7 +1252,7 @@ mod tests {
         // Confirm the run command falls back to the shared default symbol.
         let cli = TestCli::try_parse_from(["run"]).unwrap();
 
-        assert_eq!(cli.args.symbol, "SOXL");
+        assert_eq!(cli.args.symbol, "AAPL");
         assert!((cli.args.buying_power_buffer - 20.0_f64).abs() < f64::EPSILON);
         assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.dry_run);
@@ -1395,8 +1395,8 @@ mod tests {
     #[test]
     fn remove_orders_by_order_or_permanent_id() {
         // Track one order with connection details and one known only by its permanent ID.
-        let mut soxl = Contract::stock("SOXL").build();
-        soxl.contract_id = 101_i32;
+        let mut aapl = Contract::stock("AAPL").build();
+        aapl.contract_id = 101_i32;
         let mut state = RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
@@ -1414,7 +1414,7 @@ mod tests {
             1_i32,
             VolatileOrder {
                 order_ref: "stockholm:local".to_string(),
-                contract: soxl,
+                contract: aapl,
                 price: 10.0,
                 side: Side::Buy,
                 filled_shares: 0.0,
@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     fn resolve_only_unambiguous_contract_ids() {
         // Model lookup rows for the same stock routed to different venues.
-        let stock = Contract::stock("SOXL").build();
+        let stock = Contract::stock("AAPL").build();
         let details = |contract_id, exchange| ContractDetails {
             contract: Contract {
                 contract_id,
@@ -1466,18 +1466,18 @@ mod tests {
     #[test]
     fn total_outstanding_order_reservations() {
         // Use different routing for the sell while retaining the same contract ID.
-        let mut soxl = Contract::stock("SOXL").build();
-        soxl.contract_id = 101_i32;
-        let soxl_on_arca = Contract {
+        let mut aapl = Contract::stock("AAPL").build();
+        aapl.contract_id = 101_i32;
+        let aapl_on_arca = Contract {
             exchange: "ARCA".into(),
-            ..soxl.clone()
+            ..aapl.clone()
         };
         let open_orders = HashMap::from([
             (
                 1_i32,
                 VolatileOrder {
                     order_ref: "stockholm:buy".to_string(),
-                    contract: soxl.clone(),
+                    contract: aapl.clone(),
                     price: 10.0,
                     side: Side::Buy,
                     filled_shares: 3.0,
@@ -1488,7 +1488,7 @@ mod tests {
                 2_i32,
                 VolatileOrder {
                     order_ref: "stockholm:sell".to_string(),
-                    contract: soxl_on_arca,
+                    contract: aapl_on_arca,
                     price: 20.0,
                     side: Side::Sell,
                     filled_shares: 0.0,
@@ -1500,10 +1500,10 @@ mod tests {
         // Reserve orders by ID even when another instrument has the same symbol.
         let other_contract = Contract {
             contract_id: 102_i32,
-            ..soxl.clone()
+            ..aapl.clone()
         };
         assert!((calculate_open_buy_order_value(&open_orders) - 20.0_f64).abs() < f64::EPSILON);
-        assert!((calculate_open_sell_shares(&open_orders, &soxl) - 4.0_f64).abs() < f64::EPSILON);
+        assert!((calculate_open_sell_shares(&open_orders, &aapl) - 4.0_f64).abs() < f64::EPSILON);
         assert!(calculate_open_sell_shares(&open_orders, &other_contract).abs() < f64::EPSILON);
     }
 
