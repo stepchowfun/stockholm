@@ -1,5 +1,6 @@
 mod backtest;
 mod infer;
+mod market_data;
 mod run;
 mod state;
 mod train;

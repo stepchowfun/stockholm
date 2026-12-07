@@ -1,4 +1,7 @@
-use crate::backtest::{UNRELIABLE_DATA_END_TIME, UNRELIABLE_DATA_START_TIME};
+use crate::{
+    DEFAULT_SYMBOL,
+    market_data::{BAR_SECONDS, Bar, load_bars},
+};
 use burn::{
     data::{
         dataloader::{DataLoader, DataLoaderBuilder, batcher::Batcher},
@@ -66,13 +69,17 @@ pub const MARKET_CLOSE_TIME: Time = match Time::from_hms(16, 0, 0) {
 // These arguments configure a time-series training run.
 #[derive(ClapArgs)]
 pub struct Args {
-    /// CSV files used to train the model.
+    /// Massive minute-aggregate files (`.csv` or `.csv.gz`) used to train the model.
     #[arg(long, required = true, num_args = 1..)]
     training_paths: Vec<PathBuf>,
 
-    /// CSV files used only to validate the model.
+    /// Massive minute-aggregate files (`.csv` or `.csv.gz`) used only to validate the model.
     #[arg(long, required = true, num_args = 1..)]
     validation_paths: Vec<PathBuf>,
+
+    /// Ticker whose prices train and validate the model.
+    #[arg(long, default_value = DEFAULT_SYMBOL)]
+    symbol: String,
 
     /// Number of complete passes through the training dataset.
     #[arg(long, default_value_t = 5, value_parser = parse_positive_usize)]
@@ -200,8 +207,8 @@ pub struct TimestampedPrice {
 // Read the price history and train a forecasting model.
 pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     // Load the two file groups independently so validation data never enters training.
-    let training_series = load_series(&args.training_paths)?;
-    let validation_series = load_series(&args.validation_paths)?;
+    let training_series = load_series(&args.training_paths, &args.symbol)?;
+    let validation_series = load_series(&args.validation_paths, &args.symbol)?;
     let data = prepare_data(&training_series, &validation_series, INPUTS, OUTPUTS)?;
 
     // Use Burn's CPU backend for consistent training and inference calculations.
@@ -212,14 +219,14 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
 }
 
 // Load opening prices while preserving every contiguous segment as an independent series.
-fn load_series(paths: &[PathBuf]) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+fn load_series(paths: &[PathBuf], symbol: &str) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
     paths.iter().try_fold(Vec::new(), |mut series, path| {
-        // Parse and append every independent segment produced by this file.
-        let contents = fs::read_to_string(path)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        let parsed_series = parse_training_prices(&contents)
-            .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
-        series.extend(parsed_series);
+        // Append every independent segment produced by this file, without timestamps.
+        series.extend(
+            price_series(&load_bars(path, symbol)?)?
+                .into_iter()
+                .map(|segment| segment.into_iter().map(|price| price.price).collect()),
+        );
 
         Ok(series)
     })
@@ -666,71 +673,41 @@ fn usize_to_f32(value: usize) -> f32 {
     value as f32
 }
 
-// Parse contiguous market-hours series while retaining timestamps beside their prices.
-pub fn parse_price_series(contents: &str) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn Error>> {
-    // Locate required columns by name so their order remains explicit.
-    let mut reader = csv::Reader::from_reader(contents.as_bytes());
-    let headers = reader.headers()?;
-    let open_index = headers
-        .iter()
-        .position(|header| header == "open")
-        .ok_or("the CSV file must contain an open column")?;
-    let timestamp_index = headers
-        .iter()
-        .position(|header| header == "date")
-        .ok_or("the CSV file must contain a date column")?;
-
-    // Split retained prices whenever consecutive source timestamps are not one second apart.
-    let mut price_series = Vec::<Vec<TimestampedPrice>>::new();
+// Split regular-session opening prices into contiguous series, retaining their timestamps.
+pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn Error>> {
+    let mut series = Vec::<Vec<TimestampedPrice>>::new();
     let mut previous_timestamp: Option<i64> = None;
-    for (index, result) in reader.records().enumerate() {
-        let record = result?;
-        let line = index + 2;
-        let value = record
-            .get(timestamp_index)
-            .ok_or_else(|| format!("missing timestamp on line {line}"))?;
-        let timestamp = value
-            .parse::<i64>()
-            .map_err(|error| format!("invalid timestamp on line {line}: {error}"))?;
-        let datetime = OffsetDateTime::from_unix_timestamp(timestamp)
-            .map_err(|error| format!("invalid timestamp on line {line}: {error}"))?;
-        let eastern_time = datetime.to_timezone(NEW_YORK).time();
-        let unreliable =
-            eastern_time >= UNRELIABLE_DATA_START_TIME && eastern_time < UNRELIABLE_DATA_END_TIME;
-        let outside_market = eastern_time < MARKET_OPEN_TIME || eastern_time >= MARKET_CLOSE_TIME;
-        if unreliable || outside_market {
+    for bar in bars {
+        // Feed the model only regular-session prices.
+        let eastern_time = OffsetDateTime::from_unix_timestamp(bar.timestamp)?
+            .to_timezone(NEW_YORK)
+            .time();
+        if eastern_time < MARKET_OPEN_TIME || eastern_time >= MARKET_CLOSE_TIME {
             continue;
         }
 
-        // Attach line numbers to malformed values so input problems are actionable.
-        let value = record
-            .get(open_index)
-            .ok_or_else(|| format!("missing opening price on line {line}"))?;
-        let price: f32 = value
-            .parse()
-            .map_err(|error| format!("invalid opening price on line {line}: {error}"))?;
-        if !price.is_finite() || price <= 0.0_f32 {
-            return Err(format!("opening price on line {line} must be finite and positive").into());
+        // Start a new series whenever consecutive bars aren't exactly one bar apart.
+        if previous_timestamp.is_none_or(|previous| previous + BAR_SECONDS != bar.timestamp) {
+            series.push(Vec::new());
         }
-        if previous_timestamp.is_none_or(|previous| previous.checked_add(1) != Some(timestamp)) {
-            price_series.push(Vec::new());
-        }
-        price_series
+        series
             .last_mut()
-            .ok_or("the price series must contain a current chunk")?
-            .push(TimestampedPrice { timestamp, price });
-        previous_timestamp = Some(timestamp);
+            .ok_or("the price series must contain a current segment")?
+            .push(TimestampedPrice {
+                timestamp: bar.timestamp,
+                price: model_price(bar.open),
+            });
+        previous_timestamp = Some(bar.timestamp);
     }
 
-    Ok(price_series)
+    Ok(series)
 }
 
-// Discard timestamps after parsing because training consumes only price values.
-fn parse_training_prices(contents: &str) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-    Ok(parse_price_series(contents)?
-        .into_iter()
-        .map(|series| series.into_iter().map(|price| price.price).collect())
-        .collect())
+// Narrow a price to the precision the model uses. Massive's prices have few enough digits that the
+// rounding doesn't matter.
+#[expect(clippy::cast_possible_truncation)]
+pub fn model_price(price: f64) -> f32 {
+    price as f32
 }
 
 // Parse a strictly positive model dimension from the command line.
@@ -769,10 +746,9 @@ fn parse_dropout(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PriceOutcome, parse_dropout, parse_price_series, parse_training_prices, prepare_data,
-        windows,
+        PriceOutcome, TimestampedPrice, parse_dropout, prepare_data, price_series, windows,
     };
-    use crate::{Cli, Subcommand};
+    use crate::{Cli, Subcommand, market_data::Bar};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -798,6 +774,7 @@ mod tests {
             vec![PathBuf::from("monday.csv"), PathBuf::from("tuesday.csv")],
         );
         assert_eq!(args.validation_paths, vec![PathBuf::from("wednesday.csv")]);
+        assert_eq!(args.symbol, "SOXL");
         assert_eq!(args.epochs, 5);
         assert!((args.learning_rate - 1e-4_f64).abs() < f64::EPSILON);
         assert!((args.dropout - 0.5_f64).abs() < f64::EPSILON);
@@ -816,84 +793,56 @@ mod tests {
     }
 
     #[test]
-    fn parse_price_lines() {
-        // Confirm the header and unused historical columns do not alter opening prices.
-        let prices = parse_training_prices(concat!(
-            "date,open,high,low,close,volume,wap,count\n",
-            "1784035800,100,900,1,2,3,4,5\n",
-            "1784035801,101.5,800,1,2,3,4,5\n",
-            "1784035802,99,700,1,2,3,4,5\n",
-        ))
-        .unwrap();
-
-        assert_eq!(prices, vec![vec![100.0_f32, 101.5_f32, 99.0_f32]]);
-    }
-
-    #[test]
-    fn discard_unreliable_training_prices_across_eastern_time_offsets() {
-        // Ignore premarket, unreliable, and closing rows while retaining the regular session.
+    fn keep_regular_session_prices_across_eastern_time_offsets() {
+        // Keep 9:30 a.m. through 3:59 p.m. Eastern in both daylight and standard time.
         for start in [1_784_016_000_i64, 1_767_949_200_i64] {
-            let contents = format!(
-                concat!(
-                    "date,open\n",
-                    "{},invalid\n",
-                    "{},invalid\n",
-                    "{},invalid\n",
-                    "{},99\n",
-                    "{},100\n",
-                    "{},invalid\n",
-                ),
-                start - 1,
-                start,
-                start + 899,
-                start + 19_800,
-                start + 19_801,
-                start + 43_200,
-            );
+            let open = start + 19_800;
+            let bars = [
+                bar(open - 60, 98.0),
+                bar(open, 99.0),
+                bar(open + 60, 100.0),
+                bar(start + 43_200, 101.0),
+            ];
 
+            let series = price_series(&bars).unwrap();
             assert_eq!(
-                parse_training_prices(&contents).unwrap(),
-                vec![vec![99.0_f32, 100.0_f32]],
-            );
-            assert_eq!(
-                parse_price_series(&contents).unwrap()[0]
-                    .iter()
-                    .map(|price| price.timestamp)
-                    .collect::<Vec<_>>(),
-                vec![start + 19_800, start + 19_801],
+                series,
+                vec![vec![
+                    TimestampedPrice {
+                        timestamp: open,
+                        price: 99.0,
+                    },
+                    TimestampedPrice {
+                        timestamp: open + 60,
+                        price: 100.0,
+                    },
+                ]],
             );
         }
     }
 
     #[test]
-    fn split_prices_at_timestamp_gaps() {
-        // Keep one-second observations together while separating gaps and reversed timestamps.
-        let prices = parse_training_prices(concat!(
-            "date,open\n",
-            "1784035800,100\n",
-            "1784035801,101\n",
-            "1784035803,102\n",
-            "1784035804,103\n",
-            "1784035802,104\n",
-        ))
-        .unwrap();
+    fn split_prices_at_minute_gaps() {
+        // Keep consecutive minutes together and start a new series after a missing minute.
+        let open = 1_784_035_800_i64;
+        let bars = [
+            bar(open, 100.0),
+            bar(open + 60, 101.0),
+            bar(open + 180, 102.0),
+            bar(open + 240, 103.0),
+        ];
+        let prices = price_series(&bars)
+            .unwrap()
+            .into_iter()
+            .map(|series| {
+                series
+                    .into_iter()
+                    .map(|price| price.price)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
 
-        assert_eq!(
-            prices,
-            vec![
-                vec![100.0_f32, 101.0_f32],
-                vec![102.0_f32, 103.0_f32],
-                vec![104.0_f32],
-            ],
-        );
-    }
-
-    #[test]
-    fn reject_nonpositive_prices() {
-        // Confirm price parsing rejects values outside the logarithmic return domain.
-        let error = parse_training_prices("date,open\n1784035800,100\n1784035801,0\n").unwrap_err();
-
-        assert!(error.to_string().contains("finite and positive"));
+        assert_eq!(prices, vec![vec![100.0, 101.0], vec![102.0, 103.0]]);
     }
 
     #[test]
@@ -974,5 +923,16 @@ mod tests {
 
         assert_eq!(data.training.len(), 190);
         assert_eq!(data.validation.len(), 190);
+    }
+
+    // Build a bar whose prices all equal its opening price.
+    fn bar(timestamp: i64, open: f64) -> Bar {
+        Bar {
+            timestamp,
+            open,
+            high: open,
+            low: open,
+            close: open,
+        }
     }
 }

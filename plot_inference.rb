@@ -6,15 +6,17 @@ require "fileutils"
 require "optparse"
 require "tempfile"
 require "time"
+require "zlib"
 
 # Keep generated labels in the same time zone as the market-hours data.
 ENV["TZ"] = "America/New_York"
 
 # Resolve all default paths relative to the repository containing this script.
 ROOT = File.expand_path(__dir__)
-DEFAULT_INPUTS = File.join(ROOT, "historical_data", "validation", "*.csv")
+DEFAULT_INPUTS = File.join(ROOT, "historical_data", "examples", "*.csv.gz")
 DEFAULT_MODEL_DIRECTORY = File.join(ROOT, "model")
 DEFAULT_OUTPUT_DIRECTORY = File.join(ROOT, "inference")
+DEFAULT_SYMBOL = "SOXL"
 
 # Reserve fixed margins for two vertical axes and the time labels.
 LEFT = 82.0
@@ -22,30 +24,55 @@ RIGHT = 1508.0
 TOP = 58.0
 BOTTOM = 638.0
 
-# Parse optional destinations while treating positional arguments as input files.
+# Read one ticker's opening prices by timestamp from a plain or gzip-compressed Massive file.
+def opening_prices(path, symbol)
+  opener = path.end_with?(".gz") ? Zlib::GzipReader : File
+  opener.open(path) do |file|
+    # Locate the needed columns, relying on the ticker coming first to skip other rows quickly.
+    headers = CSV.parse_line(file.gets)
+    abort "#{path} must start with a ticker column." unless headers.first == "ticker"
+    timestamp_index = headers.index("window_start")
+    open_index = headers.index("open")
+    prefix = "#{symbol},"
+
+    # Convert Massive's nanosecond timestamps to the seconds used by inference output.
+    file.each_line.with_object({}) do |line, prices|
+      next unless line.start_with?(prefix)
+
+      row = CSV.parse_line(line)
+      prices[row[timestamp_index].to_i / 1_000_000_000] = row[open_index].to_f
+    end
+  end
+end
+
+# Parse optional settings while treating positional arguments as input files.
 options = {
   model_directory: DEFAULT_MODEL_DIRECTORY,
   output_directory: DEFAULT_OUTPUT_DIRECTORY,
+  symbol: DEFAULT_SYMBOL,
 }
 OptionParser.new do |parser|
-  parser.banner = "Usage: ./plot_inference.rb [options] [CSV ...]"
+  parser.banner = "Usage: ./plot_inference.rb [options] [FILE ...]"
   parser.on("--model-directory PATH", "Model directory (default: model)") do |path|
     options[:model_directory] = File.expand_path(path)
   end
   parser.on("--output-directory PATH", "SVG directory (default: inference)") do |path|
     options[:output_directory] = File.expand_path(path)
   end
+  parser.on("--symbol TICKER", "Ticker to plot (default: #{DEFAULT_SYMBOL})") do |symbol|
+    options[:symbol] = symbol
+  end
 end.parse!
 
-# Plot the complete validation set unless explicit CSV paths were supplied.
+# Plot the example days unless explicit data files were supplied.
 input_paths = ARGV.empty? ? Dir[DEFAULT_INPUTS].sort : ARGV.map { |path| File.expand_path(path) }
-abort "No input CSV files were found." if input_paths.empty?
+abort "No input files were found." if input_paths.empty?
 FileUtils.mkdir_p(options[:output_directory])
 
-# Generate one inference CSV and SVG overlay for each historical data file.
+# Generate one inference CSV and SVG overlay for each data file.
 input_paths.each do |input_path|
-  name = File.basename(input_path, ".csv")
-  output_path = File.join(options[:output_directory], "#{name}.svg")
+  name = File.basename(input_path).delete_suffix(".gz").delete_suffix(".csv")
+  output_path = File.join(options[:output_directory], "#{options[:symbol]}-#{name}.svg")
 
   # Keep the bulky probability data only until its SVG has been rendered.
   Tempfile.create(["stockholm-inference-", ".csv"]) do |predictions|
@@ -60,15 +87,15 @@ input_paths.each do |input_path|
       options[:model_directory],
       "--input-path",
       input_path,
+      "--symbol",
+      options[:symbol],
       "--output-path",
       predictions.path,
     ]
     abort "Inference failed for #{input_path}." unless system(*command, chdir: ROOT)
 
     # Match each prediction to the open price at the same timestamp.
-    prices = CSV.foreach(input_path, headers: true).each_with_object({}) do |row, values|
-      values[row.fetch("date").to_i] = row.fetch("open").to_f
-    end
+    prices = opening_prices(input_path, options[:symbol])
     rows = []
     CSV.foreach(predictions.path, headers: true) do |row|
       timestamp = row.fetch("timestamp").to_i
@@ -109,7 +136,7 @@ input_paths.each do |input_path|
     # Draw axes, grid lines, and labels directly as a portable SVG.
     svg = String.new
     svg << %(<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="700" viewBox="0 0 1600 700"><rect width="100%" height="100%" fill="white"/>)
-    svg << %(<text x="800" y="28" text-anchor="middle" font-family="sans-serif" font-size="20">SOXL price and directional probability difference — #{name.sub("SOXL-", "")}</text>\n)
+    svg << %(<text x="800" y="28" text-anchor="middle" font-family="sans-serif" font-size="20">#{options[:symbol]} price and directional probability difference — #{name}</text>\n)
     6.times do |index|
       ratio = index / 5.0
       y = BOTTOM - ratio * (BOTTOM - TOP)

@@ -1,5 +1,7 @@
-use crate::train::{
-    BATCH_SIZE, INPUTS, ModelConfig, OUTCOME_COUNT, log_returns, parse_price_series,
+use crate::{
+    DEFAULT_SYMBOL,
+    market_data::load_bars,
+    train::{BATCH_SIZE, INPUTS, ModelConfig, OUTCOME_COUNT, log_returns, price_series},
 };
 use burn::{prelude::*, tensor::activation::softmax};
 use clap::Args as ClapArgs;
@@ -78,9 +80,13 @@ pub struct Args {
     #[arg(long, default_value = "model")]
     model_directory: PathBuf,
 
-    /// CSV file whose latest contiguous series contains at least one input window.
-    #[arg(long, default_value = "historical_data/validation/SOXL-2026-07-22.csv")]
+    /// Massive minute-aggregate file whose latest contiguous series contains an input window.
+    #[arg(long, default_value = "historical_data/examples/2026-12-04.csv.gz")]
     input_path: PathBuf,
+
+    /// Ticker whose prices are evaluated.
+    #[arg(long, default_value = DEFAULT_SYMBOL)]
+    symbol: String,
 
     /// CSV file where timestamped prediction probabilities will be saved.
     #[arg(long, default_value = "inference/inference-output.csv")]
@@ -92,14 +98,11 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     // Load the architecture and normalization values saved by the train subcommand.
     let predictor = Predictor::load(&args.model_directory)?;
 
-    // Parse the latest reliable series with each price attached to its source timestamp.
-    let contents = fs::read_to_string(&args.input_path)
-        .map_err(|error| format!("failed to read {}: {error}", args.input_path.display()))?;
-    let series = parse_price_series(&contents)
-        .map_err(|error| format!("failed to parse {}: {error}", args.input_path.display()))?;
+    // Take the latest regular-session series with each price attached to its source timestamp.
+    let series = price_series(&load_bars(&args.input_path, &args.symbol)?)?;
     let series = series
         .last()
-        .ok_or("the CSV file contains no reliable market-hours price data")?;
+        .ok_or("the file contains no regular-session price data for the ticker")?;
     let prices = series.iter().map(|price| price.price).collect::<Vec<_>>();
     if prices.len() <= INPUTS {
         return Err(format!("inference requires at least {} prices", INPUTS + 1).into());
@@ -181,8 +184,9 @@ mod tests {
         assert_eq!(args.model_directory, PathBuf::from("model"));
         assert_eq!(
             args.input_path,
-            PathBuf::from("historical_data/validation/SOXL-2026-07-22.csv"),
+            PathBuf::from("historical_data/examples/2026-12-04.csv.gz"),
         );
+        assert_eq!(args.symbol, "SOXL");
         assert_eq!(
             args.output_path,
             PathBuf::from("inference/inference-output.csv"),
