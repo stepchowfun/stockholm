@@ -220,16 +220,18 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
 
 // Load opening prices as one independent series per day.
 fn load_series(paths: &[PathBuf], symbol: &str) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
-    paths.iter().try_fold(Vec::new(), |mut series, path| {
-        // Append every day produced by this file, without timestamps.
-        series.extend(
-            price_series(&load_bars(path, symbol)?)?
-                .into_iter()
-                .map(|day| day.into_iter().map(|price| price.price).collect()),
-        );
+    load_bars(paths, symbol)?
+        .iter()
+        .try_fold(Vec::new(), |mut series, bars| {
+            // Append every day produced by this file, without timestamps.
+            series.extend(
+                price_series(bars)?
+                    .into_iter()
+                    .map(|day| day.into_iter().map(|price| price.price).collect()),
+            );
 
-        Ok(series)
-    })
+            Ok(series)
+        })
 }
 
 // Train the model, evaluate it chronologically, and save its artifacts.

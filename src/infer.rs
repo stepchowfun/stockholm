@@ -5,7 +5,7 @@ use crate::{
 };
 use burn::{prelude::*, tensor::activation::softmax};
 use clap::Args as ClapArgs;
-use std::{error::Error, fs, path::PathBuf};
+use std::{error::Error, fs, path::PathBuf, slice};
 
 // This distribution names the three probabilities emitted by the trained model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,7 +99,10 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let predictor = Predictor::load(&args.model_directory)?;
 
     // Take the latest day's regular-session series with each price attached to its timestamp.
-    let series = price_series(&load_bars(&args.input_path, &args.symbol)?)?;
+    let bars = load_bars(slice::from_ref(&args.input_path), &args.symbol)?
+        .pop()
+        .ok_or("the input file must produce bars")?;
+    let series = price_series(&bars)?;
     let series = series
         .last()
         .ok_or("the file contains no regular-session price data for the ticker")?;
