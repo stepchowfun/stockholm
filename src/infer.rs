@@ -1,19 +1,14 @@
 use crate::{
     DEFAULT_SYMBOL,
     market_data::load_bars,
-    train::{BATCH_SIZE, INPUTS, ModelConfig, OUTCOME_COUNT, log_returns, price_series},
+    train::{BATCH_SIZE, HORIZONS, INPUTS, ModelConfig, OUTPUTS, log_returns, price_series},
 };
-use burn::{prelude::*, tensor::activation::softmax};
+use burn::prelude::*;
 use clap::Args as ClapArgs;
-use std::{error::Error, fs, path::PathBuf, slice};
+use std::{array, error::Error, fs, path::PathBuf, slice};
 
-// This distribution names the three probabilities emitted by the trained model.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OutcomeProbabilities {
-    pub lower: f32,
-    pub upper: f32,
-    pub neither: f32,
-}
+// These predicted log returns cover each horizon in `HORIZONS`, in order.
+pub type PredictedReturns = [f32; OUTPUTS];
 
 // This predictor retains one loaded model for repeated inference calls.
 pub struct Predictor {
@@ -26,9 +21,10 @@ impl Predictor {
     // Load and validate one saved model and its normalization configuration.
     pub fn load(model_directory: &std::path::Path) -> Result<Self, Box<dyn Error>> {
         let config = ModelConfig::load(model_directory.join("model.json"))?;
+        let valid_deviation = |deviation: f32| deviation.is_finite() && deviation > f32::EPSILON;
         if !config.return_mean.is_finite()
-            || !config.return_deviation.is_finite()
-            || config.return_deviation <= f32::EPSILON
+            || !valid_deviation(config.return_deviation)
+            || !config.target_deviations.into_iter().all(valid_deviation)
         {
             return Err("model configuration contains invalid normalization values".into());
         }
@@ -45,31 +41,35 @@ impl Predictor {
         })
     }
 
-    // Predict one outcome distribution from exactly one complete price window.
-    pub fn predict(&self, prices: &[f32]) -> Result<OutcomeProbabilities, Box<dyn Error>> {
-        if prices.len() != INPUTS + 1 {
-            return Err(format!("inference requires exactly {} prices", INPUTS + 1).into());
+    // Predict the returns after every complete window of a price series. Element `i` covers the
+    // window ending at `prices[i + INPUTS]`.
+    pub fn predict_series(&self, prices: &[f32]) -> Result<Vec<PredictedReturns>, Box<dyn Error>> {
+        let window_count = prices.len().saturating_sub(INPUTS);
+        let mut predictions = Vec::with_capacity(window_count);
+        for batch_start in (0..window_count).step_by(BATCH_SIZE) {
+            // Normalize returns exactly as they were normalized during training.
+            let batch_end = (batch_start + BATCH_SIZE).min(window_count);
+            let mut normalized = Vec::with_capacity((batch_end - batch_start) * INPUTS);
+            for index in batch_start..batch_end {
+                normalized.extend(
+                    log_returns(&prices[index..=index + INPUTS])
+                        .into_iter()
+                        .map(|value| {
+                            (value - self.config.return_mean) / self.config.return_deviation
+                        }),
+                );
+            }
+
+            // Convert the normalized outputs back into log returns.
+            let inputs = Tensor::<1>::from_floats(normalized.as_slice(), &self.device)
+                .reshape([batch_end - batch_start, INPUTS]);
+            let outputs = self.model.forward(inputs).into_data().try_to_vec::<f32>()?;
+            predictions.extend(outputs.as_chunks::<OUTPUTS>().0.iter().map(|normalized| {
+                array::from_fn(|index| normalized[index] * self.config.target_deviations[index])
+            }));
         }
 
-        // Normalize returns exactly as they were normalized during training.
-        let normalized = log_returns(prices)
-            .into_iter()
-            .map(|value| (value - self.config.return_mean) / self.config.return_deviation)
-            .collect::<Vec<_>>();
-        let inputs =
-            Tensor::<1>::from_floats(normalized.as_slice(), &self.device).reshape([1, INPUTS]);
-        let values = softmax(self.model.forward(inputs), 1_usize)
-            .into_data()
-            .try_to_vec::<f32>()?;
-        let [lower, upper, neither] = values.as_slice() else {
-            return Err("the model returned an unexpected number of outcomes".into());
-        };
-
-        Ok(OutcomeProbabilities {
-            lower: *lower,
-            upper: *upper,
-            neither: *neither,
-        })
+        Ok(predictions)
     }
 }
 
@@ -88,7 +88,7 @@ pub struct Args {
     #[arg(long, default_value = DEFAULT_SYMBOL)]
     symbol: String,
 
-    /// CSV file where timestamped prediction probabilities will be saved.
+    /// CSV file where timestamped predicted log returns will be saved.
     #[arg(long, default_value = "inference/inference-output.csv")]
     output_path: PathBuf,
 }
@@ -110,57 +110,28 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     if prices.len() <= INPUTS {
         return Err(format!("inference requires at least {} prices", INPUTS + 1).into());
     }
+    let predictions = predictor.predict_series(&prices)?;
 
-    // Prepare the output destination before evaluating every overlapping window.
-    let device = &predictor.device;
+    // Prepare the output destination, with one column per horizon.
     if let Some(parent) = args.output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let mut writer = csv::Writer::from_path(&args.output_path)?;
-    writer.write_record([
-        "timestamp",
-        "lower_probability",
-        "upper_probability",
-        "neither_probability",
-    ])?;
+    writer.write_record(
+        ["timestamp".to_string()]
+            .into_iter()
+            .chain(HORIZONS.map(|horizon| format!("log_return_{horizon}m"))),
+    )?;
 
-    // Normalize and evaluate overlapping windows in bounded batches.
-    let window_count = prices.len() - INPUTS;
-    for batch_start in (0..window_count).step_by(BATCH_SIZE) {
-        let batch_end = (batch_start + BATCH_SIZE).min(window_count);
-        let mut normalized = Vec::with_capacity((batch_end - batch_start) * INPUTS);
-        for index in batch_start..batch_end {
-            normalized.extend(
-                log_returns(&prices[index..=index + INPUTS])
-                    .into_iter()
-                    .map(|value| {
-                        (value - predictor.config.return_mean) / predictor.config.return_deviation
-                    }),
-            );
-        }
-
-        // Pair each outcome distribution with the timestamp ending its input window.
-        let inputs = Tensor::<1>::from_floats(normalized.as_slice(), device)
-            .reshape([batch_end - batch_start, INPUTS]);
-        let probabilities = softmax(predictor.model.forward(inputs), 1_usize)
-            .into_data()
-            .try_to_vec::<f32>()?;
-        for (offset, outcomes) in probabilities
-            .as_chunks::<OUTCOME_COUNT>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            let timestamp = series[batch_start + offset + INPUTS].timestamp;
-            writer.write_record([
-                timestamp.to_string(),
-                outcomes[0].to_string(),
-                outcomes[1].to_string(),
-                outcomes[2].to_string(),
-            ])?;
-        }
+    // Pair each prediction with the timestamp ending its input window.
+    for (price, returns) in series[INPUTS..].iter().zip(&predictions) {
+        writer.write_record(
+            [price.timestamp.to_string()]
+                .into_iter()
+                .chain(returns.map(|value| value.to_string())),
+        )?;
     }
     writer.flush()?;
 

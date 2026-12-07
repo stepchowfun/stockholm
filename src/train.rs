@@ -9,8 +9,7 @@ use burn::{
     },
     nn::{
         Dropout, DropoutConfig, Linear, LinearConfig, Relu,
-        loss::CrossEntropyLossConfig,
-        pool::{AvgPool1d, AvgPool1dConfig},
+        loss::{HuberLossConfig, Reduction},
     },
     optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     prelude::*,
@@ -27,41 +26,30 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use time::{Date, OffsetDateTime, Time};
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
 
-// Fix the price history supplied to the model and the future crossing horizon.
-pub const INPUTS: usize = 128;
-const OUTPUTS: usize = 128;
+// Fix the number of one-minute returns supplied to the model.
+pub const INPUTS: usize = 10;
 
-// Bound memory use and keep optimizer updates frequent enough for this overlapping dataset.
-pub const BATCH_SIZE: usize = 64;
+// Predict the log return over each of these numbers of minutes, listed in ascending order.
+pub const HORIZONS: [usize; 3] = [1, 5, 10];
+pub const OUTPUTS: usize = HORIZONS.len();
+const MAXIMUM_HORIZON: usize = HORIZONS[OUTPUTS - 1];
 
-// Require a future price to exceed the last observed price by this relative amount.
-pub const TARGET_INCREASE: f32 = 0.005_f32;
+// Bound memory use while keeping optimizer updates frequent.
+pub const BATCH_SIZE: usize = 256;
 
-// Reject windows where a future price falls this far below the last observed price.
-pub const MAXIMUM_DECREASE: f32 = 0.005_f32;
+// Size both hidden layers of the network.
+const HIDDEN_UNITS: usize = 64;
 
-// Aggressively reduce adjacent returns before the learned layers.
-const POOL_SIZE: usize = 8;
-const POOLED_LENGTH: usize = INPUTS / POOL_SIZE;
-
-// Configure the hidden linear layer.
-const LINEAR_OUTPUTS: usize = 128;
-
-// Assign stable indices to the mutually exclusive future price outcomes.
-pub const OUTCOME_COUNT: usize = 3;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PriceOutcome {
-    LowerFirst = 0,
-    UpperFirst = 1,
-    Neither = 2,
-}
+// Penalize normalized errors beyond this many standard deviations linearly, so rare jumps don't
+// dominate training.
+const HUBER_DELTA: f32 = 1.0_f32;
 
 // These Eastern times bound the regular market session used by the model.
-pub const MARKET_OPEN_TIME: Time = match Time::from_hms(9, 30, 0) {
+const MARKET_OPEN_TIME: Time = match Time::from_hms(9, 30, 0) {
     Ok(time) => time,
     Err(_) => panic!("The market open time must be valid."),
 };
-pub const MARKET_CLOSE_TIME: Time = match Time::from_hms(16, 0, 0) {
+const MARKET_CLOSE_TIME: Time = match Time::from_hms(16, 0, 0) {
     Ok(time) => time,
     Err(_) => panic!("The market close time must be valid."),
 };
@@ -86,11 +74,11 @@ pub struct Args {
     epochs: usize,
 
     /// Step size used by the Adam optimizer.
-    #[arg(long, default_value_t = 1e-4_f64, value_parser = parse_positive_f64)]
+    #[arg(long, default_value_t = 1e-3_f64, value_parser = parse_positive_f64)]
     learning_rate: f64,
 
     /// Probability of dropping each hidden activation during training.
-    #[arg(long, default_value_t = 0.5_f64, value_parser = parse_dropout)]
+    #[arg(long, default_value_t = 0.1_f64, value_parser = parse_dropout)]
     dropout: f64,
 
     /// Seed used for model initialization and training-data shuffling.
@@ -102,18 +90,18 @@ pub struct Args {
     model_directory: PathBuf,
 }
 
-// This item stores one normalized input and target window.
+// This item stores one window's input returns and the returns over every horizon after it.
 #[derive(Clone, Debug)]
 struct SeriesItem {
     inputs: Vec<f32>,
-    target: PriceOutcome,
+    targets: [f32; OUTPUTS],
 }
 
 // This batch stores the tensors consumed and predicted by the model.
 #[derive(Clone, Debug)]
 struct SeriesBatch {
     inputs: Tensor<2>,
-    targets: Tensor<1, Int>,
+    targets: Tensor<2>,
 }
 
 // This batcher converts in-memory windows to device tensors.
@@ -121,34 +109,34 @@ struct SeriesBatch {
 struct SeriesBatcher;
 
 impl Batcher<SeriesItem, SeriesBatch> for SeriesBatcher {
-    // Stack each window into a two-dimensional batch.
+    // Stack the windows' inputs and targets into two-dimensional batches.
     fn batch(&self, items: Vec<SeriesItem>, device: &Device) -> SeriesBatch {
-        // Convert every input window before concatenating along the batch dimension.
         let inputs = items
             .iter()
-            .map(|item| Tensor::<1>::from_floats(item.inputs.as_slice(), device).unsqueeze())
-            .collect();
-        let inputs = Tensor::cat(inputs, 0_usize);
-
-        // Convert every outcome into the class index expected by cross-entropy loss.
+            .flat_map(|item| item.inputs.iter().copied())
+            .collect::<Vec<_>>();
         let targets = items
             .iter()
-            .map(|item| Tensor::<1, Int>::from_ints([item.target as i32], device))
-            .collect();
-        let targets = Tensor::cat(targets, 0_usize);
+            .flat_map(|item| item.targets)
+            .collect::<Vec<_>>();
 
-        SeriesBatch { inputs, targets }
+        SeriesBatch {
+            inputs: Tensor::<1>::from_floats(inputs.as_slice(), device)
+                .reshape([items.len(), INPUTS]),
+            targets: Tensor::<1>::from_floats(targets.as_slice(), device)
+                .reshape([items.len(), OUTPUTS]),
+        }
     }
 }
 
-// This model predicts which price barrier will be reached first, if either.
+// This model predicts the normalized log return over every horizon.
 #[derive(Module, Debug)]
 pub struct Model {
-    pooling: AvgPool1d,
     first_linear: Linear,
+    second_linear: Linear,
+    output_linear: Linear,
     dropout: Dropout,
     activation: Relu,
-    second_linear: Linear,
 }
 
 // This configuration records the model, training, and preprocessing settings.
@@ -160,32 +148,30 @@ pub struct ModelConfig {
     seed: u64,
     pub return_mean: f32,
     pub return_deviation: f32,
+    pub target_deviations: [f32; OUTPUTS],
 }
 
 impl ModelConfig {
     // Initialize every model layer on the selected device.
     pub fn init(&self, device: &Device) -> Model {
         Model {
-            pooling: AvgPool1dConfig::new(POOL_SIZE).init(),
-            first_linear: LinearConfig::new(POOLED_LENGTH, LINEAR_OUTPUTS).init(device),
+            first_linear: LinearConfig::new(INPUTS, HIDDEN_UNITS).init(device),
+            second_linear: LinearConfig::new(HIDDEN_UNITS, HIDDEN_UNITS).init(device),
+            output_linear: LinearConfig::new(HIDDEN_UNITS, OUTPUTS).init(device),
             dropout: DropoutConfig::new(self.dropout).init(),
             activation: Relu::new(),
-            second_linear: LinearConfig::new(LINEAR_OUTPUTS, OUTCOME_COUNT).init(device),
         }
     }
 }
 
 impl Model {
-    // Downsample each return window before producing the outcome logits.
+    // Pass the normalized input returns through two hidden layers to one output per horizon.
     pub fn forward(&self, inputs: Tensor<2>) -> Tensor<2> {
-        let values = self
-            .pooling
-            .forward(inputs.unsqueeze_dim::<3>(1_usize))
-            .flatten(1_usize, 2_usize);
-        let values = self.first_linear.forward(values);
-        let values = self.dropout.forward(values);
-        let values = self.activation.forward(values);
-        self.second_linear.forward(values)
+        let values = self.first_linear.forward(inputs);
+        let values = self.dropout.forward(self.activation.forward(values));
+        let values = self.second_linear.forward(values);
+        let values = self.dropout.forward(self.activation.forward(values));
+        self.output_linear.forward(values)
     }
 }
 
@@ -195,6 +181,7 @@ struct PreparedData {
     validation: Vec<SeriesItem>,
     mean: f32,
     deviation: f32,
+    target_deviations: [f32; OUTPUTS],
 }
 
 // Keep each parsed price attached to its source timestamp for aligned inference output.
@@ -209,7 +196,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     // Load the two file groups independently so validation data never enters training.
     let training_series = load_series(&args.training_paths, &args.symbol)?;
     let validation_series = load_series(&args.validation_paths, &args.symbol)?;
-    let data = prepare_data(&training_series, &validation_series, INPUTS, OUTPUTS)?;
+    let data = prepare_data(&training_series, &validation_series)?;
 
     // Use Burn's CPU backend for consistent training and inference calculations.
     let device = Device::flex();
@@ -244,6 +231,7 @@ fn train(device: &Device, args: &Args, data: &PreparedData) -> Result<(), Box<dy
         args.seed,
         data.mean,
         data.deviation,
+        data.target_deviations,
     );
 
     // Seed Burn and construct the fixed architecture on a device that records gradients.
@@ -270,36 +258,34 @@ fn train(device: &Device, args: &Args, data: &PreparedData) -> Result<(), Box<dy
         .set_device(device.clone())
         .build(InMemDataset::new(data.validation.clone()));
 
-    // Report the dataset sizes before calculating initial reference metrics.
+    // Report the dataset sizes and the scale of the returns being predicted.
     println!(
         "Training on {} windows and validating on {} windows…",
         data.training.len(),
         data.validation.len(),
     );
-
-    // Establish the classification baseline from the validation label distribution.
-    let mut class_counts = [0_usize; OUTCOME_COUNT];
-    for item in &data.validation {
-        class_counts[item.target as usize] += 1;
-    }
-    let class_rates =
-        class_counts.map(|count| usize_to_f32(count) / usize_to_f32(data.validation.len()));
-    let baseline_accuracy = class_rates.into_iter().fold(0.0_f32, f32::max);
     println!(
-        concat!(
-            "Validation rates: lower first {:.2}%, upper first {:.2}%, neither {:.2}%; ",
-            "majority baseline accuracy: {:.2}%",
-        ),
-        class_rates[PriceOutcome::LowerFirst as usize] * 100.0_f32,
-        class_rates[PriceOutcome::UpperFirst as usize] * 100.0_f32,
-        class_rates[PriceOutcome::Neither as usize] * 100.0_f32,
-        baseline_accuracy * 100.0_f32,
+        "Standard deviations of training returns: {}",
+        HORIZONS
+            .iter()
+            .zip(data.target_deviations)
+            .map(|(horizon, deviation)| format!("{horizon}m {:.4}%", deviation * 100.0_f32))
+            .collect::<Vec<_>>()
+            .join(", "),
     );
 
-    // Report the initialized model's classification quality before optimizer steps.
+    // Establish a linear least-squares baseline the network must beat to justify its capacity.
+    let baseline = LinearBaseline::fit(&data.training)?;
+    let mut baseline_metrics = RegressionMetrics::default();
+    for item in &data.validation {
+        baseline_metrics.add(&baseline.predict(&item.inputs), &item.targets);
+    }
+    println!("Linear baseline: validation {}", baseline_metrics.summary());
+
+    // Report the initialized model's quality before optimizer steps.
     let initial_model = model.valid();
-    let initial_training = validation_metrics(&initial_model, &training_evaluation_loader)?;
-    let initial_validation = validation_metrics(&initial_model, &validation_loader)?;
+    let initial_training = evaluate(&initial_model, &training_evaluation_loader)?;
+    let initial_validation = evaluate(&initial_model, &validation_loader)?;
     report_metrics("Initial", &initial_training, &initial_validation);
 
     // Retain the requested duration while the saved configuration tracks completed work.
@@ -314,8 +300,8 @@ fn train(device: &Device, args: &Args, data: &PreparedData) -> Result<(), Box<dy
 
         // Evaluate the fully updated model on both splits for comparable epoch metrics.
         let valid_model = model.valid();
-        let training = validation_metrics(&valid_model, &training_evaluation_loader)?;
-        let validation = validation_metrics(&valid_model, &validation_loader)?;
+        let training = evaluate(&valid_model, &training_evaluation_loader)?;
+        let validation = evaluate(&valid_model, &validation_loader)?;
         let label = format!("Epoch {epoch:>2}/{requested_epochs}");
         report_metrics(&label, &training, &validation);
 
@@ -431,9 +417,11 @@ fn train_epoch(
     for batch in loader.iter() {
         let batch = batch?;
         let predictions = model.forward(batch.inputs);
-        let loss = CrossEntropyLossConfig::new()
-            .init(&model.devices()[0])
-            .forward(predictions, batch.targets);
+        let loss = HuberLossConfig::new(HUBER_DELTA).init().forward(
+            predictions,
+            batch.targets,
+            Reduction::Mean,
+        );
 
         // Associate gradients with model parameters before applying Adam.
         let gradients = GradientsParams::from_grads(loss.backward(), model);
@@ -443,221 +431,302 @@ fn train_epoch(
     Ok(())
 }
 
-// Transform and normalize raw prices before windowing every independent series.
+// Window every day's prices, then normalize inputs and targets using only the training data.
 fn prepare_data(
     training_prices: &[Vec<f32>],
     validation_prices: &[Vec<f32>],
-    inputs: usize,
-    outputs: usize,
 ) -> Result<PreparedData, Box<dyn Error>> {
-    // Convert each price series independently so no return spans two days.
-    let training_series = training_prices
+    // Window each day separately so no example spans two days.
+    let mut training = training_prices
         .iter()
-        .map(|prices| log_returns(prices))
+        .flat_map(|prices| windows(prices))
         .collect::<Vec<_>>();
-    let validation_series = validation_prices
+    let mut validation = validation_prices
         .iter()
-        .map(|prices| log_returns(prices))
+        .flat_map(|prices| windows(prices))
         .collect::<Vec<_>>();
-
-    // Require every series to contain at least one complete model window.
-    for (kind, series) in [
-        ("training", &training_series),
-        ("validation", &validation_series),
-    ] {
-        if series.is_empty() {
-            return Err(format!("at least one {kind} series is required").into());
-        }
-        for (index, returns) in series.iter().enumerate() {
-            if returns.len() < inputs + outputs {
-                return Err(format!(
-                    "{kind} series {} is too short for {inputs} inputs and {outputs} outputs",
-                    index + 1,
-                )
-                .into());
-            }
+    for (kind, items) in [("training", &training), ("validation", &validation)] {
+        if items.is_empty() {
+            return Err(format!(
+                "the {kind} data contains no day with {} consecutive regular-session minutes",
+                INPUTS + MAXIMUM_HORIZON + 1,
+            )
+            .into());
         }
     }
 
-    // Fit normalization exclusively to returns from the training series.
-    let training_count = training_series.iter().map(Vec::len).sum::<usize>();
-    let training_sum = training_series.iter().flatten().sum::<f32>();
-    let mean = training_sum / usize_to_f32(training_count);
-    let variance = training_series
+    // Fit the input normalization to every one-minute return in the training days.
+    let training_returns = training_prices
         .iter()
-        .flatten()
+        .flat_map(|prices| log_returns(prices))
+        .collect::<Vec<_>>();
+    let mean = training_returns.iter().sum::<f32>() / usize_to_f32(training_returns.len());
+    let deviation = (training_returns
+        .iter()
         .map(|value| (value - mean).powi(2))
         .sum::<f32>()
-        / usize_to_f32(training_count);
-    let deviation = variance.sqrt();
+        / usize_to_f32(training_returns.len()))
+    .sqrt();
     if !deviation.is_finite() || deviation <= f32::EPSILON {
         return Err("training returns must have nonzero finite variance".into());
     }
 
-    // Normalize and label each price window separately so no example spans two days.
-    let prepare = |series: &[Vec<f32>]| {
-        let mut items = Vec::new();
-        for prices in series {
-            items.extend(windows(prices, inputs, outputs, mean, deviation));
+    // Scale each horizon's targets by their root mean square, keeping zero as "no change".
+    let mut target_deviations = [0.0_f32; OUTPUTS];
+    for (index, target_deviation) in target_deviations.iter_mut().enumerate() {
+        *target_deviation = (training
+            .iter()
+            .map(|item| item.targets[index].powi(2))
+            .sum::<f32>()
+            / usize_to_f32(training.len()))
+        .sqrt();
+        if !target_deviation.is_finite() || *target_deviation <= f32::EPSILON {
+            return Err("training targets must have nonzero finite variance".into());
         }
-        items
-    };
-    let training = prepare(training_prices);
-    let validation = prepare(validation_prices);
+    }
+
+    // Apply the training normalization to both datasets.
+    for item in training.iter_mut().chain(&mut validation) {
+        for input in &mut item.inputs {
+            *input = (*input - mean) / deviation;
+        }
+        for (target, target_deviation) in item.targets.iter_mut().zip(target_deviations) {
+            *target /= target_deviation;
+        }
+    }
 
     Ok(PreparedData {
         training,
         validation,
         mean,
         deviation,
+        target_deviations,
     })
 }
 
-// Create chronological examples labeled by future crossings of the target price.
-fn windows(
-    prices: &[f32],
-    inputs: usize,
-    outputs: usize,
-    mean: f32,
-    deviation: f32,
-) -> Vec<SeriesItem> {
+// Pair each window's one-minute input returns with the log return over every horizon after it.
+fn windows(prices: &[f32]) -> Vec<SeriesItem> {
     prices
-        .windows(inputs + outputs + 1)
-        .map(|window| {
-            // Calculate both barriers from the final price observed by the model.
-            let reference_price = window[inputs];
-            let upper_target = reference_price * (1.0_f32 + TARGET_INCREASE);
-            let lower_limit = reference_price * (1.0_f32 - MAXIMUM_DECREASE);
-            let future_prices = &window[inputs + 1..];
-            let target = future_prices
-                .iter()
-                .find_map(|future_price| {
-                    if *future_price > upper_target {
-                        Some(PriceOutcome::UpperFirst)
-                    } else if *future_price < lower_limit {
-                        Some(PriceOutcome::LowerFirst)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(PriceOutcome::Neither);
-
-            // Normalize only the returns presented to the model, leaving the price label exact.
-            let inputs = log_returns(&window[..=inputs])
-                .into_iter()
-                .map(|value| (value - mean) / deviation)
-                .collect();
-
-            SeriesItem { inputs, target }
+        .windows(INPUTS + MAXIMUM_HORIZON + 1)
+        .map(|window| SeriesItem {
+            inputs: log_returns(&window[..=INPUTS]),
+            targets: HORIZONS.map(|horizon| (window[INPUTS + horizon] / window[INPUTS]).ln()),
         })
         .collect()
 }
 
-// These metrics summarize multiclass predictions and each outcome's retrieval quality.
-struct ClassificationMetrics {
-    loss: f32,
-    correct: usize,
-    total: usize,
-    true_positives: [usize; OUTCOME_COUNT],
-    predicted_positives: [usize; OUTCOME_COUNT],
-    actual_positives: [usize; OUTCOME_COUNT],
+// These sums measure regression quality for one horizon in normalized units.
+#[derive(Clone, Copy, Default)]
+struct HorizonSums {
+    count: usize,
+    loss: f64,
+    squared_error: f64,
+    prediction: f64,
+    target: f64,
+    squared_prediction: f64,
+    squared_target: f64,
+    product: f64,
+    matching_directions: usize,
+    directional_count: usize,
 }
 
-impl ClassificationMetrics {
-    // Calculate the share of labels classified correctly.
-    fn accuracy(&self) -> f32 {
-        usize_to_f32(self.correct) / usize_to_f32(self.total)
+impl HorizonSums {
+    // Accumulate one prediction and its realized target.
+    fn add(&mut self, prediction: f64, target: f64) {
+        let error = (prediction - target).abs();
+        let delta = f64::from(HUBER_DELTA);
+        self.count += 1;
+        self.loss += if error <= delta {
+            0.5_f64 * error.powi(2)
+        } else {
+            delta * (error - 0.5_f64 * delta)
+        };
+        self.squared_error += error.powi(2);
+        self.prediction += prediction;
+        self.target += target;
+        self.squared_prediction += prediction.powi(2);
+        self.squared_target += target.powi(2);
+        self.product += prediction * target;
+
+        // Score direction only when the price moved and the model committed to a direction.
+        if target != 0.0_f64 && prediction != 0.0_f64 {
+            self.directional_count += 1;
+            self.matching_directions += usize::from((prediction > 0.0_f64) == (target > 0.0_f64));
+        }
     }
 
-    // Calculate positive predictive value, defining an empty prediction set as zero.
-    fn precision(&self, outcome: PriceOutcome) -> f32 {
-        let class = outcome as usize;
-        if self.predicted_positives[class] == 0 {
-            return 0.0_f32;
-        }
-        usize_to_f32(self.true_positives[class]) / usize_to_f32(self.predicted_positives[class])
+    // Compare squared error with always predicting no change, so positive values beat that guess.
+    fn r_squared(&self) -> f64 {
+        1.0_f64 - self.squared_error / self.squared_target
     }
 
-    // Calculate the share of actual positives detected, defining an empty class as zero.
-    fn recall(&self, outcome: PriceOutcome) -> f32 {
-        let class = outcome as usize;
-        if self.actual_positives[class] == 0 {
-            return 0.0_f32;
+    // Calculate the Pearson correlation between predictions and targets.
+    fn correlation(&self) -> f64 {
+        let count = usize_to_f64(self.count);
+        let covariance = self.product - self.prediction * self.target / count;
+        let prediction_variance = self.squared_prediction - self.prediction.powi(2) / count;
+        let target_variance = self.squared_target - self.target.powi(2) / count;
+        covariance / (prediction_variance * target_variance).sqrt()
+    }
+
+    // Calculate the share of moves whose direction the model predicted correctly.
+    fn direction_accuracy(&self) -> f64 {
+        usize_to_f64(self.matching_directions) / usize_to_f64(self.directional_count)
+    }
+}
+
+// These metrics summarize predictions for every horizon.
+#[derive(Default)]
+struct RegressionMetrics {
+    horizons: [HorizonSums; OUTPUTS],
+}
+
+impl RegressionMetrics {
+    // Accumulate one window's predictions and targets.
+    fn add(&mut self, predictions: &[f64; OUTPUTS], targets: &[f32; OUTPUTS]) {
+        for ((sums, prediction), target) in self.horizons.iter_mut().zip(predictions).zip(targets) {
+            sums.add(*prediction, f64::from(*target));
         }
-        usize_to_f32(self.true_positives[class]) / usize_to_f32(self.actual_positives[class])
+    }
+
+    // Average the Huber loss over every horizon, matching the training objective.
+    fn loss(&self) -> f64 {
+        self.horizons
+            .iter()
+            .map(|sums| sums.loss / usize_to_f64(sums.count))
+            .sum::<f64>()
+            / usize_to_f64(OUTPUTS)
+    }
+
+    // Describe the loss and every horizon's quality on one line.
+    fn summary(&self) -> String {
+        let horizons = HORIZONS
+            .iter()
+            .zip(&self.horizons)
+            .map(|(horizon, sums)| {
+                format!(
+                    "{horizon}m R² {:.3}%, correlation {:.4}, direction {:.2}%",
+                    sums.r_squared() * 100.0_f64,
+                    sums.correlation(),
+                    sums.direction_accuracy() * 100.0_f64,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("loss {:.5}; {horizons}", self.loss())
+    }
+}
+
+// This least-squares model maps the inputs and an intercept to every horizon's target.
+struct LinearBaseline {
+    coefficients: [[f64; INPUTS + 1]; OUTPUTS],
+}
+
+impl LinearBaseline {
+    // Solve the normal equations for every horizon at once.
+    fn fit(items: &[SeriesItem]) -> Result<Self, Box<dyn Error>> {
+        // Accumulate the Gram matrix of the features with every horizon's targets appended.
+        let mut system = [[0.0_f64; INPUTS + 1 + OUTPUTS]; INPUTS + 1];
+        for item in items {
+            let features = Self::features(&item.inputs);
+            for (row, left) in system.iter_mut().zip(features) {
+                for (cell, right) in row.iter_mut().zip(features) {
+                    *cell += left * right;
+                }
+                for (cell, target) in row[INPUTS + 1..].iter_mut().zip(item.targets) {
+                    *cell += left * f64::from(target);
+                }
+            }
+        }
+
+        // Eliminate with partial pivoting, then substitute back for each horizon's coefficients.
+        for pivot in 0..=INPUTS {
+            let best = (pivot..=INPUTS)
+                .max_by(|&left, &right| {
+                    system[left][pivot]
+                        .abs()
+                        .total_cmp(&system[right][pivot].abs())
+                })
+                .unwrap_or(pivot);
+            system.swap(pivot, best);
+            if system[pivot][pivot].abs() <= f64::EPSILON {
+                return Err("the training inputs are too degenerate for a linear baseline".into());
+            }
+            for row in pivot + 1..=INPUTS {
+                let factor = system[row][pivot] / system[pivot][pivot];
+                for column in pivot..INPUTS + 1 + OUTPUTS {
+                    system[row][column] -= factor * system[pivot][column];
+                }
+            }
+        }
+        let mut coefficients = [[0.0_f64; INPUTS + 1]; OUTPUTS];
+        for (output, output_coefficients) in coefficients.iter_mut().enumerate() {
+            for row in (0..=INPUTS).rev() {
+                let known = (row + 1..=INPUTS)
+                    .map(|column| system[row][column] * output_coefficients[column])
+                    .sum::<f64>();
+                output_coefficients[row] =
+                    (system[row][INPUTS + 1 + output] - known) / system[row][row];
+            }
+        }
+
+        Ok(Self { coefficients })
+    }
+
+    // Predict every horizon's normalized target from one window's normalized inputs.
+    fn predict(&self, inputs: &[f32]) -> [f64; OUTPUTS] {
+        let features = Self::features(inputs);
+        self.coefficients.map(|coefficients| {
+            coefficients
+                .iter()
+                .zip(features)
+                .map(|(coefficient, feature)| coefficient * feature)
+                .sum()
+        })
+    }
+
+    // Append a constant feature so the fit includes an intercept.
+    fn features(inputs: &[f32]) -> [f64; INPUTS + 1] {
+        let mut features = [1.0_f64; INPUTS + 1];
+        for (feature, input) in features.iter_mut().zip(inputs) {
+            *feature = f64::from(*input);
+        }
+        features
     }
 }
 
 // Report comparable training and validation metrics at one point in optimization.
-fn report_metrics(
-    label: &str,
-    training: &ClassificationMetrics,
-    validation: &ClassificationMetrics,
-) {
+fn report_metrics(label: &str, training: &RegressionMetrics, validation: &RegressionMetrics) {
     println!(
-        concat!(
-            "{}: train loss {:.4}, accuracy {:.2}%; validation loss {:.4}, accuracy {:.2}%; ",
-            "lower precision {:.2}%, recall {:.2}%; upper precision {:.2}%, recall {:.2}%; ",
-            "neither precision {:.2}%, recall {:.2}%",
-        ),
-        label,
-        training.loss,
-        training.accuracy() * 100.0_f32,
-        validation.loss,
-        validation.accuracy() * 100.0_f32,
-        validation.precision(PriceOutcome::LowerFirst) * 100.0_f32,
-        validation.recall(PriceOutcome::LowerFirst) * 100.0_f32,
-        validation.precision(PriceOutcome::UpperFirst) * 100.0_f32,
-        validation.recall(PriceOutcome::UpperFirst) * 100.0_f32,
-        validation.precision(PriceOutcome::Neither) * 100.0_f32,
-        validation.recall(PriceOutcome::Neither) * 100.0_f32,
+        "{label}: train loss {:.5}; validation {}",
+        training.loss(),
+        validation.summary(),
     );
 }
 
-// Measure multiclass loss and classification quality without autodiff.
-fn validation_metrics(
+// Measure every horizon's prediction quality without autodiff.
+fn evaluate(
     model: &Model,
     loader: &Arc<dyn DataLoader<SeriesBatch>>,
-) -> Result<ClassificationMetrics, Box<dyn Error>> {
-    // Accumulate sample-weighted loss and confusion counts across ordered windows.
-    let mut total_loss = 0.0_f32;
-    let mut metrics = ClassificationMetrics {
-        loss: 0.0_f32,
-        correct: 0,
-        total: 0,
-        true_positives: [0; OUTCOME_COUNT],
-        predicted_positives: [0; OUTCOME_COUNT],
-        actual_positives: [0; OUTCOME_COUNT],
-    };
+) -> Result<RegressionMetrics, Box<dyn Error>> {
+    let mut metrics = RegressionMetrics::default();
     for batch in loader.iter() {
         let batch = batch?;
-        let item_count = batch.targets.dims()[0];
-        let predictions = model.forward(batch.inputs);
-        let loss = CrossEntropyLossConfig::new()
-            .init(&model.devices()[0])
-            .forward(predictions.clone(), batch.targets.clone());
-        total_loss += loss.into_scalar::<f32>() * usize_to_f32(item_count);
-        let logits = predictions.into_data().try_to_vec::<f32>()?;
-        let targets = batch.targets.into_data().try_to_vec::<i32>()?;
-
-        // Count classifications directly so the reporting logic remains easy to inspect.
-        for (class_logits, target) in logits.as_chunks::<OUTCOME_COUNT>().0.iter().zip(targets) {
-            let prediction = class_logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, left), (_, right)| left.total_cmp(right))
-                .map(|(class, _)| class)
-                .unwrap();
-            let target = usize::try_from(target).unwrap();
-            metrics.correct += usize::from(prediction == target);
-            metrics.true_positives[target] += usize::from(prediction == target);
-            metrics.predicted_positives[prediction] += 1;
-            metrics.actual_positives[target] += 1;
-            metrics.total += 1;
+        let predictions = model
+            .forward(batch.inputs)
+            .into_data()
+            .try_to_vec::<f32>()?;
+        let targets = batch.targets.into_data().try_to_vec::<f32>()?;
+        for (predictions, targets) in predictions
+            .as_chunks::<OUTPUTS>()
+            .0
+            .iter()
+            .zip(targets.as_chunks::<OUTPUTS>().0)
+        {
+            metrics.add(&predictions.map(f64::from), targets);
         }
     }
 
-    metrics.loss = total_loss / usize_to_f32(metrics.total);
     Ok(metrics)
 }
 
@@ -673,6 +742,12 @@ pub fn log_returns(prices: &[f32]) -> Vec<f32> {
 #[expect(clippy::cast_precision_loss)]
 fn usize_to_f32(value: usize) -> f32 {
     value as f32
+}
+
+// Convert counts for double-precision averages where minor rounding is acceptable.
+#[expect(clippy::cast_precision_loss)]
+fn usize_to_f64(value: usize) -> f64 {
+    value as f64
 }
 
 // Turn regular-session opening prices into one series per day, retaining their timestamps. Minutes
@@ -724,7 +799,7 @@ pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn 
 // Narrow a price to the precision the model uses. Massive's prices have few enough digits that the
 // rounding doesn't matter.
 #[expect(clippy::cast_possible_truncation)]
-pub fn model_price(price: f64) -> f32 {
+fn model_price(price: f64) -> f32 {
     price as f32
 }
 
@@ -764,7 +839,8 @@ fn parse_dropout(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PriceOutcome, TimestampedPrice, parse_dropout, prepare_data, price_series, windows,
+        HORIZONS, HorizonSums, INPUTS, LinearBaseline, MAXIMUM_HORIZON, SeriesItem,
+        TimestampedPrice, parse_dropout, prepare_data, price_series, windows,
     };
     use crate::{Cli, Subcommand, market_data::Bar};
     use clap::Parser;
@@ -794,8 +870,8 @@ mod tests {
         assert_eq!(args.validation_paths, vec![PathBuf::from("wednesday.csv")]);
         assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.epochs, 5);
-        assert!((args.learning_rate - 1e-4_f64).abs() < f64::EPSILON);
-        assert!((args.dropout - 0.5_f64).abs() < f64::EPSILON);
+        assert!((args.learning_rate - 1e-3_f64).abs() < f64::EPSILON);
+        assert!((args.dropout - 0.1_f64).abs() < f64::EPSILON);
         assert_eq!(args.seed, 0);
         assert_eq!(args.model_directory, PathBuf::from("model"));
     }
@@ -877,68 +953,35 @@ mod tests {
         // Confirm raw price series contribute only to their selected dataset.
         let prices = (1_u16..=101).map(f32::from).collect::<Vec<_>>();
         let series = std::slice::from_ref(&prices);
-        let data = prepare_data(series, series, 4, 2).unwrap();
+        let data = prepare_data(series, series).unwrap();
+        let expected = prices.len() - INPUTS - MAXIMUM_HORIZON;
 
-        assert_eq!(data.training.len(), 95);
-        assert_eq!(data.validation.len(), 95);
-        assert!(
-            data.training
-                .iter()
-                .all(|item| item.target == PriceOutcome::UpperFirst),
-        );
+        assert_eq!(data.training.len(), expected);
+        assert_eq!(data.validation.len(), expected);
+        assert!(data.training.iter().all(|item| item.inputs.len() == INPUTS));
     }
 
     #[test]
-    fn label_future_price_crossings() {
-        // Distinguish strict upper-first, lower-first, and unresolved future paths.
-        let upper_target = 100.0_f32 * (1.0_f32 + super::TARGET_INCREASE);
-        let lower_limit = 100.0_f32 * (1.0_f32 - super::MAXIMUM_DECREASE);
-        let crossing = windows(
-            &[90.0_f32, 95.0, 100.0, lower_limit, upper_target + 0.1_f32],
-            2,
-            2,
-            0.0,
-            1.0,
-        );
-        let no_gain = windows(
-            &[90.0_f32, 95.0, 100.0, upper_target, upper_target],
-            2,
-            2,
-            0.0,
-            1.0,
-        );
-        let loss_before_gain = windows(
-            &[
-                90.0_f32,
-                95.0,
-                100.0,
-                lower_limit - 0.1_f32,
-                upper_target + 0.1_f32,
-            ],
-            2,
-            2,
-            0.0,
-            1.0,
-        );
-        let loss_after_gain = windows(
-            &[
-                90.0_f32,
-                95.0,
-                100.0,
-                upper_target + 0.1_f32,
-                lower_limit - 0.1_f32,
-            ],
-            2,
-            2,
-            0.0,
-            1.0,
-        );
+    fn compute_returns_over_each_horizon() {
+        // Grow prices by a constant log return so every horizon's return is a known multiple.
+        let step = 0.001_f32;
+        let prices = (0_u16..=30)
+            .map(|index| 100.0_f32 * (step * f32::from(index)).exp())
+            .collect::<Vec<_>>();
+        let items = windows(&prices);
 
-        assert_eq!(crossing[0].inputs.len(), 2);
-        assert_eq!(crossing[0].target, PriceOutcome::UpperFirst);
-        assert_eq!(no_gain[0].target, PriceOutcome::Neither);
-        assert_eq!(loss_before_gain[0].target, PriceOutcome::LowerFirst);
-        assert_eq!(loss_after_gain[0].target, PriceOutcome::UpperFirst);
+        assert_eq!(items.len(), prices.len() - INPUTS - MAXIMUM_HORIZON);
+        for item in items {
+            assert!(
+                item.inputs
+                    .iter()
+                    .all(|input| (input - step).abs() < 1e-5_f32),
+            );
+            for (target, horizon) in item.targets.iter().zip(HORIZONS) {
+                let expected = step * f32::from(u16::try_from(horizon).unwrap());
+                assert!((target - expected).abs() < 1e-5_f32);
+            }
+        }
     }
 
     #[test]
@@ -946,10 +989,58 @@ mod tests {
         // Confirm combining series does not add windows across their boundary.
         let prices = (1_u16..=101).map(f32::from).collect::<Vec<_>>();
         let series = [prices.clone(), prices];
-        let data = prepare_data(&series, &series, 4, 2).unwrap();
+        let data = prepare_data(&series, &series).unwrap();
+        let expected = 2 * (101 - INPUTS - MAXIMUM_HORIZON);
 
-        assert_eq!(data.training.len(), 190);
-        assert_eq!(data.validation.len(), 190);
+        assert_eq!(data.training.len(), expected);
+        assert_eq!(data.validation.len(), expected);
+    }
+
+    #[test]
+    fn fit_linear_baseline_exactly() {
+        // Recover targets that are exact linear functions of the inputs.
+        let target = |inputs: &[f32]| {
+            [
+                2.0_f32 * inputs[0] + 1.0_f32,
+                -inputs[9],
+                0.5_f32 * inputs[3],
+            ]
+        };
+        let items = (0_u16..200)
+            .map(|index| {
+                let inputs = (0_u16..10)
+                    .map(|offset| (f32::from(index) * 0.37_f32 + f32::from(offset) * 1.3_f32).sin())
+                    .collect::<Vec<_>>();
+                SeriesItem {
+                    targets: target(&inputs),
+                    inputs,
+                }
+            })
+            .collect::<Vec<_>>();
+        let baseline = LinearBaseline::fit(&items).unwrap();
+
+        for item in &items {
+            for (prediction, target) in baseline.predict(&item.inputs).iter().zip(item.targets) {
+                assert!((prediction - f64::from(target)).abs() < 1e-4_f64);
+            }
+        }
+    }
+
+    #[test]
+    fn score_predictions_against_no_change() {
+        // Perfect predictions score fully, and predicting no change scores zero.
+        let targets = [0.5_f64, -1.0_f64, 2.0_f64, -0.25_f64];
+        let mut perfect = HorizonSums::default();
+        let mut unchanged = HorizonSums::default();
+        for target in targets {
+            perfect.add(target, target);
+            unchanged.add(0.0_f64, target);
+        }
+
+        assert!((perfect.r_squared() - 1.0_f64).abs() < 1e-12_f64);
+        assert!((perfect.correlation() - 1.0_f64).abs() < 1e-12_f64);
+        assert!((perfect.direction_accuracy() - 1.0_f64).abs() < 1e-12_f64);
+        assert!(unchanged.r_squared().abs() < 1e-12_f64);
     }
 
     // Build a bar whose prices all equal its opening price.

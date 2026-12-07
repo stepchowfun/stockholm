@@ -1,16 +1,14 @@
 use crate::{
     DEFAULT_SYMBOL,
-    infer::{OutcomeProbabilities, Predictor},
+    infer::Predictor,
     market_data::{BAR_SECONDS, Bar as MarketBar, load_bars},
     run::{LIQUIDATION_END_TIME, LIQUIDATION_START_TIME},
-    train::{
-        INPUTS, MARKET_CLOSE_TIME, MARKET_OPEN_TIME, MAXIMUM_DECREASE, TARGET_INCREASE, model_price,
-    },
+    train::{HORIZONS, INPUTS, TimestampedPrice, price_series},
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use log::info;
 use rayon::prelude::*;
-use std::{error::Error, path::PathBuf, sync::Mutex};
+use std::{collections::HashMap, error::Error, path::PathBuf, sync::Mutex};
 use time::OffsetDateTime;
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
 
@@ -73,9 +71,14 @@ pub struct Args {
     #[arg(long, default_value = "model")]
     model_directory: PathBuf,
 
-    /// Scales model confidence into order size. Used only by the neural-net strategy.
-    #[arg(long, default_value_t = 1.0, value_parser = parse_nonnegative_f64)]
-    order_density: f64,
+    /// Predicted return, in percent, that the neural-net strategy requires before buying.
+    #[arg(long, default_value_t = 0.05, value_parser = parse_nonnegative_f64)]
+    entry_threshold: f64,
+
+    /// Prediction horizon in minutes that the neural-net strategy trades on. It sells shares once
+    /// they've been held this long or the prediction turns negative.
+    #[arg(long, default_value_t = 10, value_parser = parse_horizon)]
+    horizon: usize,
 
     /// Buy-order lifetimes in elapsed timestamp seconds searched by market-maker-grid.
     #[arg(
@@ -136,10 +139,11 @@ struct Bar {
     liquidate: bool,
 }
 
-// This trading day retains its source filename for market-maker event logs.
+// This trading day retains its source filename for event logs and the model's input prices.
 struct Day {
     filename: String,
     bars: Vec<Bar>,
+    model_prices: Vec<TimestampedPrice>,
 }
 
 // This order reserves either cash or shares until its strategy releases it.
@@ -149,26 +153,19 @@ struct LimitOrder {
     remaining_shares: f64,
 }
 
-// These categories distinguish ordinary exits from dynamically repriced protection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ModelSellKind {
-    ProfitTarget,
-    StopLoss,
-}
-
-// This model sell order retains the cost basis needed to enforce its stop loss.
-struct ModelSellOrder {
-    placed_timestamp: i64,
-    price: f64,
-    remaining_shares: f64,
-    purchase_price: f64,
-    kind: ModelSellKind,
-}
-
-// This newly filled lot remains unreserved until its first sell order is created.
-struct OwnedLot {
+// This lot of shares bought by the neural-net strategy remembers when it was filled.
+struct ModelLot {
     shares: f64,
-    purchase_price: f64,
+    filled_timestamp: i64,
+}
+
+// These settings govern the neural-net strategy's orders.
+#[derive(Clone, Copy)]
+struct ModelStrategyConfig {
+    bar_volume_limit: f64,
+    bet_size: f64,
+    entry_threshold: f64,
+    holding_seconds: i64,
 }
 
 // This logger adds source context to events from one market-maker trading day.
@@ -239,15 +236,34 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// Backtest confidence-weighted orders produced by one saved model.
+// Backtest threshold entries and timed exits driven by one saved model.
 fn model_strategy(days: &[Day], args: &Args) -> Result<MarketMakerResult, Box<dyn Error>> {
-    // Restore the model only once for the complete simulation.
+    // Restore the model only once, and trade on the requested horizon's predictions.
     let predictor = Predictor::load(&args.model_directory)?;
+    let horizon_index = HORIZONS
+        .iter()
+        .position(|&horizon| horizon == args.horizon)
+        .ok_or("the horizon must be one the model predicts")?;
+    let config = model_strategy_config(args)?;
+
+    // Predict every window of each day at once, keyed by the timestamp ending the window.
     let mut final_value = args.initial_cash;
     let mut daily_returns = Vec::with_capacity(days.len());
     for day in days {
+        let prices = day
+            .model_prices
+            .iter()
+            .map(|price| price.price)
+            .collect::<Vec<_>>();
+        let signals = day
+            .model_prices
+            .iter()
+            .skip(INPUTS)
+            .zip(predictor.predict_series(&prices)?)
+            .map(|(price, returns)| (price.timestamp, f64::from(returns[horizon_index]).exp_m1()))
+            .collect::<HashMap<_, _>>();
         let initial_value = final_value;
-        final_value = simulate_model_day(day, initial_value, args, &predictor)?;
+        final_value = simulate_model_day(day, initial_value, config, &signals);
         daily_returns.push(final_value / initial_value - 1.0_f64);
     }
 
@@ -258,93 +274,97 @@ fn model_strategy(days: &[Day], args: &Args) -> Result<MarketMakerResult, Box<dy
     })
 }
 
-// Simulate one day of model-driven entries, profit targets, and stop losses.
+// Convert the neural-net strategy's arguments into fractions and seconds.
+fn model_strategy_config(args: &Args) -> Result<ModelStrategyConfig, Box<dyn Error>> {
+    Ok(ModelStrategyConfig {
+        bar_volume_limit: args.bar_volume_limit,
+        bet_size: args.bet_size,
+        entry_threshold: args.entry_threshold / 100.0_f64,
+        holding_seconds: i64::try_from(args.horizon)? * BAR_SECONDS,
+    })
+}
+
+// Simulate one day of the neural-net strategy, given the predicted return (as a fraction) at the
+// end of every complete model window.
 fn simulate_model_day(
     day: &Day,
     initial_value: f64,
-    args: &Args,
-    predictor: &Predictor,
-) -> Result<f64, Box<dyn Error>> {
+    config: ModelStrategyConfig,
+    signals: &HashMap<i64, f64>,
+) -> f64 {
     // Begin each day in cash because the shared liquidation window closes prior inventory.
     let mut available_cash = initial_value;
-    let mut buy_orders = Vec::<LimitOrder>::new();
-    let mut sell_orders = Vec::<ModelSellOrder>::new();
-    let mut owned_lots = Vec::<OwnedLot>::new();
-    let mut model_prices = Vec::<f32>::new();
-    let mut previous_model_bar = None::<(i64, f64)>;
+    let mut buy_order = None::<LimitOrder>;
+    let mut sell_order = None::<LimitOrder>;
+    let mut lots = Vec::<ModelLot>::new();
     let mut liquidation_shares = 0.0_f64;
 
     // Fill only previously placed orders before making decisions from the current close.
     for bar in &day.bars {
         if bar.liquidate {
-            available_cash += buy_orders
-                .drain(..)
-                .map(|order| order.remaining_shares * order.price)
-                .sum::<f64>();
-            liquidation_shares += sell_orders
-                .drain(..)
-                .map(|order| order.remaining_shares)
-                .sum::<f64>()
-                + owned_lots.drain(..).map(|lot| lot.shares).sum::<f64>();
-            let filled_shares = liquidation_shares.min(args.bar_volume_limit);
+            if let Some(order) = buy_order.take() {
+                available_cash += order.remaining_shares * order.price;
+            }
+            liquidation_shares += sell_order
+                .take()
+                .map_or(0.0_f64, |order| order.remaining_shares)
+                + lots.drain(..).map(|lot| lot.shares).sum::<f64>();
+            let filled_shares = liquidation_shares.min(config.bar_volume_limit);
             available_cash += filled_shares * bar.close;
             liquidation_shares -= filled_shares;
             continue;
         }
-
-        // Share the configured fill capacity across model buys and sells on this bar.
         fill_model_orders(
             bar,
             day,
-            args.bar_volume_limit,
+            config.bar_volume_limit,
             &mut available_cash,
-            &mut buy_orders,
-            &mut sell_orders,
-            &mut owned_lots,
+            &mut buy_order,
+            &mut sell_order,
+            &mut lots,
         );
 
-        // Reprice breached orders and cover every lot filled during this bar.
-        reconcile_model_sell_orders(bar, &mut sell_orders, &mut owned_lots);
-
-        // Feed only regular-market opening prices to the model, carrying the previous close through
-        // minutes without trades to match its training data.
-        if !is_model_market_hours(bar.timestamp)? {
+        // Act only at the end of a complete model input window.
+        let Some(&predicted_return) = signals.get(&bar.timestamp) else {
             continue;
-        }
-        if let Some((previous_timestamp, previous_close)) = previous_model_bar {
-            let mut timestamp = previous_timestamp + BAR_SECONDS;
-            while timestamp < bar.timestamp {
-                model_prices.push(model_price(previous_close));
-                timestamp += BAR_SECONDS;
+        };
+
+        // Sell lots held for the full horizon, or every lot once the prediction turns negative,
+        // chasing the latest close with any shares still unsold.
+        let mut exiting_shares = 0.0_f64;
+        lots.retain(|lot| {
+            let exit = predicted_return < 0.0_f64
+                || bar.timestamp - lot.filled_timestamp >= config.holding_seconds;
+            if exit {
+                exiting_shares += lot.shares;
             }
+            !exit
+        });
+        let unsold_shares = sell_order
+            .take()
+            .map_or(0.0_f64, |order| order.remaining_shares)
+            + exiting_shares;
+        if unsold_shares > 0.0_f64 {
+            sell_order = Some(LimitOrder {
+                placed_timestamp: bar.timestamp,
+                price: bar.close,
+                remaining_shares: unsold_shares,
+            });
         }
-        model_prices.push(model_price(bar.open));
-        previous_model_bar = Some((bar.timestamp, bar.close));
-        if model_prices.len() < INPUTS + 1 {
-            continue;
-        }
-        let window_start = model_prices.len() - INPUTS - 1;
-        let probabilities = predictor.predict(&model_prices[window_start..])?;
 
-        // Reserve a confidence-weighted portion of currently usable buying power.
-        if probabilities.upper > 0.5_f32 {
-            let reserved_cash = buy_orders
-                .iter()
-                .map(|order| order.remaining_shares * order.price)
-                .sum::<f64>();
-            let reserved_shares = sell_orders
-                .iter()
-                .map(|order| order.remaining_shares)
-                .sum::<f64>();
-            let liquidation_value = available_cash + reserved_cash + reserved_shares * bar.close;
-            let cash_floor = liquidation_value * (1.0_f64 - args.bet_size / 100.0_f64);
-            let cash_available_to_bet = (available_cash - cash_floor).max(0.0_f64);
-            let maximum_shares = (cash_available_to_bet / bar.close).floor();
-            let scale = model_order_scale(probabilities, args.order_density);
-            let shares = (maximum_shares * scale).floor();
+        // Replace any unfilled buy with a fresh one at the latest close while the prediction
+        // clears the threshold, keeping the configured share of value in cash.
+        if let Some(order) = buy_order.take() {
+            available_cash += order.remaining_shares * order.price;
+        }
+        if predicted_return > config.entry_threshold {
+            let held_shares = unsold_shares + lots.iter().map(|lot| lot.shares).sum::<f64>();
+            let liquidation_value = available_cash + held_shares * bar.close;
+            let cash_floor = liquidation_value * (1.0_f64 - config.bet_size / 100.0_f64);
+            let shares = ((available_cash - cash_floor).max(0.0_f64) / bar.close).floor();
             if shares >= 1.0_f64 {
                 available_cash -= shares * bar.close;
-                buy_orders.push(LimitOrder {
+                buy_order = Some(LimitOrder {
                     placed_timestamp: bar.timestamp,
                     price: bar.close,
                     remaining_shares: shares,
@@ -354,134 +374,75 @@ fn simulate_model_day(
     }
 
     // Mark all reserved cash and remaining shares to the final close.
-    let final_price = day
-        .bars
-        .last()
-        .ok_or("a trading day must contain bars")?
-        .close;
-    let reserved_cash = buy_orders
-        .iter()
-        .map(|order| order.remaining_shares * order.price)
-        .sum::<f64>();
-    let reserved_shares = sell_orders
-        .iter()
-        .map(|order| order.remaining_shares)
-        .sum::<f64>()
-        + owned_lots.iter().map(|lot| lot.shares).sum::<f64>()
+    let final_price = day.bars.last().map_or(0.0_f64, |bar| bar.close);
+    let reserved_cash = buy_order.map_or(0.0_f64, |order| order.remaining_shares * order.price);
+    let held_shares = sell_order.map_or(0.0_f64, |order| order.remaining_shares)
+        + lots.iter().map(|lot| lot.shares).sum::<f64>()
         + liquidation_shares;
-    Ok(available_cash + reserved_cash + reserved_shares * final_price)
+    available_cash + reserved_cash + held_shares * final_price
 }
 
-// Fill previously placed model orders while sharing one bar-volume allowance.
+// Fill the neural-net strategy's orders while sharing one bar-volume allowance.
 fn fill_model_orders(
     bar: &Bar,
     day: &Day,
     bar_volume_limit: f64,
     available_cash: &mut f64,
-    buy_orders: &mut Vec<LimitOrder>,
-    sell_orders: &mut Vec<ModelSellOrder>,
-    owned_lots: &mut Vec<OwnedLot>,
+    buy_order: &mut Option<LimitOrder>,
+    sell_order: &mut Option<LimitOrder>,
+    lots: &mut Vec<ModelLot>,
 ) {
-    // Fill eligible buys first and retain each partial fill as a cost-basis lot.
+    // Fill an eligible buy first and record each partial fill as a lot.
     let mut remaining_bar_volume = bar_volume_limit;
-    for order in &mut *buy_orders {
-        if remaining_bar_volume <= 0.0_f64 {
-            break;
-        }
-        if bar.low <= order.price {
-            let filled_shares = order.remaining_shares.min(remaining_bar_volume);
-            owned_lots.push(OwnedLot {
-                shares: filled_shares,
-                purchase_price: order.price,
-            });
-            order.remaining_shares -= filled_shares;
-            remaining_bar_volume -= filled_shares;
-            info!(
-                "{} @ {}: Executed {} shares of model buy from timestamp {} @ ${:.2}",
-                day.filename,
-                bar.timestamp,
-                filled_shares,
-                order.placed_timestamp,
-                order.price,
-            );
-        }
-    }
-    buy_orders.retain(|order| order.remaining_shares > 0.0_f64);
-
-    // Spend only the remaining allowance on profit-target and stop-loss executions.
-    for order in &mut *sell_orders {
-        if remaining_bar_volume <= 0.0_f64 {
-            break;
-        }
-        if bar.high >= order.price {
-            let filled_shares = order.remaining_shares.min(remaining_bar_volume);
-            *available_cash += filled_shares * order.price;
-            order.remaining_shares -= filled_shares;
-            remaining_bar_volume -= filled_shares;
-            info!(
-                "{} @ {}: Executed {} shares of {:?} sell from timestamp {} @ ${:.2}",
-                day.filename,
-                bar.timestamp,
-                filled_shares,
-                order.kind,
-                order.placed_timestamp,
-                order.price,
-            );
-        }
-    }
-    sell_orders.retain(|order| order.remaining_shares > 0.0_f64);
-}
-
-// Maintain one exit order for every share acquired by the neural-net strategy.
-fn reconcile_model_sell_orders(
-    bar: &Bar,
-    sell_orders: &mut Vec<ModelSellOrder>,
-    owned_lots: &mut Vec<OwnedLot>,
-) {
-    // Convert breached profit targets to stop losses and continuously reprice stopped lots.
-    for order in &mut *sell_orders {
-        let stop_price = order.purchase_price * (1.0_f64 - f64::from(MAXIMUM_DECREASE));
-        if bar.close <= stop_price {
-            order.kind = ModelSellKind::StopLoss;
-        }
-        if order.kind == ModelSellKind::StopLoss {
-            order.placed_timestamp = bar.timestamp;
-            order.price = bar.close;
-        }
-    }
-
-    // Cover every newly filled lot with either its stop loss or a profit-taking order.
-    for lot in owned_lots.drain(..) {
-        let stop_price = lot.purchase_price * (1.0_f64 - f64::from(MAXIMUM_DECREASE));
-        let (kind, price) = if bar.close <= stop_price {
-            (ModelSellKind::StopLoss, bar.close)
-        } else {
-            (
-                ModelSellKind::ProfitTarget,
-                bar.close * (1.0_f64 + f64::from(TARGET_INCREASE)),
-            )
-        };
-        sell_orders.push(ModelSellOrder {
-            placed_timestamp: bar.timestamp,
-            price,
-            remaining_shares: lot.shares,
-            purchase_price: lot.purchase_price,
-            kind,
+    if let Some(order) = buy_order
+        && bar.low <= order.price
+    {
+        let filled_shares = order.remaining_shares.min(remaining_bar_volume);
+        lots.push(ModelLot {
+            shares: filled_shares,
+            filled_timestamp: bar.timestamp,
         });
+        order.remaining_shares -= filled_shares;
+        remaining_bar_volume -= filled_shares;
+        info!(
+            "{} @ {}: Executed {} shares of model buy from timestamp {} @ ${:.2}",
+            day.filename,
+            bar.timestamp,
+            filled_shares,
+            order.placed_timestamp,
+            order.price,
+        );
     }
-}
+    if buy_order
+        .as_ref()
+        .is_some_and(|order| order.remaining_shares <= 0.0_f64)
+    {
+        *buy_order = None;
+    }
 
-// Scale an upper-outcome probability into the requested fraction of maximum shares.
-fn model_order_scale(probabilities: OutcomeProbabilities, order_density: f64) -> f64 {
-    ((f64::from(probabilities.upper) - 0.5_f64) * 2.0_f64 * order_density).clamp(0.0, 1.0)
-}
-
-// Identify bars whose opening prices belong to the model's regular-market input series.
-fn is_model_market_hours(timestamp: i64) -> Result<bool, Box<dyn Error>> {
-    let eastern_time = OffsetDateTime::from_unix_timestamp(timestamp)?
-        .to_timezone(NEW_YORK)
-        .time();
-    Ok(eastern_time >= MARKET_OPEN_TIME && eastern_time < MARKET_CLOSE_TIME)
+    // Spend only the remaining allowance on the exit order.
+    if let Some(order) = sell_order
+        && remaining_bar_volume > 0.0_f64
+        && bar.high >= order.price
+    {
+        let filled_shares = order.remaining_shares.min(remaining_bar_volume);
+        *available_cash += filled_shares * order.price;
+        order.remaining_shares -= filled_shares;
+        info!(
+            "{} @ {}: Executed {} shares of model sell from timestamp {} @ ${:.2}",
+            day.filename,
+            bar.timestamp,
+            filled_shares,
+            order.placed_timestamp,
+            order.price,
+        );
+    }
+    if sell_order
+        .as_ref()
+        .is_some_and(|order| order.remaining_shares <= 0.0_f64)
+    {
+        *sell_order = None;
+    }
 }
 
 // Evaluate nearby parameter combinations and return the winners by return and Sharpe ratio.
@@ -891,7 +852,8 @@ fn print_model_result(result: &MarketMakerResult, args: &Args) {
     println!("Configuration:");
     println!("  Initial cash: {:.2}", args.initial_cash);
     println!("  Model directory: {}", args.model_directory.display());
-    println!("  Order density: {}", args.order_density);
+    println!("  Entry threshold: {}%", args.entry_threshold);
+    println!("  Horizon: {} minutes", args.horizon);
     println!("  Bet size: {}%", args.bet_size);
     println!("  Bar volume limit: {}", args.bar_volume_limit);
 }
@@ -975,8 +937,12 @@ fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>
     Ok(days)
 }
 
-// Mark which of one day's bars fall in the liquidation window.
+// Build one trading day from a file's bars.
 fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
+    // Keep the regular-session prices the model reads, as one series for the file's day.
+    let model_prices = price_series(bars)?.into_iter().flatten().collect();
+
+    // Convert every bar, noting whether it falls in the liquidation window.
     let bars = bars
         .iter()
         .map(|bar| {
@@ -991,7 +957,11 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
 
-    Ok(Day { filename, bars })
+    Ok(Day {
+        filename,
+        bars,
+        model_prices,
+    })
 }
 
 // Identify bars inside the shared Eastern-time liquidation window.
@@ -1061,16 +1031,28 @@ fn parse_percent(value: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+// Accept only horizons the model predicts.
+fn parse_horizon(value: &str) -> Result<usize, String> {
+    let parsed = value.parse::<usize>().map_err(|error| error.to_string())?;
+    if !HORIZONS.contains(&parsed) {
+        return Err(format!(
+            "value must be one of the model's horizons: {HORIZONS:?}",
+        ));
+    }
+
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Bar, Day, MarketMakerConfig, ModelSellKind, OwnedLot, Strategy,
-        TRADING_DAYS_PER_YEAR, annualized_sharpe_ratio, buy_and_hold, day, market_maker_config,
-        market_maker_grid, model_order_scale, reconcile_model_sell_orders, simulate_market_maker,
+        Args, Bar, Day, MarketMakerConfig, ModelStrategyConfig, Strategy, TRADING_DAYS_PER_YEAR,
+        annualized_sharpe_ratio, buy_and_hold, day, market_maker_config, market_maker_grid,
+        simulate_market_maker, simulate_model_day,
     };
-    use crate::{Cli, Subcommand, infer::OutcomeProbabilities, market_data::Bar as MarketBar};
+    use crate::{Cli, Subcommand, market_data::Bar as MarketBar};
     use clap::Parser;
-    use std::path::PathBuf;
+    use std::{collections::HashMap, path::PathBuf};
 
     #[test]
     fn parse_backtest_subcommand() {
@@ -1102,7 +1084,8 @@ mod tests {
         assert!((args.bet_size - 80.0).abs() < f64::EPSILON);
         assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.model_directory, PathBuf::from("model"));
-        assert!((args.order_density - 1.0).abs() < f64::EPSILON);
+        assert!((args.entry_threshold - 0.05).abs() < f64::EPSILON);
+        assert_eq!(args.horizon, 10);
         assert_eq!(args.buy_ttls.len(), 12);
         assert_eq!(args.buy_ttls.first(), Some(&5));
         assert_eq!(args.buy_ttls.last(), Some(&86_400));
@@ -1120,50 +1103,37 @@ mod tests {
     }
 
     #[test]
-    fn scale_model_orders_by_confidence_and_density() {
-        // Map probabilities at, above, and far above the threshold into bounded order fractions.
-        let probabilities = |upper| OutcomeProbabilities {
-            lower: 0.0,
-            upper,
-            neither: 0.0,
-        };
+    fn enter_on_signal_and_exit_after_horizon() {
+        // Buy on a strong prediction, hold through a weak one, and sell once the lot is old enough.
+        let day = model_day();
+        let signals = HashMap::from([
+            (36_000, 0.01_f64),
+            (36_120, 0.000_5_f64),
+            (36_180, 0.000_5_f64),
+        ]);
 
-        assert!(model_order_scale(probabilities(0.5), 1.0).abs() < f64::EPSILON);
-        assert!((model_order_scale(probabilities(0.75), 1.0) - 0.5_f64).abs() < 1e-12_f64);
-        assert!((model_order_scale(probabilities(0.75), 2.0) - 1.0_f64).abs() < f64::EPSILON);
-        assert!((model_order_scale(probabilities(1.0), 10.0) - 1.0_f64).abs() < f64::EPSILON);
+        let final_value = simulate_model_day(&day, 1_000.0, model_config(), &signals);
+        assert!((final_value - 1_040.0).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn replace_profit_target_with_repriced_stop_loss() {
-        // Give a newly acquired lot an ordinary profit target while it remains above its stop.
-        let mut lots = vec![OwnedLot {
-            shares: 10.0,
-            purchase_price: 100.0,
-        }];
-        let mut orders = Vec::new();
-        let mut bar = Bar {
-            timestamp: 1_000,
-            open: 100.0,
-            low: 100.0,
-            high: 100.0,
-            close: 100.0,
-            liquidate: false,
-        };
-        reconcile_model_sell_orders(&bar, &mut orders, &mut lots);
-        assert_eq!(orders[0].kind, ModelSellKind::ProfitTarget);
+    fn exit_early_when_prediction_turns_negative() {
+        // Sell at the next close once the prediction turns negative, before the horizon elapses.
+        let day = model_day();
+        let signals = HashMap::from([(36_000, 0.01_f64), (36_120, -0.001_f64)]);
 
-        // Cross the lot-specific stop and then follow the market down on the next iteration.
-        bar.timestamp = 1_001;
-        bar.close = 99.0_f64;
-        reconcile_model_sell_orders(&bar, &mut orders, &mut lots);
-        assert_eq!(orders[0].kind, ModelSellKind::StopLoss);
-        assert!((orders[0].price - 99.0_f64).abs() < f64::EPSILON);
-        bar.timestamp = 1_002;
-        bar.close = 98.0_f64;
-        reconcile_model_sell_orders(&bar, &mut orders, &mut lots);
-        assert!((orders[0].price - 98.0_f64).abs() < f64::EPSILON);
-        assert_eq!(orders[0].placed_timestamp, 1_002);
+        let final_value = simulate_model_day(&day, 1_000.0, model_config(), &signals);
+        assert!((final_value - 1_020.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn skip_entries_below_threshold() {
+        // Stay in cash when no prediction clears the entry threshold.
+        let day = model_day();
+        let signals = HashMap::from([(36_000, 0.000_5_f64)]);
+
+        let final_value = simulate_model_day(&day, 1_000.0, model_config(), &signals);
+        assert!((final_value - 1_000.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1337,6 +1307,7 @@ mod tests {
 
         let result = simulate_market_maker(
             &[Day {
+                model_prices: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1410,6 +1381,7 @@ mod tests {
 
         let result = simulate_market_maker(
             &[Day {
+                model_prices: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1486,6 +1458,7 @@ mod tests {
         // Confirm the two eligible buys consume at most two shares of volume in total.
         let result = simulate_market_maker(
             &[Day {
+                model_prices: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1528,6 +1501,30 @@ mod tests {
         day(filename.to_string(), bars).unwrap()
     }
 
+    // Build a day whose prices rise from 100 to 104, with a buy fill on the second bar.
+    fn model_day() -> Day {
+        prices_day(
+            "prices.csv",
+            &[
+                row(36_000, 100.0, 100.0, 100.0),
+                row(36_060, 99.0, 101.0, 100.0),
+                row(36_120, 102.0, 102.0, 102.0),
+                row(36_180, 102.0, 104.0, 104.0),
+                row(36_240, 103.0, 105.0, 104.0),
+            ],
+        )
+    }
+
+    // Trade with all available cash, a 0.1% entry threshold, and a two-minute horizon.
+    fn model_config() -> ModelStrategyConfig {
+        ModelStrategyConfig {
+            bar_volume_limit: 1_000.0,
+            bet_size: 100.0,
+            entry_threshold: 0.001,
+            holding_seconds: 120,
+        }
+    }
+
     // Construct focused market-maker settings without invoking command-line parsing.
     fn market_maker_args(initial_cash: f64, buy_ttl: u64, sell_ttl: u64) -> Args {
         Args {
@@ -1541,7 +1538,8 @@ mod tests {
             markup_percent: 1.0,
             bet_size: 100.0,
             model_directory: PathBuf::from("model"),
-            order_density: 1.0,
+            entry_threshold: 0.05,
+            horizon: 10,
             buy_ttls: vec![
                 5, 15, 30, 60, 120, 300, 900, 3_600, 7_200, 14_400, 43_200, 86_400,
             ],

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.62] - 2026-12-07
+
+### Changed
+
+- Predict the log returns over the next 1, 5, and 10 minutes from the last 10 one-minute returns, using two hidden layers of 64 units and a Huber loss, instead of classifying which price barrier is reached first. Models trained with earlier versions need to be retrained.
+- Report each horizon's R², correlation, and direction accuracy during training, alongside a linear least-squares baseline.
+- Change the default learning rate of the `train` subcommand from 0.0001 to 0.001, and the default dropout from 0.5 to 0.1.
+- Write the predicted log return for each horizon from the `infer` subcommand instead of barrier probabilities.
+- Buy in the `neural-net` backtest when the predicted return over `--horizon` minutes exceeds `--entry-threshold`, and sell once shares have been held that long or the prediction turns negative, instead of using barrier-based exits.
+
+### Removed
+
+- Remove the `--order-density` option of the `backtest` subcommand.
+
 ## [0.2.61] - 2026-12-07
 
 ### Changed

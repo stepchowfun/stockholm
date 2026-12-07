@@ -43,7 +43,7 @@ The files go in `historical_data`, which Git ignores apart from the small exampl
 ./download_data.rb --tickers AAPL,MSFT --output-directory historical_data/examples 2026-11-30 2026-12-04
 ```
 
-You can evaluate the buy-and-hold, market-maker, market-maker grid-search, and neural-net strategies with the `backtest` subcommand. Run `stockholm backtest --help` for the available strategy parameters.
+You can evaluate the buy-and-hold, market-maker, market-maker grid-search, and neural-net strategies with the `backtest` subcommand. The neural-net strategy buys when the model's predicted return over `--horizon` minutes exceeds `--entry-threshold`, and sells once shares have been held that long or the prediction turns negative. Run `stockholm backtest --help` for the available strategy parameters.
 
 ```sh
 stockholm backtest --strategy buy-and-hold --data-paths historical_data/2026-12-*.csv.gz
@@ -52,10 +52,10 @@ stockholm backtest --strategy market-maker-grid --data-paths historical_data/202
 stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
-Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. Run either subcommand with `--help` for its data and configuration options.
+Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. The model reads the last 10 one-minute returns and predicts the log returns over the next 1, 5, and 10 minutes. Training reports each horizon's R² against always predicting no change, along with a linear least-squares baseline that the model should beat. Run either subcommand with `--help` for its data and configuration options.
 
 ```sh
-stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
+stockholm train --training-paths historical_data/202[1-5]-*.csv.gz --validation-paths historical_data/2026-*.csv.gz
 stockholm infer --input-path historical_data/2026-12-04.csv.gz
 ```
 
