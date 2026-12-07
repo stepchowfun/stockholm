@@ -186,7 +186,7 @@ mod tests {
             args.input_path,
             PathBuf::from("historical_data/examples/2026-12-04.csv.gz"),
         );
-        assert_eq!(args.symbol, "SOXL");
+        assert_eq!(args.symbol, "AAPL");
         assert_eq!(
             args.output_path,
             PathBuf::from("inference/inference-output.csv"),

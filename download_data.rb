@@ -59,7 +59,7 @@ parser = OptionParser.new do |parser|
   parser.on("--output-directory PATH", "Destination (default: historical_data)") do |path|
     options[:output_directory] = File.expand_path(path)
   end
-  parser.on("--tickers LIST", Array, "Keep only these tickers, e.g., SOXL,SOXS") do |tickers|
+  parser.on("--tickers LIST", Array, "Keep only these tickers, e.g., AAPL,MSFT") do |tickers|
     options[:tickers] = tickers.to_set
   end
 end

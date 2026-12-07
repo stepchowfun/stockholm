@@ -159,16 +159,16 @@ mod tests {
 
     #[test]
     fn parse_one_ticker_in_chronological_order() {
-        // Keep only SOXL rows, convert nanoseconds to seconds, and sort the shuffled rows.
+        // Keep only AAPL rows, convert nanoseconds to seconds, and sort the shuffled rows.
         let contents = format!(
             "{HEADER}{}{}{}",
-            "SOXL,10,101,102,103,100,1796397060000000000,2\n",
-            "SOXS,10,9,9,9,9,1796397000000000000,1\n",
-            "SOXL,10,100,101,102,99,1796397000000000000,1\n",
+            "AAPL,10,101,102,103,100,1796397060000000000,2\n",
+            "MSFT,10,9,9,9,9,1796397000000000000,1\n",
+            "AAPL,10,100,101,102,99,1796397000000000000,1\n",
         );
 
         assert_eq!(
-            parse_bars(contents.as_bytes(), "SOXL").unwrap(),
+            parse_bars(contents.as_bytes(), "AAPL").unwrap(),
             vec![
                 Bar {
                     timestamp: 1_796_397_000,
@@ -212,11 +212,11 @@ mod tests {
         // Ignore malformed prices in the excluded window and retain the 4:15 a.m. boundary.
         let contents = format!(
             "{HEADER}{}{}",
-            "SOXL,1,invalid,invalid,invalid,invalid,1784016000000000000,1\n",
-            "SOXL,1,100,100,101,99,1784016900000000000,1\n",
+            "AAPL,1,invalid,invalid,invalid,invalid,1784016000000000000,1\n",
+            "AAPL,1,100,100,101,99,1784016900000000000,1\n",
         );
 
-        let bars = parse_bars(contents.as_bytes(), "SOXL").unwrap();
+        let bars = parse_bars(contents.as_bytes(), "AAPL").unwrap();
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].timestamp, 1_784_016_900);
     }
@@ -224,11 +224,11 @@ mod tests {
     #[test]
     fn reject_invalid_prices_and_missing_columns() {
         // Report nonpositive prices and files that lack a required column.
-        let nonpositive = format!("{HEADER}SOXL,1,0,100,100,100,1796397000000000000,1\n");
-        let missing_column = "ticker,open,close,high,low\nSOXL,1,1,1,1\n";
+        let nonpositive = format!("{HEADER}AAPL,1,0,100,100,100,1796397000000000000,1\n");
+        let missing_column = "ticker,open,close,high,low\nAAPL,1,1,1,1\n";
 
-        assert!(parse_bars(nonpositive.as_bytes(), "SOXL").is_err());
-        assert!(parse_bars(missing_column.as_bytes(), "SOXL").is_err());
+        assert!(parse_bars(nonpositive.as_bytes(), "AAPL").is_err());
+        assert!(parse_bars(missing_column.as_bytes(), "AAPL").is_err());
     }
 
     #[test]
@@ -238,13 +238,13 @@ mod tests {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         writeln!(
             encoder,
-            "{HEADER}SOXL,1,100,100,101,99,1796397000000000000,1",
+            "{HEADER}AAPL,1,100,100,101,99,1796397000000000000,1",
         )
         .unwrap();
         file.write_all(&encoder.finish().unwrap()).unwrap();
 
         // Decompress the file and reject a ticker it doesn't contain.
-        assert_eq!(load_bars(file.path(), "SOXL").unwrap().len(), 1);
-        assert!(load_bars(file.path(), "SOXS").is_err());
+        assert_eq!(load_bars(file.path(), "AAPL").unwrap().len(), 1);
+        assert!(load_bars(file.path(), "MSFT").is_err());
     }
 }

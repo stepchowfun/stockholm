@@ -12,7 +12,7 @@ use log::LevelFilter;
 use std::{env, error::Error, io::Write, str::FromStr};
 
 // These defaults select the instrument and operational log verbosity.
-const DEFAULT_SYMBOL: &str = "SOXL";
+const DEFAULT_SYMBOL: &str = "AAPL";
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Debug;
 
 // Set up timestamped, leveled logging for operational output.

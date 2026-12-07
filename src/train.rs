@@ -774,7 +774,7 @@ mod tests {
             vec![PathBuf::from("monday.csv"), PathBuf::from("tuesday.csv")],
         );
         assert_eq!(args.validation_paths, vec![PathBuf::from("wednesday.csv")]);
-        assert_eq!(args.symbol, "SOXL");
+        assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.epochs, 5);
         assert!((args.learning_rate - 1e-4_f64).abs() < f64::EPSILON);
         assert!((args.dropout - 0.5_f64).abs() < f64::EPSILON);

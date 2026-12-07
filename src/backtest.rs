@@ -1095,7 +1095,7 @@ mod tests {
         assert!((args.discount_percent - 0.25).abs() < f64::EPSILON);
         assert!((args.markup_percent - 0.25).abs() < f64::EPSILON);
         assert!((args.bet_size - 80.0).abs() < f64::EPSILON);
-        assert_eq!(args.symbol, "SOXL");
+        assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.model_directory, PathBuf::from("model"));
         assert!((args.order_density - 1.0).abs() < f64::EPSILON);
         assert_eq!(args.buy_ttls.len(), 12);
@@ -1528,7 +1528,7 @@ mod tests {
         Args {
             strategy: Strategy::MarketMaker,
             data_paths: Vec::new(),
-            symbol: "SOXL".to_string(),
+            symbol: "AAPL".to_string(),
             initial_cash,
             buy_ttl,
             sell_ttl,

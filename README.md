@@ -31,16 +31,16 @@ Options:
   -h, --help                   Print help
 ```
 
-The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol` (SOXL by default). Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download them with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials and skips weekends, market holidays, and days already downloaded:
+The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol` (AAPL by default). Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download them with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials and skips weekends, market holidays, and days already downloaded:
 
 ```sh
 ./download_data.rb 2026-11-02 2026-12-04
 ```
 
-The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. CI runs every data subcommand on those examples. They contain only SOXL and SOXS and were created with the `--tickers` option:
+The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. CI runs every data subcommand on those examples. They contain only AAPL and MSFT and were created with the `--tickers` option:
 
 ```sh
-./download_data.rb --tickers SOXL,SOXS --output-directory historical_data/examples 2026-11-30 2026-12-04
+./download_data.rb --tickers AAPL,MSFT --output-directory historical_data/examples 2026-11-30 2026-12-04
 ```
 
 You can evaluate the buy-and-hold, market-maker, market-maker grid-search, and neural-net strategies with the `backtest` subcommand. Run `stockholm backtest --help` for the available strategy parameters.

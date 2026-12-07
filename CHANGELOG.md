@@ -15,10 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Read market data from Massive's minute aggregates, which cover every ticker and can be gzip-compressed, instead of per-ticker CSVs of one-second bars. Models trained on one-second bars need to be retrained.
+- Change the default `--symbol` from SOXL to AAPL.
 
 ### Removed
 
-- Remove the bundled one-second SOXL data, keeping a few small example days from Massive instead.
+- Remove the bundled one-second SOXL data, keeping a few small example days of AAPL and MSFT data from Massive instead.
 - Remove `plot_inference.rb`.
 
 ## [0.2.57] - 2026-12-06
