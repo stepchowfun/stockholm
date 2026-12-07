@@ -80,7 +80,7 @@ pub struct Args {
     #[arg(long, default_value = "model")]
     model_directory: PathBuf,
 
-    /// Massive minute-aggregate file whose latest contiguous series contains an input window.
+    /// Massive minute-aggregate file whose latest day contains an input window.
     #[arg(long, default_value = "historical_data/examples/2026-12-04.csv.gz")]
     input_path: PathBuf,
 
@@ -98,7 +98,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     // Load the architecture and normalization values saved by the train subcommand.
     let predictor = Predictor::load(&args.model_directory)?;
 
-    // Take the latest regular-session series with each price attached to its source timestamp.
+    // Take the latest day's regular-session series with each price attached to its timestamp.
     let series = price_series(&load_bars(&args.input_path, &args.symbol)?)?;
     let series = series
         .last()

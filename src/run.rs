@@ -31,7 +31,7 @@ const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
 const BUY_ORDER_TTL: Duration = Duration::seconds(5);
 const SELL_ORDER_TTL: Duration = Duration::seconds(120);
 const LIQUIDATION_SELL_ORDER_TTL: Duration = Duration::minutes(1);
-const QUOTE_MAX_AGE: Duration = Duration::minutes(5);
+const QUOTE_MAX_AGE: Duration = Duration::seconds(30);
 const CANCEL_RETRY_DELAY: Duration = Duration::seconds(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 const SMART_EXCHANGE: &str = "SMART";
@@ -476,11 +476,12 @@ async fn stream_tick_by_tick(
     contract: &Contract,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    // Subscribe to a continuous quote stream for the trading contract.
+    // Subscribe to a continuous quote stream for the trading contract, including updates that
+    // change only a size so quotes stay fresh while prices hold steady.
     let exchange = &contract.exchange;
     let mut quotes = client
         .tick_by_tick(contract)
-        .bid_ask(IgnoreSize::Yes)
+        .bid_ask(IgnoreSize::No)
         .await?;
     debug!(
         "Streaming tick-by-tick quotes for {} from {exchange}…",
