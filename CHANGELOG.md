@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Fill minutes without trades with the previous close when building model inputs, instead of splitting each day's prices into separate series at those minutes.
+- Treat quotes as stale after 30 seconds instead of 5 minutes, and receive quote updates that change only a size so a steady price doesn't look stale.
 
 ## [0.2.58] - 2026-12-06
 
