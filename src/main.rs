@@ -4,6 +4,7 @@ mod market_data;
 mod run;
 mod state;
 mod train;
+mod volatility;
 
 use clap::{ArgAction, Parser, Subcommand as ClapSubcommand};
 use env_logger::{Builder, fmt::style::Effects};

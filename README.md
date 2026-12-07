@@ -52,6 +52,12 @@ stockholm backtest --strategy market-maker-grid --data-paths historical_data/202
 stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
+The market maker's discounts and markups are percentages of the latest close by default. With `--quote-unit volatility`, they're multiples of a forecast standard deviation of one-minute log returns, so quotes widen when the market is volatile and tighten when it's calm. For AAPL, a grid search over 2022 through 2024 favored short-lived bids far below the market, which mostly fill when a burst of selling sweeps the order book before the open. Those settings stayed profitable, with almost no exposure to AAPL's own moves, in 2025 and 2026:
+
+```sh
+stockholm backtest --strategy market-maker --quote-unit volatility --buy-ttl 60 --sell-ttl 900 --discount 16 --markup 5 --data-paths historical_data/*.csv.gz
+```
+
 Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. Run either subcommand with `--help` for its data and configuration options.
 
 ```sh

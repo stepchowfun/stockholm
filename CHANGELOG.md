@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.62] - 2026-12-07
+
+### Added
+
+- Add `--quote-unit volatility` to the market-maker backtest strategies to express discounts and markups as multiples of a forecast one-minute volatility, which comes from an exponentially weighted moving average of squared one-minute returns with a 30-minute half-life.
+
+### Changed
+
+- Rename the `--discount-percent`, `--markup-percent`, `--discount-percentages`, and `--markup-percentages` options of the `backtest` subcommand to `--discount`, `--markup`, `--discounts`, and `--markups`, since their unit now depends on `--quote-unit`.
+
 ## [0.2.61] - 2026-12-07
 
 ### Changed

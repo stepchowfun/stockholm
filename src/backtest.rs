@@ -6,6 +6,7 @@ use crate::{
     train::{
         INPUTS, MARKET_CLOSE_TIME, MARKET_OPEN_TIME, MAXIMUM_DECREASE, TARGET_INCREASE, model_price,
     },
+    volatility::VolatilityEstimator,
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use log::info;
@@ -24,6 +25,15 @@ pub enum Strategy {
     MarketMaker,
     MarketMakerGrid,
     NeuralNet,
+}
+
+// These units express the market-maker's buy discounts and sell markups.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum QuoteUnit {
+    /// Percentages of the latest close.
+    Percent,
+    /// Multiples of the forecast standard deviation of one-minute log returns.
+    Volatility,
 }
 
 // These arguments configure a backtest run.
@@ -57,13 +67,17 @@ pub struct Args {
     #[arg(long, default_value_t = 14_400)]
     sell_ttl: u64,
 
-    /// Buy-limit discount used by market-maker. Ignored by other strategies.
-    #[arg(long, default_value_t = 0.25, value_parser = parse_discount_percent)]
-    discount_percent: f64,
+    /// Unit of the market-maker's discounts and markups. Ignored by other strategies.
+    #[arg(long, value_enum, default_value_t = QuoteUnit::Percent)]
+    quote_unit: QuoteUnit,
 
-    /// Sell-limit markup used by market-maker. Ignored by other strategies.
+    /// Buy-limit discount used by market-maker, in the quote unit. Ignored by other strategies.
     #[arg(long, default_value_t = 0.25, value_parser = parse_nonnegative_f64)]
-    markup_percent: f64,
+    discount: f64,
+
+    /// Sell-limit markup used by market-maker, in the quote unit. Ignored by other strategies.
+    #[arg(long, default_value_t = 0.25, value_parser = parse_nonnegative_f64)]
+    markup: f64,
 
     /// Share of liquidation value available for buying. Used by market-maker and model.
     #[arg(long, default_value_t = 80.0, value_parser = parse_percent)]
@@ -95,17 +109,7 @@ pub struct Args {
     )]
     sell_ttls: Vec<u64>,
 
-    /// Buy-limit discounts searched by market-maker-grid. Ignored by other strategies.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        num_args = 1..,
-        default_value = "0.01,0.03,0.1,0.3,1,3,10",
-        value_parser = parse_discount_percent
-    )]
-    discount_percentages: Vec<f64>,
-
-    /// Sell-limit markups searched by market-maker-grid. Ignored by other strategies.
+    /// Buy-limit discounts, in the quote unit, searched by market-maker-grid.
     #[arg(
         long,
         value_delimiter = ',',
@@ -113,7 +117,17 @@ pub struct Args {
         default_value = "0.01,0.03,0.1,0.3,1,3,10",
         value_parser = parse_nonnegative_f64
     )]
-    markup_percentages: Vec<f64>,
+    discounts: Vec<f64>,
+
+    /// Sell-limit markups, in the quote unit, searched by market-maker-grid.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        num_args = 1..,
+        default_value = "0.01,0.03,0.1,0.3,1,3,10",
+        value_parser = parse_nonnegative_f64
+    )]
+    markups: Vec<f64>,
 
     /// Bet sizes searched by market-maker-grid. Ignored by other strategies.
     #[arg(
@@ -126,7 +140,8 @@ pub struct Args {
     bet_sizes: Vec<f64>,
 }
 
-// This bar contains the timestamp and prices needed to simulate order timing and fills.
+// This bar contains the timestamp and prices needed to simulate order timing and fills, along with
+// the volatility forecast available at its close.
 struct Bar {
     timestamp: i64,
     open: f64,
@@ -134,6 +149,7 @@ struct Bar {
     high: f64,
     close: f64,
     liquidate: bool,
+    volatility: Option<f64>,
 }
 
 // This trading day retains its source filename for market-maker event logs.
@@ -184,8 +200,9 @@ struct MarketMakerConfig {
     bar_volume_limit: f64,
     buy_ttl: u64,
     sell_ttl: u64,
-    discount_percent: f64,
-    markup_percent: f64,
+    quote_unit: QuoteUnit,
+    discount: f64,
+    markup: f64,
     bet_size: f64,
 }
 
@@ -489,8 +506,8 @@ fn market_maker_grid(days: &[Day], args: &Args) -> Result<GridResult, Box<dyn Er
     // Count the Cartesian product before allocating its configurations.
     let total_candidates = args.buy_ttls.len()
         * args.sell_ttls.len()
-        * args.discount_percentages.len()
-        * args.markup_percentages.len()
+        * args.discounts.len()
+        * args.markups.len()
         * args.bet_sizes.len();
     eprintln!("Searching {total_candidates} market-maker configurations...");
 
@@ -498,16 +515,17 @@ fn market_maker_grid(days: &[Day], args: &Args) -> Result<GridResult, Box<dyn Er
     let mut configs = Vec::with_capacity(total_candidates);
     for &buy_ttl in &args.buy_ttls {
         for &sell_ttl in &args.sell_ttls {
-            for &discount_percent in &args.discount_percentages {
-                for &markup_percent in &args.markup_percentages {
+            for &discount in &args.discounts {
+                for &markup in &args.markups {
                     for &bet_size in &args.bet_sizes {
                         configs.push(MarketMakerConfig {
                             initial_cash: args.initial_cash,
                             bar_volume_limit: args.bar_volume_limit,
                             buy_ttl,
                             sell_ttl,
-                            discount_percent,
-                            markup_percent,
+                            quote_unit: args.quote_unit,
+                            discount,
+                            markup,
                             bet_size,
                         });
                     }
@@ -528,9 +546,7 @@ fn market_maker_grid(days: &[Day], args: &Args) -> Result<GridResult, Box<dyn Er
                 .map_err(|error| format!("failed to lock grid-search progress: {error}"))?;
             *completed_candidates += 1;
             if *completed_candidates
-                % (args.discount_percentages.len()
-                    * args.markup_percentages.len()
-                    * args.bet_sizes.len())
+                % (args.discounts.len() * args.markups.len() * args.bet_sizes.len())
                 == 0
             {
                 let progress_tenths = 1_000 * *completed_candidates / total_candidates;
@@ -599,6 +615,10 @@ fn simulate_market_maker(
 }
 
 // Simulate one market-maker configuration over one trading day.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the steps of one simulated bar read best in sequence"
+)]
 fn simulate_market_maker_day(
     bars: &[Bar],
     initial_value: f64,
@@ -692,21 +712,28 @@ fn simulate_market_maker_day(
         let cash_floor = liquidation_value * (1.0_f64 - config.bet_size / 100.0_f64);
         let cash_available_to_bet = (available_cash - cash_floor).max(0.0_f64);
 
-        // Reserve usable cash for the largest whole-share discounted buy order.
-        let buy_limit = bar.close * (1.0_f64 - config.discount_percent / 100.0_f64);
-        let buy_shares = (cash_available_to_bet / buy_limit).floor();
-        if buy_shares >= 1.0_f64 {
-            available_cash -= buy_shares * buy_limit;
-            buy_orders.push(LimitOrder {
-                placed_timestamp: bar.timestamp,
-                price: buy_limit,
-                remaining_shares: buy_shares,
-            });
+        // Reserve usable cash for the largest whole-share discounted buy order, as long as the
+        // discount is known and leaves a positive price.
+        if let Some(discount) = quote_fraction(config.discount, config.quote_unit, bar.volatility)
+            && discount < 1.0_f64
+        {
+            let buy_limit = bar.close * (1.0_f64 - discount);
+            let buy_shares = (cash_available_to_bet / buy_limit).floor();
+            if buy_shares >= 1.0_f64 {
+                available_cash -= buy_shares * buy_limit;
+                buy_orders.push(LimitOrder {
+                    placed_timestamp: bar.timestamp,
+                    price: buy_limit,
+                    remaining_shares: buy_shares,
+                });
+            }
         }
 
-        // Reserve every available share for one marked-up sell order.
-        if available_shares > 0.0_f64 {
-            let sell_limit = bar.close * (1.0_f64 + config.markup_percent / 100.0_f64);
+        // Reserve every available share for one marked-up sell order once the markup is known.
+        if available_shares > 0.0_f64
+            && let Some(markup) = quote_fraction(config.markup, config.quote_unit, bar.volatility)
+        {
+            let sell_limit = bar.close * (1.0_f64 + markup);
             sell_orders.push(LimitOrder {
                 placed_timestamp: bar.timestamp,
                 price: sell_limit,
@@ -727,6 +754,15 @@ fn simulate_market_maker_day(
         available_cash + reserved_cash + (available_shares + reserved_shares) * final_price;
 
     Ok(final_value)
+}
+
+// Convert a discount or markup into a fraction of the close. Volatility-based quotes are unknown
+// until the volatility estimator has warmed up.
+fn quote_fraction(value: f64, unit: QuoteUnit, volatility: Option<f64>) -> Option<f64> {
+    match unit {
+        QuoteUnit::Percent => Some(value / 100.0_f64),
+        QuoteUnit::Volatility => volatility.map(|volatility| value * volatility),
+    }
 }
 
 // Cancel expired orders and return their reserved resources to the portfolio.
@@ -848,8 +884,9 @@ fn market_maker_config(args: &Args) -> MarketMakerConfig {
         bar_volume_limit: args.bar_volume_limit,
         buy_ttl: args.buy_ttl,
         sell_ttl: args.sell_ttl,
-        discount_percent: args.discount_percent,
-        markup_percent: args.markup_percent,
+        quote_unit: args.quote_unit,
+        discount: args.discount,
+        markup: args.markup,
         bet_size: args.bet_size,
     }
 }
@@ -936,6 +973,12 @@ fn print_config(config: MarketMakerConfig) {
 
 // Print the fields of one market-maker configuration.
 fn print_config_fields(config: MarketMakerConfig) {
+    // Name the unit that the discount and markup are expressed in.
+    let unit = match config.quote_unit {
+        QuoteUnit::Percent => "%",
+        QuoteUnit::Volatility => " one-minute volatilities",
+    };
+
     // Present the shared liquidation schedule alongside the tunable simulation fields.
     println!("  Initial cash: {:.2}", config.initial_cash);
     println!("  Liquidation start time (ET): {LIQUIDATION_START_TIME}");
@@ -943,8 +986,8 @@ fn print_config_fields(config: MarketMakerConfig) {
     println!("  Bar volume limit: {}", config.bar_volume_limit);
     println!("  Buy TTL: {}", config.buy_ttl);
     println!("  Sell TTL: {}", config.sell_ttl);
-    println!("  Discount: {}%", config.discount_percent);
-    println!("  Markup: {}%", config.markup_percent);
+    println!("  Discount: {}{unit}", config.discount);
+    println!("  Markup: {}{unit}", config.markup);
     println!("  Bet size: {}%", config.bet_size);
 }
 
@@ -955,7 +998,7 @@ fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>
     paths.sort();
 
     // Load every file in parallel, then name each day after its source file for event logs.
-    let days = load_bars(&paths, symbol)?
+    let mut days = load_bars(&paths, symbol)?
         .iter()
         .zip(&paths)
         .map(|(bars, path)| {
@@ -972,7 +1015,21 @@ fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>
         return Err("at least one data file is required".into());
     }
 
+    // Forecast volatility through all the days in order, carrying the estimate between them.
+    forecast_volatility(&mut days)?;
+
     Ok(days)
+}
+
+// Attach to every bar the volatility forecast available at its close.
+fn forecast_volatility(days: &mut [Day]) -> Result<(), Box<dyn Error>> {
+    let mut estimator = VolatilityEstimator::new();
+    for bar in days.iter_mut().flat_map(|day| &mut day.bars) {
+        estimator.update(bar.timestamp, bar.close)?;
+        bar.volatility = estimator.forecast();
+    }
+
+    Ok(())
 }
 
 // Mark which of one day's bars fall in the liquidation window.
@@ -987,6 +1044,7 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
                 high: bar.high,
                 close: bar.close,
                 liquidate: is_liquidating(OffsetDateTime::from_unix_timestamp(bar.timestamp)?),
+                volatility: None,
             })
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -1030,21 +1088,10 @@ fn parse_positive_f64(value: &str) -> Result<f64, String> {
 
 // Parse a finite nonnegative floating-point command-line argument.
 fn parse_nonnegative_f64(value: &str) -> Result<f64, String> {
-    // Permit a zero markup while rejecting negative and nonfinite percentages.
+    // Permit zero while rejecting negative and nonfinite values.
     let value = value.parse::<f64>().map_err(|error| error.to_string())?;
     if !value.is_finite() || value < 0.0_f64 {
         return Err("value must be finite and nonnegative".to_string());
-    }
-
-    Ok(value)
-}
-
-// Parse a discount percentage that always produces a positive limit price.
-fn parse_discount_percent(value: &str) -> Result<f64, String> {
-    // Reject discounts at or above one hundred percent to keep buy limits valid.
-    let value = parse_nonnegative_f64(value)?;
-    if value >= 100.0_f64 {
-        return Err("value must be less than 100".to_string());
     }
 
     Ok(value)
@@ -1064,7 +1111,7 @@ fn parse_percent(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Bar, Day, MarketMakerConfig, ModelSellKind, OwnedLot, Strategy,
+        Args, Bar, Day, MarketMakerConfig, ModelSellKind, OwnedLot, QuoteUnit, Strategy,
         TRADING_DAYS_PER_YEAR, annualized_sharpe_ratio, buy_and_hold, day, market_maker_config,
         market_maker_grid, model_order_scale, reconcile_model_sell_orders, simulate_market_maker,
     };
@@ -1097,8 +1144,9 @@ mod tests {
         assert!((args.initial_cash - 1_000_000.0).abs() < f64::EPSILON);
         assert_eq!(args.buy_ttl, 3_600);
         assert_eq!(args.sell_ttl, 14_400);
-        assert!((args.discount_percent - 0.25).abs() < f64::EPSILON);
-        assert!((args.markup_percent - 0.25).abs() < f64::EPSILON);
+        assert_eq!(args.quote_unit, QuoteUnit::Percent);
+        assert!((args.discount - 0.25).abs() < f64::EPSILON);
+        assert!((args.markup - 0.25).abs() < f64::EPSILON);
         assert!((args.bet_size - 80.0).abs() < f64::EPSILON);
         assert_eq!(args.symbol, "AAPL");
         assert_eq!(args.model_directory, PathBuf::from("model"));
@@ -1109,12 +1157,12 @@ mod tests {
         assert_eq!(args.sell_ttls.len(), 12);
         assert_eq!(args.sell_ttls.first(), Some(&5));
         assert_eq!(args.sell_ttls.last(), Some(&86_400));
-        assert_eq!(args.discount_percentages.len(), 7);
-        assert_eq!(args.discount_percentages.first(), Some(&0.01_f64));
-        assert_eq!(args.discount_percentages.last(), Some(&10.0_f64));
-        assert_eq!(args.markup_percentages.len(), 7);
-        assert_eq!(args.markup_percentages.first(), Some(&0.01_f64));
-        assert_eq!(args.markup_percentages.last(), Some(&10.0_f64));
+        assert_eq!(args.discounts.len(), 7);
+        assert_eq!(args.discounts.first(), Some(&0.01_f64));
+        assert_eq!(args.discounts.last(), Some(&10.0_f64));
+        assert_eq!(args.markups.len(), 7);
+        assert_eq!(args.markups.first(), Some(&0.01_f64));
+        assert_eq!(args.markups.last(), Some(&10.0_f64));
         assert_eq!(args.bet_sizes, vec![80.0_f64, 90.0_f64, 100.0_f64]);
         assert!((args.bar_volume_limit - 1_000.0).abs() < f64::EPSILON);
     }
@@ -1149,6 +1197,7 @@ mod tests {
             high: 100.0,
             close: 100.0,
             liquidate: false,
+            volatility: None,
         };
         reconcile_model_sell_orders(&bar, &mut orders, &mut lots);
         assert_eq!(orders[0].kind, ModelSellKind::ProfitTarget);
@@ -1307,6 +1356,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_001,
@@ -1315,6 +1365,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_002,
@@ -1323,6 +1374,7 @@ mod tests {
                 high: 90.0,
                 close: 90.0,
                 liquidate: true,
+                volatility: None,
             },
         ];
         let config = MarketMakerConfig {
@@ -1330,8 +1382,9 @@ mod tests {
             bar_volume_limit: 1_000.0,
             buy_ttl: 3_600,
             sell_ttl: 14_400,
-            discount_percent: 1.0,
-            markup_percent: 1.0,
+            quote_unit: QuoteUnit::Percent,
+            discount: 1.0,
+            markup: 1.0,
             bet_size: 100.0,
         };
 
@@ -1345,6 +1398,49 @@ mod tests {
         )
         .unwrap();
         assert!((result.final_value - 910.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn scale_market_maker_quotes_by_volatility() {
+        // Quote one forecast volatility away from the close, and not at all before a forecast.
+        fn bar(timestamp: i64, low: f64, high: f64, volatility: Option<f64>) -> Bar {
+            Bar {
+                timestamp,
+                open: 100.0,
+                low,
+                high,
+                close: 100.0,
+                liquidate: false,
+                volatility,
+            }
+        }
+        let bars = vec![
+            bar(1_000, 100.0, 100.0, None),
+            bar(1_001, 50.0, 100.0, Some(0.01_f64)),
+            bar(1_002, 99.0, 100.0, Some(0.01_f64)),
+            bar(1_003, 100.0, 101.0, Some(0.01_f64)),
+        ];
+        let config = MarketMakerConfig {
+            initial_cash: 1_000.0,
+            bar_volume_limit: 1_000.0,
+            buy_ttl: 3_600,
+            sell_ttl: 14_400,
+            quote_unit: QuoteUnit::Volatility,
+            discount: 1.0,
+            markup: 1.0,
+            bet_size: 100.0,
+        };
+
+        let result = simulate_market_maker(
+            &[Day {
+                filename: "prices.csv".to_string(),
+                bars,
+            }],
+            config,
+            false,
+        )
+        .unwrap();
+        assert!((result.final_value - 1_020.0).abs() < 1e-9_f64);
     }
 
     #[test]
@@ -1362,8 +1458,8 @@ mod tests {
         let result = market_maker_grid(&days, &args).unwrap();
 
         assert!((result.highest_return.result.final_value - 1_020.0).abs() < f64::EPSILON);
-        assert!((result.highest_return.config.discount_percent - 1.0).abs() < f64::EPSILON);
-        assert!((result.highest_return.config.markup_percent - 1.0).abs() < f64::EPSILON);
+        assert!((result.highest_return.config.discount - 1.0).abs() < f64::EPSILON);
+        assert!((result.highest_return.config.markup - 1.0).abs() < f64::EPSILON);
         assert_eq!(result.highest_return.config.buy_ttl, 5);
         assert_eq!(result.highest_return.config.sell_ttl, 5);
         assert!(result.highest_annualized_sharpe.is_none());
@@ -1380,6 +1476,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_001,
@@ -1388,6 +1485,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_002,
@@ -1396,6 +1494,7 @@ mod tests {
                 high: 101.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
         ];
         let config = MarketMakerConfig {
@@ -1403,8 +1502,9 @@ mod tests {
             bar_volume_limit: 5.0,
             buy_ttl: 3_600,
             sell_ttl: 14_400,
-            discount_percent: 1.0,
-            markup_percent: 1.0,
+            quote_unit: QuoteUnit::Percent,
+            discount: 1.0,
+            markup: 1.0,
             bet_size: 100.0,
         };
 
@@ -1431,6 +1531,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_001,
@@ -1439,6 +1540,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_002,
@@ -1447,6 +1549,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_003,
@@ -1455,6 +1558,7 @@ mod tests {
                 high: 101.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_004,
@@ -1463,6 +1567,7 @@ mod tests {
                 high: 100.0,
                 close: 100.0,
                 liquidate: false,
+                volatility: None,
             },
             Bar {
                 timestamp: 1_005,
@@ -1471,6 +1576,7 @@ mod tests {
                 high: 90.0,
                 close: 90.0,
                 liquidate: true,
+                volatility: None,
             },
         ];
         let config = MarketMakerConfig {
@@ -1478,8 +1584,9 @@ mod tests {
             bar_volume_limit: 2.0,
             buy_ttl: 3_600,
             sell_ttl: 14_400,
-            discount_percent: 1.0,
-            markup_percent: 1.0,
+            quote_unit: QuoteUnit::Percent,
+            discount: 1.0,
+            markup: 1.0,
             bet_size: 100.0,
         };
 
@@ -1537,8 +1644,9 @@ mod tests {
             initial_cash,
             buy_ttl,
             sell_ttl,
-            discount_percent: 1.0,
-            markup_percent: 1.0,
+            quote_unit: QuoteUnit::Percent,
+            discount: 1.0,
+            markup: 1.0,
             bet_size: 100.0,
             model_directory: PathBuf::from("model"),
             order_density: 1.0,
@@ -1548,8 +1656,8 @@ mod tests {
             sell_ttls: vec![
                 5, 15, 30, 60, 120, 300, 900, 3_600, 7_200, 14_400, 43_200, 86_400,
             ],
-            discount_percentages: vec![0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
-            markup_percentages: vec![0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
+            discounts: vec![0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
+            markups: vec![0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
             bet_sizes: vec![100.0],
             bar_volume_limit: 1_000.0,
         }

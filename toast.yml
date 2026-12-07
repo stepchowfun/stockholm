@@ -198,8 +198,9 @@ tasks:
       cargo-offline run -- backtest --strategy buy-and-hold --data-paths "${days[@]}"
       cargo-offline run -- backtest --strategy market-maker --data-paths "${days[@]}"
       cargo-offline run -- backtest --strategy market-maker-grid --data-paths "${days[@]}" \
-        --buy-ttls 60,300 --sell-ttls 60,300 --discount-percentages 0.1,1 \
-        --markup-percentages 0.1,1 --bet-sizes 100
+        --buy-ttls 60,300 --sell-ttls 60,300 --discounts 0.1,1 --markups 0.1,1 --bet-sizes 100
+      cargo-offline run -- backtest --strategy market-maker --quote-unit volatility \
+        --buy-ttl 60 --sell-ttl 900 --discount 12 --markup 5 --data-paths "${days[@]}"
 
       # Train a model briefly, then use it for inference and the neural-net backtest.
       cargo-offline run -- train --training-paths "${training_days[@]}" \
