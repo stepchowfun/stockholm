@@ -271,7 +271,7 @@ fn simulate_model_day(
     let mut sell_orders = Vec::<ModelSellOrder>::new();
     let mut owned_lots = Vec::<OwnedLot>::new();
     let mut model_prices = Vec::<f32>::new();
-    let mut previous_model_timestamp = None::<i64>;
+    let mut previous_model_bar = None::<(i64, f64)>;
     let mut liquidation_shares = 0.0_f64;
 
     // Fill only previously placed orders before making decisions from the current close.
@@ -306,16 +306,20 @@ fn simulate_model_day(
         // Reprice breached orders and cover every lot filled during this bar.
         reconcile_model_sell_orders(bar, &mut sell_orders, &mut owned_lots);
 
-        // Feed only regular-market opening prices to the model, matching its training data.
+        // Feed only regular-market opening prices to the model, carrying the previous close through
+        // minutes without trades to match its training data.
         if !is_model_market_hours(bar.timestamp)? {
             continue;
         }
-        if previous_model_timestamp.is_none_or(|timestamp| timestamp + BAR_SECONDS != bar.timestamp)
-        {
-            model_prices.clear();
+        if let Some((previous_timestamp, previous_close)) = previous_model_bar {
+            let mut timestamp = previous_timestamp + BAR_SECONDS;
+            while timestamp < bar.timestamp {
+                model_prices.push(model_price(previous_close));
+                timestamp += BAR_SECONDS;
+            }
         }
         model_prices.push(model_price(bar.open));
-        previous_model_timestamp = Some(bar.timestamp);
+        previous_model_bar = Some((bar.timestamp, bar.close));
         if model_prices.len() < INPUTS + 1 {
             continue;
         }

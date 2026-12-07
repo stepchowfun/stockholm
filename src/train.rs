@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
 };
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
-use time::{OffsetDateTime, Time};
+use time::{Date, OffsetDateTime, Time};
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
 
 // Fix the price history supplied to the model and the future crossing horizon.
@@ -218,14 +218,14 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// Load opening prices while preserving every contiguous segment as an independent series.
+// Load opening prices as one independent series per day.
 fn load_series(paths: &[PathBuf], symbol: &str) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
     paths.iter().try_fold(Vec::new(), |mut series, path| {
-        // Append every independent segment produced by this file, without timestamps.
+        // Append every day produced by this file, without timestamps.
         series.extend(
             price_series(&load_bars(path, symbol)?)?
                 .into_iter()
-                .map(|segment| segment.into_iter().map(|price| price.price).collect()),
+                .map(|day| day.into_iter().map(|price| price.price).collect()),
         );
 
         Ok(series)
@@ -448,7 +448,7 @@ fn prepare_data(
     inputs: usize,
     outputs: usize,
 ) -> Result<PreparedData, Box<dyn Error>> {
-    // Convert each price series independently so normalization never crosses a timestamp gap.
+    // Convert each price series independently so no return spans two days.
     let training_series = training_prices
         .iter()
         .map(|prices| log_returns(prices))
@@ -492,7 +492,7 @@ fn prepare_data(
         return Err("training returns must have nonzero finite variance".into());
     }
 
-    // Normalize and label each price window separately so no example crosses a timestamp gap.
+    // Normalize and label each price window separately so no example spans two days.
     let prepare = |series: &[Vec<f32>]| {
         let mut items = Vec::new();
         for prices in series {
@@ -673,31 +673,47 @@ fn usize_to_f32(value: usize) -> f32 {
     value as f32
 }
 
-// Split regular-session opening prices into contiguous series, retaining their timestamps.
+// Turn regular-session opening prices into one series per day, retaining their timestamps. Minutes
+// without trades carry the previous bar's close forward, since that was still the last trade price.
 pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn Error>> {
     let mut series = Vec::<Vec<TimestampedPrice>>::new();
-    let mut previous_timestamp: Option<i64> = None;
+    let mut previous = None::<(Date, &Bar)>;
     for bar in bars {
         // Feed the model only regular-session prices.
-        let eastern_time = OffsetDateTime::from_unix_timestamp(bar.timestamp)?
-            .to_timezone(NEW_YORK)
-            .time();
-        if eastern_time < MARKET_OPEN_TIME || eastern_time >= MARKET_CLOSE_TIME {
+        let eastern_time =
+            OffsetDateTime::from_unix_timestamp(bar.timestamp)?.to_timezone(NEW_YORK);
+        if eastern_time.time() < MARKET_OPEN_TIME || eastern_time.time() >= MARKET_CLOSE_TIME {
             continue;
         }
 
-        // Start a new series whenever consecutive bars aren't exactly one bar apart.
-        if previous_timestamp.is_none_or(|previous| previous + BAR_SECONDS != bar.timestamp) {
-            series.push(Vec::new());
+        // Start a new series each day, and fill the minutes since the previous bar otherwise.
+        let date = eastern_time.date();
+        match previous {
+            Some((previous_date, previous_bar)) if previous_date == date => {
+                let current = series
+                    .last_mut()
+                    .ok_or("the price series must contain a current day")?;
+                let mut timestamp = previous_bar.timestamp + BAR_SECONDS;
+                while timestamp < bar.timestamp {
+                    current.push(TimestampedPrice {
+                        timestamp,
+                        price: model_price(previous_bar.close),
+                    });
+                    timestamp += BAR_SECONDS;
+                }
+            }
+            _ => series.push(Vec::new()),
         }
+
+        // Record the bar's own opening price.
         series
             .last_mut()
-            .ok_or("the price series must contain a current segment")?
+            .ok_or("the price series must contain a current day")?
             .push(TimestampedPrice {
                 timestamp: bar.timestamp,
                 price: model_price(bar.open),
             });
-        previous_timestamp = Some(bar.timestamp);
+        previous = Some((date, bar));
     }
 
     Ok(series)
@@ -822,27 +838,36 @@ mod tests {
     }
 
     #[test]
-    fn split_prices_at_minute_gaps() {
-        // Keep consecutive minutes together and start a new series after a missing minute.
+    fn fill_missing_minutes_within_each_day() {
+        // Carry the previous close through minutes without trades, but never across days.
         let open = 1_784_035_800_i64;
+        let next_open = open + 86_400;
         let bars = [
-            bar(open, 100.0),
-            bar(open + 60, 101.0),
+            Bar {
+                close: 100.5,
+                ..bar(open, 100.0)
+            },
             bar(open + 180, 102.0),
-            bar(open + 240, 103.0),
+            bar(next_open + 120, 103.0),
+            bar(next_open + 180, 104.0),
         ];
-        let prices = price_series(&bars)
-            .unwrap()
-            .into_iter()
-            .map(|series| {
-                series
-                    .into_iter()
-                    .map(|price| price.price)
-                    .collect::<Vec<_>>()
-            })
+        let series = price_series(&bars).unwrap();
+        let prices = series
+            .iter()
+            .map(|day| day.iter().map(|price| price.price).collect::<Vec<_>>())
             .collect::<Vec<_>>();
 
-        assert_eq!(prices, vec![vec![100.0, 101.0], vec![102.0, 103.0]]);
+        assert_eq!(
+            prices,
+            vec![vec![100.0, 100.5, 100.5, 102.0], vec![103.0, 104.0]],
+        );
+        assert_eq!(
+            series[0]
+                .iter()
+                .map(|price| price.timestamp)
+                .collect::<Vec<_>>(),
+            vec![open, open + 60, open + 120, open + 180],
+        );
     }
 
     #[test]
