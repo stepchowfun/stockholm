@@ -954,17 +954,18 @@ fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>
     let mut paths = paths.iter().collect::<Vec<_>>();
     paths.sort();
 
-    // Name each day after its source file for event logs.
-    let days = paths
-        .into_iter()
-        .map(|path| {
+    // Load every file in parallel, then name each day after its source file for event logs.
+    let days = load_bars(&paths, symbol)?
+        .iter()
+        .zip(&paths)
+        .map(|(bars, path)| {
             let filename = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_str()
                 .ok_or_else(|| format!("{} is not a valid UTF-8 path", path.display()))?
                 .to_owned();
-            day(filename, &load_bars(path, symbol)?)
+            day(filename, bars)
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     if days.is_empty() {

@@ -1,5 +1,6 @@
 use csv::{ByteRecord, Position};
 use flate2::read::MultiGzDecoder;
+use rayon::prelude::*;
 use std::{
     error::Error,
     fmt::Display,
@@ -40,9 +41,21 @@ pub struct Bar {
     pub close: f64,
 }
 
-// Load one ticker's reliable bars from a Massive minute-aggregates file, decompressing it when its
-// name ends in `.gz`.
-pub fn load_bars(path: &Path, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error>> {
+// Load one ticker's reliable bars from each Massive minute-aggregates file in parallel, returning
+// them in the order of the paths.
+pub fn load_bars<P: AsRef<Path> + Sync>(
+    paths: &[P],
+    symbol: &str,
+) -> Result<Vec<Vec<Bar>>, Box<dyn Error>> {
+    Ok(paths
+        .par_iter()
+        .map(|path| load_file(path.as_ref(), symbol))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+// Load one ticker's reliable bars from one file, decompressing it when its name ends in `.gz`.
+// Errors are strings so they can cross threads.
+fn load_file(path: &Path, symbol: &str) -> Result<Vec<Bar>, String> {
     // Choose the decoder from the file name so plain and compressed downloads both work.
     let file =
         File::open(path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
@@ -56,14 +69,17 @@ pub fn load_bars(path: &Path, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error>> 
     let bars = parse_bars(reader, symbol)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
     if bars.is_empty() {
-        return Err(format!("{} contains no reliable bars for {symbol}", path.display()).into());
+        return Err(format!(
+            "{} contains no reliable bars for {symbol}",
+            path.display(),
+        ));
     }
 
     Ok(bars)
 }
 
 // Parse one ticker's reliable bars from Massive minute-aggregates CSV data in chronological order.
-pub fn parse_bars(reader: impl Read, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error>> {
+fn parse_bars(reader: impl Read, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error>> {
     // Locate the required columns by name so their order remains explicit.
     let mut reader = csv::Reader::from_reader(reader);
     let headers = reader.headers()?.clone();
@@ -232,19 +248,24 @@ mod tests {
     }
 
     #[test]
-    fn load_compressed_files_and_require_the_ticker() {
-        // Write a gzip-compressed file the way Massive distributes them.
-        let mut file = Builder::new().suffix(".csv.gz").tempfile().unwrap();
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        writeln!(
-            encoder,
-            "{HEADER}AAPL,1,100,100,101,99,1796397000000000000,1",
-        )
-        .unwrap();
-        file.write_all(&encoder.finish().unwrap()).unwrap();
+    fn load_compressed_files_in_order_and_require_the_ticker() {
+        // Write gzip-compressed files the way Massive distributes them, one minute apart.
+        let files = [1_796_397_000_000_000_000_i64, 1_796_397_060_000_000_000_i64].map(|start| {
+            let mut file = Builder::new().suffix(".csv.gz").tempfile().unwrap();
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            writeln!(encoder, "{HEADER}AAPL,1,100,100,101,99,{start},1").unwrap();
+            file.write_all(&encoder.finish().unwrap()).unwrap();
+            file
+        });
+        let paths = [files[1].path(), files[0].path()];
 
-        // Decompress the file and reject a ticker it doesn't contain.
-        assert_eq!(load_bars(file.path(), "AAPL").unwrap().len(), 1);
-        assert!(load_bars(file.path(), "MSFT").is_err());
+        // Decompress every file, keep the order of the paths, and reject a missing ticker.
+        let timestamps = load_bars(&paths, "AAPL")
+            .unwrap()
+            .iter()
+            .map(|bars| bars.iter().map(|bar| bar.timestamp).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(timestamps, vec![vec![1_796_397_060], vec![1_796_397_000]]);
+        assert!(load_bars(&paths, "MSFT").is_err());
     }
 }
