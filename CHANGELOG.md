@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Remove the bundled one-second SOXL data, keeping a few small example days from Massive instead.
+- Remove `plot_inference.rb`.
 
 ## [0.2.57] - 2026-12-06
 

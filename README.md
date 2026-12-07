@@ -71,13 +71,6 @@ stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-p
 stockholm infer --input-path historical_data/2026-12-04.csv.gz
 ```
 
-Generate SVG overlays of the open price and `upper_probability - lower_probability` for every example day with the plotting script. Pass one or more data files to plot a different selection, and `--symbol` to plot another ticker.
-
-```sh
-./plot_inference.rb
-./plot_inference.rb historical_data/2026-12-04.csv.gz
-```
-
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:
 
 ```sh
