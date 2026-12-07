@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Predict the log returns over the next 1, 5, and 10 minutes from the last 10 one-minute returns, using two hidden layers of 64 units and a Huber loss, instead of classifying which price barrier is reached first. Models trained with earlier versions need to be retrained.
+- Predict the log returns over the next 1, 5, and 10 minutes from the returns and volumes of the last 10 minutes, the time of day, and the volatility over the past hour, using two hidden layers of 64 units and a Huber loss, instead of classifying which price barrier is reached first. Models trained with earlier versions need to be retrained.
 - Report each horizon's R², correlation, and direction accuracy during training, alongside a linear least-squares baseline.
 - Change the default learning rate of the `train` subcommand from 0.0001 to 0.001, and the default dropout from 0.5 to 0.1.
 - Write the predicted log return for each horizon from the `infer` subcommand instead of barrier probabilities.

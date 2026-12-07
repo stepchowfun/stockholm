@@ -52,7 +52,7 @@ stockholm backtest --strategy market-maker-grid --data-paths historical_data/202
 stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
-Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. The model reads the last 10 one-minute returns and predicts the log returns over the next 1, 5, and 10 minutes. Training reports each horizon's R² against always predicting no change, along with a linear least-squares baseline that the model should beat. Run either subcommand with `--help` for its data and configuration options.
+Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. The model reads the returns and volumes of the last 10 minutes, how far into the session it is, and the volatility over the past hour, and predicts the log returns over the next 1, 5, and 10 minutes. Training reports each horizon's R² against always predicting no change, along with a linear least-squares baseline that the model should beat. Run either subcommand with `--help` for its data and configuration options.
 
 ```sh
 stockholm train --training-paths historical_data/202[1-5]-*.csv.gz --validation-paths historical_data/2026-*.csv.gz

@@ -39,6 +39,9 @@ pub struct Bar {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+
+    // The number of shares traded during the minute, which can be fractional.
+    pub volume: f64,
 }
 
 // Load one ticker's reliable bars from each Massive minute-aggregates file in parallel, returning
@@ -95,6 +98,7 @@ fn parse_bars(reader: impl Read, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error
     let high_index = column("high")?;
     let low_index = column("low")?;
     let close_index = column("close")?;
+    let volume_index = column("volume")?;
 
     // Compare raw tickers first so rows for other tickers are skipped without being decoded.
     let mut bars = Vec::new();
@@ -128,6 +132,7 @@ fn parse_bars(reader: impl Read, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error
             high: price(high_index, "high")?,
             low: price(low_index, "low")?,
             close: price(close_index, "close")?,
+            volume: parse_field(&record, volume_index, "volume", line)?,
         });
     }
 
@@ -192,6 +197,7 @@ mod tests {
                     high: 102.0,
                     low: 99.0,
                     close: 101.0,
+                    volume: 10.0,
                 },
                 Bar {
                     timestamp: 1_796_397_060,
@@ -199,6 +205,7 @@ mod tests {
                     high: 103.0,
                     low: 100.0,
                     close: 102.0,
+                    volume: 10.0,
                 },
             ],
         );

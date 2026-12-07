@@ -26,8 +26,20 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use time::{Date, OffsetDateTime, Time};
 use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
 
-// Fix the number of one-minute returns supplied to the model.
+// Fix the number of minutes whose returns and volumes the model reads.
 pub const INPUTS: usize = 10;
+
+// Describe each window with its one-minute returns, the logarithm of one plus each minute's volume,
+// how far through the session it ends, and the logarithm of recent volatility.
+pub const FEATURES: usize = 2 * INPUTS + 2;
+
+// Measure recent volatility over up to this many minutes before the window ends, keeping the
+// logarithm of a volatility of zero finite.
+const VOLATILITY_MINUTES: usize = 60;
+const VOLATILITY_FLOOR: f32 = 1e-6_f32;
+
+// Count the minutes in a regular session, for scaling the time of day.
+const SESSION_MINUTES: u16 = 390;
 
 // Predict the log return over each of these numbers of minutes, listed in ascending order.
 pub const HORIZONS: [usize; 3] = [1, 5, 10];
@@ -90,10 +102,10 @@ pub struct Args {
     model_directory: PathBuf,
 }
 
-// This item stores one window's input returns and the returns over every horizon after it.
+// This item stores one window's features and the returns over every horizon after it.
 #[derive(Clone, Debug)]
 struct SeriesItem {
-    inputs: Vec<f32>,
+    inputs: [f32; FEATURES],
     targets: [f32; OUTPUTS],
 }
 
@@ -113,7 +125,7 @@ impl Batcher<SeriesItem, SeriesBatch> for SeriesBatcher {
     fn batch(&self, items: Vec<SeriesItem>, device: &Device) -> SeriesBatch {
         let inputs = items
             .iter()
-            .flat_map(|item| item.inputs.iter().copied())
+            .flat_map(|item| item.inputs)
             .collect::<Vec<_>>();
         let targets = items
             .iter()
@@ -122,7 +134,7 @@ impl Batcher<SeriesItem, SeriesBatch> for SeriesBatcher {
 
         SeriesBatch {
             inputs: Tensor::<1>::from_floats(inputs.as_slice(), device)
-                .reshape([items.len(), INPUTS]),
+                .reshape([items.len(), FEATURES]),
             targets: Tensor::<1>::from_floats(targets.as_slice(), device)
                 .reshape([items.len(), OUTPUTS]),
         }
@@ -146,8 +158,8 @@ pub struct ModelConfig {
     learning_rate: f64,
     dropout: f64,
     seed: u64,
-    pub return_mean: f32,
-    pub return_deviation: f32,
+    pub feature_means: [f32; FEATURES],
+    pub feature_deviations: [f32; FEATURES],
     pub target_deviations: [f32; OUTPUTS],
 }
 
@@ -155,7 +167,7 @@ impl ModelConfig {
     // Initialize every model layer on the selected device.
     pub fn init(&self, device: &Device) -> Model {
         Model {
-            first_linear: LinearConfig::new(INPUTS, HIDDEN_UNITS).init(device),
+            first_linear: LinearConfig::new(FEATURES, HIDDEN_UNITS).init(device),
             second_linear: LinearConfig::new(HIDDEN_UNITS, HIDDEN_UNITS).init(device),
             output_linear: LinearConfig::new(HIDDEN_UNITS, OUTPUTS).init(device),
             dropout: DropoutConfig::new(self.dropout).init(),
@@ -165,7 +177,7 @@ impl ModelConfig {
 }
 
 impl Model {
-    // Pass the normalized input returns through two hidden layers to one output per horizon.
+    // Pass the normalized features through two hidden layers to one output per horizon.
     pub fn forward(&self, inputs: Tensor<2>) -> Tensor<2> {
         let values = self.first_linear.forward(inputs);
         let values = self.dropout.forward(self.activation.forward(values));
@@ -179,16 +191,17 @@ impl Model {
 struct PreparedData {
     training: Vec<SeriesItem>,
     validation: Vec<SeriesItem>,
-    mean: f32,
-    deviation: f32,
+    feature_means: [f32; FEATURES],
+    feature_deviations: [f32; FEATURES],
     target_deviations: [f32; OUTPUTS],
 }
 
-// Keep each parsed price attached to its source timestamp for aligned inference output.
+// This minute of a day's model series pairs its price with the shares traded during it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TimestampedPrice {
+pub struct Minute {
     pub timestamp: i64,
     pub price: f32,
+    pub volume: f32,
 }
 
 // Read the price history and train a forecasting model.
@@ -205,17 +218,13 @@ pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// Load opening prices as one independent series per day.
-fn load_series(paths: &[PathBuf], symbol: &str) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
+// Load the model's minutes as one independent series per day.
+fn load_series(paths: &[PathBuf], symbol: &str) -> Result<Vec<Vec<Minute>>, Box<dyn Error>> {
     load_bars(paths, symbol)?
         .iter()
         .try_fold(Vec::new(), |mut series, bars| {
-            // Append every day produced by this file, without timestamps.
-            series.extend(
-                price_series(bars)?
-                    .into_iter()
-                    .map(|day| day.into_iter().map(|price| price.price).collect()),
-            );
+            // Append every day produced by this file.
+            series.extend(price_series(bars)?);
 
             Ok(series)
         })
@@ -229,8 +238,8 @@ fn train(device: &Device, args: &Args, data: &PreparedData) -> Result<(), Box<dy
         args.learning_rate,
         args.dropout,
         args.seed,
-        data.mean,
-        data.deviation,
+        data.feature_means,
+        data.feature_deviations,
         data.target_deviations,
     );
 
@@ -431,20 +440,20 @@ fn train_epoch(
     Ok(())
 }
 
-// Window every day's prices, then normalize inputs and targets using only the training data.
+// Window every day's minutes, then normalize features and targets using only the training data.
 fn prepare_data(
-    training_prices: &[Vec<f32>],
-    validation_prices: &[Vec<f32>],
+    training_minutes: &[Vec<Minute>],
+    validation_minutes: &[Vec<Minute>],
 ) -> Result<PreparedData, Box<dyn Error>> {
     // Window each day separately so no example spans two days.
-    let mut training = training_prices
-        .iter()
-        .flat_map(|prices| windows(prices))
-        .collect::<Vec<_>>();
-    let mut validation = validation_prices
-        .iter()
-        .flat_map(|prices| windows(prices))
-        .collect::<Vec<_>>();
+    let window_days = |days: &[Vec<Minute>]| {
+        days.iter()
+            .map(|minutes| windows(minutes))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|days| days.into_iter().flatten().collect::<Vec<_>>())
+    };
+    let mut training = window_days(training_minutes)?;
+    let mut validation = window_days(validation_minutes)?;
     for (kind, items) in [("training", &training), ("validation", &validation)] {
         if items.is_empty() {
             return Err(format!(
@@ -455,20 +464,28 @@ fn prepare_data(
         }
     }
 
-    // Fit the input normalization to every one-minute return in the training days.
-    let training_returns = training_prices
-        .iter()
-        .flat_map(|prices| log_returns(prices))
-        .collect::<Vec<_>>();
-    let mean = training_returns.iter().sum::<f32>() / usize_to_f32(training_returns.len());
-    let deviation = (training_returns
-        .iter()
-        .map(|value| (value - mean).powi(2))
-        .sum::<f32>()
-        / usize_to_f32(training_returns.len()))
-    .sqrt();
-    if !deviation.is_finite() || deviation <= f32::EPSILON {
-        return Err("training returns must have nonzero finite variance".into());
+    // Fit each feature's normalization to the training windows. A constant feature carries no
+    // information, so it's only centered.
+    let count = usize_to_f32(training.len());
+    let mut feature_means = [0.0_f32; FEATURES];
+    let mut feature_deviations = [0.0_f32; FEATURES];
+    for index in 0..FEATURES {
+        let mean = training.iter().map(|item| item.inputs[index]).sum::<f32>() / count;
+        let deviation = (training
+            .iter()
+            .map(|item| (item.inputs[index] - mean).powi(2))
+            .sum::<f32>()
+            / count)
+            .sqrt();
+        if !mean.is_finite() || !deviation.is_finite() {
+            return Err("training features must be finite".into());
+        }
+        feature_means[index] = mean;
+        feature_deviations[index] = if deviation > f32::EPSILON {
+            deviation
+        } else {
+            1.0_f32
+        };
     }
 
     // Scale each horizon's targets by their root mean square, keeping zero as "no change".
@@ -478,8 +495,8 @@ fn prepare_data(
             .iter()
             .map(|item| item.targets[index].powi(2))
             .sum::<f32>()
-            / usize_to_f32(training.len()))
-        .sqrt();
+            / count)
+            .sqrt();
         if !target_deviation.is_finite() || *target_deviation <= f32::EPSILON {
             return Err("training targets must have nonzero finite variance".into());
         }
@@ -487,9 +504,7 @@ fn prepare_data(
 
     // Apply the training normalization to both datasets.
     for item in training.iter_mut().chain(&mut validation) {
-        for input in &mut item.inputs {
-            *input = (*input - mean) / deviation;
-        }
+        item.inputs = normalize(item.inputs, &feature_means, &feature_deviations);
         for (target, target_deviation) in item.targets.iter_mut().zip(target_deviations) {
             *target /= target_deviation;
         }
@@ -498,21 +513,81 @@ fn prepare_data(
     Ok(PreparedData {
         training,
         validation,
-        mean,
-        deviation,
+        feature_means,
+        feature_deviations,
         target_deviations,
     })
 }
 
-// Pair each window's one-minute input returns with the log return over every horizon after it.
-fn windows(prices: &[f32]) -> Vec<SeriesItem> {
-    prices
-        .windows(INPUTS + MAXIMUM_HORIZON + 1)
-        .map(|window| SeriesItem {
-            inputs: log_returns(&window[..=INPUTS]),
-            targets: HORIZONS.map(|horizon| (window[INPUTS + horizon] / window[INPUTS]).ln()),
+// Pair each window's features with the log return over every horizon after it.
+fn windows(minutes: &[Minute]) -> Result<Vec<SeriesItem>, Box<dyn Error>> {
+    (INPUTS..minutes.len().saturating_sub(MAXIMUM_HORIZON))
+        .map(|end| {
+            let price = minutes[end].price;
+            Ok(SeriesItem {
+                inputs: features(minutes, end)?,
+                targets: HORIZONS.map(|horizon| (minutes[end + horizon].price / price).ln()),
+            })
         })
         .collect()
+}
+
+// Describe the window of a day's minutes that ends at `end`, using only what was known when that
+// minute began: the returns and volumes of the `INPUTS` minutes before it, how far through the
+// session it is, and the volatility of the returns before it.
+pub fn features(minutes: &[Minute], end: usize) -> Result<[f32; FEATURES], Box<dyn Error>> {
+    let mut features = [0.0_f32; FEATURES];
+    let prices = minutes
+        .get(end - INPUTS..=end)
+        .ok_or("a window must end at least INPUTS minutes into the day")?
+        .iter()
+        .map(|minute| minute.price)
+        .collect::<Vec<_>>();
+
+    // Record each minute's return and volume.
+    features[..INPUTS].copy_from_slice(&log_returns(&prices));
+    for (feature, minute) in features[INPUTS..2 * INPUTS]
+        .iter_mut()
+        .zip(&minutes[end - INPUTS..end])
+    {
+        *feature = minute.volume.ln_1p();
+    }
+
+    // Record the share of the session that has elapsed.
+    let eastern_time = OffsetDateTime::from_unix_timestamp(minutes[end].timestamp)?
+        .to_timezone(NEW_YORK)
+        .time();
+    let elapsed = u16::try_from((eastern_time - MARKET_OPEN_TIME).whole_minutes())?;
+    features[2 * INPUTS] = f32::from(elapsed) / f32::from(SESSION_MINUTES);
+
+    // Record the logarithm of the root mean square of the returns before the window ends.
+    let recent_prices = minutes[end.saturating_sub(VOLATILITY_MINUTES)..=end]
+        .iter()
+        .map(|minute| minute.price)
+        .collect::<Vec<_>>();
+    let recent_returns = log_returns(&recent_prices);
+    let volatility = (recent_returns
+        .iter()
+        .map(|value| value.powi(2))
+        .sum::<f32>()
+        / usize_to_f32(recent_returns.len()))
+    .sqrt();
+    features[2 * INPUTS + 1] = (volatility + VOLATILITY_FLOOR).ln();
+
+    Ok(features)
+}
+
+// Center and scale features with the normalization fitted to the training data.
+pub fn normalize(
+    features: [f32; FEATURES],
+    means: &[f32; FEATURES],
+    deviations: &[f32; FEATURES],
+) -> [f32; FEATURES] {
+    let mut normalized = features;
+    for ((value, mean), deviation) in normalized.iter_mut().zip(means).zip(deviations) {
+        *value = (*value - mean) / deviation;
+    }
+    normalized
 }
 
 // These sums measure regression quality for one horizon in normalized units.
@@ -617,31 +692,31 @@ impl RegressionMetrics {
     }
 }
 
-// This least-squares model maps the inputs and an intercept to every horizon's target.
+// This least-squares model maps the features and an intercept to every horizon's target.
 struct LinearBaseline {
-    coefficients: [[f64; INPUTS + 1]; OUTPUTS],
+    coefficients: [[f64; FEATURES + 1]; OUTPUTS],
 }
 
 impl LinearBaseline {
     // Solve the normal equations for every horizon at once.
     fn fit(items: &[SeriesItem]) -> Result<Self, Box<dyn Error>> {
-        // Accumulate the Gram matrix of the features with every horizon's targets appended.
-        let mut system = [[0.0_f64; INPUTS + 1 + OUTPUTS]; INPUTS + 1];
+        // Accumulate the Gram matrix of the regressors with every horizon's targets appended.
+        let mut system = [[0.0_f64; FEATURES + 1 + OUTPUTS]; FEATURES + 1];
         for item in items {
-            let features = Self::features(&item.inputs);
-            for (row, left) in system.iter_mut().zip(features) {
-                for (cell, right) in row.iter_mut().zip(features) {
+            let regressors = Self::regressors(&item.inputs);
+            for (row, left) in system.iter_mut().zip(regressors) {
+                for (cell, right) in row.iter_mut().zip(regressors) {
                     *cell += left * right;
                 }
-                for (cell, target) in row[INPUTS + 1..].iter_mut().zip(item.targets) {
+                for (cell, target) in row[FEATURES + 1..].iter_mut().zip(item.targets) {
                     *cell += left * f64::from(target);
                 }
             }
         }
 
         // Eliminate with partial pivoting, then substitute back for each horizon's coefficients.
-        for pivot in 0..=INPUTS {
-            let best = (pivot..=INPUTS)
+        for pivot in 0..=FEATURES {
+            let best = (pivot..=FEATURES)
                 .max_by(|&left, &right| {
                     system[left][pivot]
                         .abs()
@@ -652,46 +727,46 @@ impl LinearBaseline {
             if system[pivot][pivot].abs() <= f64::EPSILON {
                 return Err("the training inputs are too degenerate for a linear baseline".into());
             }
-            for row in pivot + 1..=INPUTS {
+            for row in pivot + 1..=FEATURES {
                 let factor = system[row][pivot] / system[pivot][pivot];
-                for column in pivot..INPUTS + 1 + OUTPUTS {
+                for column in pivot..FEATURES + 1 + OUTPUTS {
                     system[row][column] -= factor * system[pivot][column];
                 }
             }
         }
-        let mut coefficients = [[0.0_f64; INPUTS + 1]; OUTPUTS];
+        let mut coefficients = [[0.0_f64; FEATURES + 1]; OUTPUTS];
         for (output, output_coefficients) in coefficients.iter_mut().enumerate() {
-            for row in (0..=INPUTS).rev() {
-                let known = (row + 1..=INPUTS)
+            for row in (0..=FEATURES).rev() {
+                let known = (row + 1..=FEATURES)
                     .map(|column| system[row][column] * output_coefficients[column])
                     .sum::<f64>();
                 output_coefficients[row] =
-                    (system[row][INPUTS + 1 + output] - known) / system[row][row];
+                    (system[row][FEATURES + 1 + output] - known) / system[row][row];
             }
         }
 
         Ok(Self { coefficients })
     }
 
-    // Predict every horizon's normalized target from one window's normalized inputs.
-    fn predict(&self, inputs: &[f32]) -> [f64; OUTPUTS] {
-        let features = Self::features(inputs);
+    // Predict every horizon's normalized target from one window's normalized features.
+    fn predict(&self, inputs: &[f32; FEATURES]) -> [f64; OUTPUTS] {
+        let regressors = Self::regressors(inputs);
         self.coefficients.map(|coefficients| {
             coefficients
                 .iter()
-                .zip(features)
+                .zip(regressors)
                 .map(|(coefficient, feature)| coefficient * feature)
                 .sum()
         })
     }
 
-    // Append a constant feature so the fit includes an intercept.
-    fn features(inputs: &[f32]) -> [f64; INPUTS + 1] {
-        let mut features = [1.0_f64; INPUTS + 1];
-        for (feature, input) in features.iter_mut().zip(inputs) {
-            *feature = f64::from(*input);
+    // Append a constant regressor so the fit includes an intercept.
+    fn regressors(inputs: &[f32; FEATURES]) -> [f64; FEATURES + 1] {
+        let mut regressors = [1.0_f64; FEATURES + 1];
+        for (regressor, input) in regressors.iter_mut().zip(inputs) {
+            *regressor = f64::from(*input);
         }
-        features
+        regressors
     }
 }
 
@@ -750,10 +825,11 @@ fn usize_to_f64(value: usize) -> f64 {
     value as f64
 }
 
-// Turn regular-session opening prices into one series per day, retaining their timestamps. Minutes
-// without trades carry the previous bar's close forward, since that was still the last trade price.
-pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn Error>> {
-    let mut series = Vec::<Vec<TimestampedPrice>>::new();
+// Turn regular-session opening prices and volumes into one series per day, retaining their
+// timestamps. Minutes without trades carry the previous bar's close forward, since that was still
+// the last trade price, with no volume.
+pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<Minute>>, Box<dyn Error>> {
+    let mut series = Vec::<Vec<Minute>>::new();
     let mut previous = None::<(Date, &Bar)>;
     for bar in bars {
         // Feed the model only regular-session prices.
@@ -772,9 +848,10 @@ pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn 
                     .ok_or("the price series must contain a current day")?;
                 let mut timestamp = previous_bar.timestamp + BAR_SECONDS;
                 while timestamp < bar.timestamp {
-                    current.push(TimestampedPrice {
+                    current.push(Minute {
                         timestamp,
-                        price: model_price(previous_bar.close),
+                        price: narrow(previous_bar.close),
+                        volume: 0.0_f32,
                     });
                     timestamp += BAR_SECONDS;
                 }
@@ -786,9 +863,10 @@ pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn 
         series
             .last_mut()
             .ok_or("the price series must contain a current day")?
-            .push(TimestampedPrice {
+            .push(Minute {
                 timestamp: bar.timestamp,
-                price: model_price(bar.open),
+                price: narrow(bar.open),
+                volume: narrow(bar.volume),
             });
         previous = Some((date, bar));
     }
@@ -796,11 +874,10 @@ pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn 
     Ok(series)
 }
 
-// Narrow a price to the precision the model uses. Massive's prices have few enough digits that the
-// rounding doesn't matter.
+// Narrow a price or volume to the precision the model uses, where the rounding doesn't matter.
 #[expect(clippy::cast_possible_truncation)]
-fn model_price(price: f64) -> f32 {
-    price as f32
+fn narrow(value: f64) -> f32 {
+    value as f32
 }
 
 // Parse a strictly positive model dimension from the command line.
@@ -839,8 +916,8 @@ fn parse_dropout(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HORIZONS, HorizonSums, INPUTS, LinearBaseline, MAXIMUM_HORIZON, SeriesItem,
-        TimestampedPrice, parse_dropout, prepare_data, price_series, windows,
+        FEATURES, HORIZONS, HorizonSums, INPUTS, LinearBaseline, MAXIMUM_HORIZON, Minute,
+        SeriesItem, VOLATILITY_FLOOR, features, parse_dropout, prepare_data, price_series, windows,
     };
     use crate::{Cli, Subcommand, market_data::Bar};
     use clap::Parser;
@@ -902,13 +979,15 @@ mod tests {
             assert_eq!(
                 series,
                 vec![vec![
-                    TimestampedPrice {
+                    Minute {
                         timestamp: open,
                         price: 99.0,
+                        volume: 100.0,
                     },
-                    TimestampedPrice {
+                    Minute {
                         timestamp: open + 60,
                         price: 100.0,
+                        volume: 100.0,
                     },
                 ]],
             );
@@ -946,19 +1025,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![open, open + 60, open + 120, open + 180],
         );
+        assert_eq!(
+            series[0]
+                .iter()
+                .map(|minute| minute.volume)
+                .collect::<Vec<_>>(),
+            vec![100.0, 0.0, 0.0, 100.0],
+        );
     }
 
     #[test]
     fn create_separate_training_and_validation_windows() {
         // Confirm raw price series contribute only to their selected dataset.
         let prices = (1_u16..=101).map(f32::from).collect::<Vec<_>>();
-        let series = std::slice::from_ref(&prices);
+        let minutes = day_minutes(&prices);
+        let series = std::slice::from_ref(&minutes);
         let data = prepare_data(series, series).unwrap();
         let expected = prices.len() - INPUTS - MAXIMUM_HORIZON;
 
         assert_eq!(data.training.len(), expected);
         assert_eq!(data.validation.len(), expected);
-        assert!(data.training.iter().all(|item| item.inputs.len() == INPUTS));
     }
 
     #[test]
@@ -968,12 +1054,12 @@ mod tests {
         let prices = (0_u16..=30)
             .map(|index| 100.0_f32 * (step * f32::from(index)).exp())
             .collect::<Vec<_>>();
-        let items = windows(&prices);
+        let items = windows(&day_minutes(&prices)).unwrap();
 
         assert_eq!(items.len(), prices.len() - INPUTS - MAXIMUM_HORIZON);
         for item in items {
             assert!(
-                item.inputs
+                item.inputs[..INPUTS]
                     .iter()
                     .all(|input| (input - step).abs() < 1e-5_f32),
             );
@@ -985,9 +1071,28 @@ mod tests {
     }
 
     #[test]
+    fn describe_windows_with_context() {
+        // Grow prices by a constant log return and volumes by 10 shares a minute from the open.
+        let step = 0.001_f32;
+        let prices = (0_u16..=30)
+            .map(|index| 100.0_f32 * (step * f32::from(index)).exp())
+            .collect::<Vec<_>>();
+        let minutes = day_minutes(&prices);
+        let features = features(&minutes, 15).unwrap();
+
+        // Expect the earlier minutes' volumes, the elapsed share of the session, and the
+        // logarithm of the constant recent volatility.
+        for (feature, minute) in features[INPUTS..2 * INPUTS].iter().zip(&minutes[5..15]) {
+            assert!((feature - minute.volume.ln_1p()).abs() < 1e-6_f32);
+        }
+        assert!((features[2 * INPUTS] - 15.0_f32 / 390.0_f32).abs() < 1e-6_f32);
+        assert!((features[2 * INPUTS + 1] - (step + VOLATILITY_FLOOR).ln()).abs() < 1e-3_f32);
+    }
+
+    #[test]
     fn keep_series_windows_separate() {
         // Confirm combining series does not add windows across their boundary.
-        let prices = (1_u16..=101).map(f32::from).collect::<Vec<_>>();
+        let prices = day_minutes(&(1_u16..=101).map(f32::from).collect::<Vec<_>>());
         let series = [prices.clone(), prices];
         let data = prepare_data(&series, &series).unwrap();
         let expected = 2 * (101 - INPUTS - MAXIMUM_HORIZON);
@@ -999,7 +1104,7 @@ mod tests {
     #[test]
     fn fit_linear_baseline_exactly() {
         // Recover targets that are exact linear functions of the inputs.
-        let target = |inputs: &[f32]| {
+        let target = |inputs: &[f32; FEATURES]| {
             [
                 2.0_f32 * inputs[0] + 1.0_f32,
                 -inputs[9],
@@ -1008,9 +1113,11 @@ mod tests {
         };
         let items = (0_u16..200)
             .map(|index| {
-                let inputs = (0_u16..10)
-                    .map(|offset| (f32::from(index) * 0.37_f32 + f32::from(offset) * 1.3_f32).sin())
-                    .collect::<Vec<_>>();
+                let inputs = std::array::from_fn(|feature| {
+                    let frequency =
+                        0.37_f32 + 0.11_f32 * f32::from(u16::try_from(feature).unwrap());
+                    (f32::from(index) * frequency).sin()
+                });
                 SeriesItem {
                     targets: target(&inputs),
                     inputs,
@@ -1051,6 +1158,23 @@ mod tests {
             high: open,
             low: open,
             close: open,
+            volume: 100.0,
         }
+    }
+
+    // Build a day of minutes from 9:30 a.m. Eastern with the given prices and growing volumes.
+    fn day_minutes(prices: &[f32]) -> Vec<Minute> {
+        prices
+            .iter()
+            .enumerate()
+            .map(|(index, &price)| {
+                let index = u16::try_from(index).unwrap();
+                Minute {
+                    timestamp: 1_784_035_800 + 60 * i64::from(index),
+                    price,
+                    volume: 10.0 * f32::from(index),
+                }
+            })
+            .collect()
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     infer::Predictor,
     market_data::{BAR_SECONDS, Bar as MarketBar, load_bars},
     run::{LIQUIDATION_END_TIME, LIQUIDATION_START_TIME},
-    train::{HORIZONS, INPUTS, TimestampedPrice, price_series},
+    train::{HORIZONS, INPUTS, Minute, price_series},
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use log::info;
@@ -139,11 +139,11 @@ struct Bar {
     liquidate: bool,
 }
 
-// This trading day retains its source filename for event logs and the model's input prices.
+// This trading day retains its source filename for event logs and the model's input minutes.
 struct Day {
     filename: String,
     bars: Vec<Bar>,
-    model_prices: Vec<TimestampedPrice>,
+    model_minutes: Vec<Minute>,
 }
 
 // This order reserves either cash or shares until its strategy releases it.
@@ -250,17 +250,12 @@ fn model_strategy(days: &[Day], args: &Args) -> Result<MarketMakerResult, Box<dy
     let mut final_value = args.initial_cash;
     let mut daily_returns = Vec::with_capacity(days.len());
     for day in days {
-        let prices = day
-            .model_prices
-            .iter()
-            .map(|price| price.price)
-            .collect::<Vec<_>>();
         let signals = day
-            .model_prices
+            .model_minutes
             .iter()
             .skip(INPUTS)
-            .zip(predictor.predict_series(&prices)?)
-            .map(|(price, returns)| (price.timestamp, f64::from(returns[horizon_index]).exp_m1()))
+            .zip(predictor.predict_series(&day.model_minutes)?)
+            .map(|(minute, returns)| (minute.timestamp, f64::from(returns[horizon_index]).exp_m1()))
             .collect::<HashMap<_, _>>();
         let initial_value = final_value;
         final_value = simulate_model_day(day, initial_value, config, &signals);
@@ -939,8 +934,8 @@ fn load_days(paths: &[PathBuf], symbol: &str) -> Result<Vec<Day>, Box<dyn Error>
 
 // Build one trading day from a file's bars.
 fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
-    // Keep the regular-session prices the model reads, as one series for the file's day.
-    let model_prices = price_series(bars)?.into_iter().flatten().collect();
+    // Keep the regular-session minutes the model reads, as one series for the file's day.
+    let model_minutes = price_series(bars)?.into_iter().flatten().collect();
 
     // Convert every bar, noting whether it falls in the liquidation window.
     let bars = bars
@@ -960,7 +955,7 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
     Ok(Day {
         filename,
         bars,
-        model_prices,
+        model_minutes,
     })
 }
 
@@ -1163,6 +1158,7 @@ mod tests {
                 high: open,
                 low: close,
                 close,
+                volume: 100.0,
             }
         }
         let days = [
@@ -1307,7 +1303,7 @@ mod tests {
 
         let result = simulate_market_maker(
             &[Day {
-                model_prices: Vec::new(),
+                model_minutes: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1381,7 +1377,7 @@ mod tests {
 
         let result = simulate_market_maker(
             &[Day {
-                model_prices: Vec::new(),
+                model_minutes: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1458,7 +1454,7 @@ mod tests {
         // Confirm the two eligible buys consume at most two shares of volume in total.
         let result = simulate_market_maker(
             &[Day {
-                model_prices: Vec::new(),
+                model_minutes: Vec::new(),
                 filename: "prices.csv".to_string(),
                 bars,
             }],
@@ -1493,6 +1489,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 100.0,
         }
     }
 
