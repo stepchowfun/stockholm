@@ -119,6 +119,8 @@ You can run that command with `--force` to update an existing installation.
 
 Stockholm depends on IB Gateway, so the repository provides sample service definitions for running both programs as daemons. Adjust the paths, arguments, and other settings in these files as needed before installing them.
 
+We've found that IB Gateway requires a system with 2 GiB of memory. On a 1 GiB machine, we observed that the kernel would occasionally kill the gateway. Stockholm itself requires a much smaller amount of memory (< 20 MiB).
+
 #### Creating launchd services on macOS
 
 On macOS, [launchd](https://www.launchd.info/) can be used to run Stockholm and IB Gateway as daemons. Copy [`local.stockholm.plist`](service_configs/local.stockholm.plist) and [`local.ib-gateway.plist`](service_configs/local.ib-gateway.plist) from the `service_configs` directory to `/Library/LaunchDaemons/`, copy [`run_ib_gateway.sh`](run_ib_gateway.sh) to `/usr/local/bin/`, and make sure all three files are owned by root.
