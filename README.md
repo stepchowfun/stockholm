@@ -119,7 +119,7 @@ You can run that command with `--force` to update an existing installation.
 
 Stockholm depends on IB Gateway, so the repository provides sample service definitions for running both programs as daemons. Adjust the paths, arguments, and other settings in these files as needed before installing them.
 
-We've found that IB Gateway requires a system with 2 GiB of memory. On a 1 GiB machine, we observed that the kernel would occasionally kill the gateway. Stockholm itself requires a much smaller amount of memory (< 20 MiB).
+We've found that IB Gateway requires a system with 2 GiB of memory. On a 1 GiB machine without swap, we observed that the kernel would occasionally kill the gateway. Stockholm itself requires a much smaller amount of memory (< 20 MiB).
 
 #### Creating launchd services on macOS
 
