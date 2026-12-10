@@ -855,24 +855,40 @@ async fn fetch_orders(
     let mut orders = client.all_open_orders().await?;
     let mut order_count: usize = 0;
     let mut open_order_refs = HashSet::new();
+    let mut highest_own_order_id = None;
 
-    // Process and log only orders carrying Stockholm's reference prefix.
+    // Process the complete snapshot of open orders.
     while let Some(item) = orders.next().await {
         // Refuse an incomplete snapshot, which would prune orders that are still open.
         let Some(order) = data_or_resync(item?, "open orders")? else {
             continue;
         };
         match order {
-            Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
-                order_count += 1;
-                open_order_refs.insert(data.order.order_ref.clone());
-                update_open_order(runtime_state, &data).await?;
-                debug!("Stockholm open order: {data:?}");
+            Orders::OpenOrder(data) => {
+                // Note this client's highest order ID, since IBKR refuses new IDs at or below it.
+                if data.order.client_id == client.client_id() {
+                    highest_own_order_id = highest_own_order_id.max(Some(data.order.order_id));
+                }
+
+                // Track only orders carrying Stockholm's reference prefix.
+                if data.order.order_ref.starts_with(ORDER_REF_PREFIX) {
+                    order_count += 1;
+                    open_order_refs.insert(data.order.order_ref.clone());
+                    update_open_order(runtime_state, &data).await?;
+                    debug!("Stockholm open order: {data:?}");
+                }
             }
             Orders::OrderStatus(status) => {
                 update_order_status(runtime_state, &status).await?;
             }
-            Orders::OpenOrder(_) => {}
+        }
+    }
+
+    // Move past this client's surviving order IDs, which a restarted gateway may suggest reusing.
+    if let Some(highest_own_order_id) = highest_own_order_id {
+        let skipped = skip_order_ids_through(|| client.next_order_id(), highest_own_order_id);
+        if skipped > 0 {
+            info!("Skipped {skipped} order IDs to stay above open order {highest_own_order_id}.");
         }
     }
 
@@ -903,6 +919,15 @@ async fn fetch_orders(
     }
 
     Ok(())
+}
+
+// Draw order IDs until one exceeds the given ID, and count those drawn at or below it.
+fn skip_order_ids_through(mut next_order_id: impl FnMut() -> i32, order_id: i32) -> usize {
+    let mut skipped: usize = 0;
+    while next_order_id() <= order_id {
+        skipped += 1;
+    }
+    skipped
 }
 
 // Update tracked metrics from matching account-summary fields.
@@ -1227,7 +1252,7 @@ mod tests {
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
         clear_stale_quote_prices, data_or_resync, initial_volatile_state, order_missing_at_ibkr,
         remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
-        round_up_to_cent, update_account_metric, update_quote,
+        round_up_to_cent, skip_order_ids_through, update_account_metric, update_quote,
     };
     use crate::state;
     use clap::Parser;
@@ -1429,6 +1454,25 @@ mod tests {
         assert!(state.volatile.open_orders.is_empty());
         assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
         assert!(state.persistent.open_orders.is_empty());
+    }
+
+    #[test]
+    fn skip_order_ids_at_or_below_surviving_orders() {
+        // Skip every ID through a surviving order when the counter restarts below it.
+        let mut next = 1_i32;
+        let mut next_order_id = || {
+            let order_id = next;
+            next += 1_i32;
+            order_id
+        };
+        assert_eq!(
+            skip_order_ids_through(&mut next_order_id, 136_i32),
+            136_usize,
+        );
+        assert_eq!(next_order_id(), 138_i32);
+
+        // Skip nothing when the counter is already above the surviving order.
+        assert_eq!(skip_order_ids_through(&mut next_order_id, 136_i32), 0_usize);
     }
 
     #[test]
