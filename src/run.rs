@@ -886,7 +886,10 @@ async fn fetch_orders(
 
     // Move past this client's surviving order IDs, which a restarted gateway may suggest reusing.
     if let Some(highest_own_order_id) = highest_own_order_id {
-        let skipped = skip_order_ids_through(|| client.next_order_id(), highest_own_order_id);
+        let mut skipped: usize = 0;
+        while client.next_order_id() <= highest_own_order_id {
+            skipped += 1;
+        }
         if skipped > 0 {
             info!("Skipped {skipped} order IDs to stay above open order {highest_own_order_id}.");
         }
@@ -919,15 +922,6 @@ async fn fetch_orders(
     }
 
     Ok(())
-}
-
-// Draw order IDs until one exceeds the given ID, and count those drawn at or below it.
-fn skip_order_ids_through(mut next_order_id: impl FnMut() -> i32, order_id: i32) -> usize {
-    let mut skipped: usize = 0;
-    while next_order_id() <= order_id {
-        skipped += 1;
-    }
-    skipped
 }
 
 // Update tracked metrics from matching account-summary fields.
@@ -1252,7 +1246,7 @@ mod tests {
         calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
         clear_stale_quote_prices, data_or_resync, initial_volatile_state, order_missing_at_ibkr,
         remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
-        round_up_to_cent, skip_order_ids_through, update_account_metric, update_quote,
+        round_up_to_cent, update_account_metric, update_quote,
     };
     use crate::state;
     use clap::Parser;
@@ -1454,25 +1448,6 @@ mod tests {
         assert!(state.volatile.open_orders.is_empty());
         assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
         assert!(state.persistent.open_orders.is_empty());
-    }
-
-    #[test]
-    fn skip_order_ids_at_or_below_surviving_orders() {
-        // Skip every ID through a surviving order when the counter restarts below it.
-        let mut next = 1_i32;
-        let mut next_order_id = || {
-            let order_id = next;
-            next += 1_i32;
-            order_id
-        };
-        assert_eq!(
-            skip_order_ids_through(&mut next_order_id, 136_i32),
-            136_usize,
-        );
-        assert_eq!(next_order_id(), 138_i32);
-
-        // Skip nothing when the counter is already above the surviving order.
-        assert_eq!(skip_order_ids_through(&mut next_order_id, 136_i32), 0_usize);
     }
 
     #[test]
