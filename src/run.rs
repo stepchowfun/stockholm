@@ -855,24 +855,43 @@ async fn fetch_orders(
     let mut orders = client.all_open_orders().await?;
     let mut order_count: usize = 0;
     let mut open_order_refs = HashSet::new();
+    let mut highest_own_order_id = None;
 
-    // Process and log only orders carrying Stockholm's reference prefix.
+    // Process the complete snapshot of open orders.
     while let Some(item) = orders.next().await {
         // Refuse an incomplete snapshot, which would prune orders that are still open.
         let Some(order) = data_or_resync(item?, "open orders")? else {
             continue;
         };
         match order {
-            Orders::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
-                order_count += 1;
-                open_order_refs.insert(data.order.order_ref.clone());
-                update_open_order(runtime_state, &data).await?;
-                debug!("Stockholm open order: {data:?}");
+            Orders::OpenOrder(data) => {
+                // Note this client's highest order ID, since IBKR refuses new IDs at or below it.
+                if data.order.client_id == client.client_id() {
+                    highest_own_order_id = highest_own_order_id.max(Some(data.order.order_id));
+                }
+
+                // Track only orders carrying Stockholm's reference prefix.
+                if data.order.order_ref.starts_with(ORDER_REF_PREFIX) {
+                    order_count += 1;
+                    open_order_refs.insert(data.order.order_ref.clone());
+                    update_open_order(runtime_state, &data).await?;
+                    debug!("Stockholm open order: {data:?}");
+                }
             }
             Orders::OrderStatus(status) => {
                 update_order_status(runtime_state, &status).await?;
             }
-            Orders::OpenOrder(_) => {}
+        }
+    }
+
+    // Move past this client's surviving order IDs, which a restarted gateway may suggest reusing.
+    if let Some(highest_own_order_id) = highest_own_order_id {
+        let mut skipped: usize = 0;
+        while client.next_order_id() <= highest_own_order_id {
+            skipped += 1;
+        }
+        if skipped > 0 {
+            info!("Skipped {skipped} order IDs to stay above open order {highest_own_order_id}.");
         }
     }
 
