@@ -2,6 +2,7 @@
 Description=Stockholm
 After=ib-gateway.service
 Wants=ib-gateway.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/stockholm
