@@ -1,3 +1,4 @@
+// Import the market data and prediction types used to replay a trading session.
 use crate::{
     DEFAULT_SYMBOL,
     infer::{OutcomeProbabilities, Predictor},
@@ -12,7 +13,7 @@ use log::info;
 use rayon::prelude::*;
 use std::{error::Error, path::PathBuf, sync::Mutex};
 use time::OffsetDateTime;
-use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
+use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // This convention annualizes statistics calculated from one return per trading day.
 const TRADING_DAYS_PER_YEAR: f64 = 252.0_f64;

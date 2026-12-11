@@ -1,3 +1,4 @@
+// Import the broker client and trading session types.
 use crate::{DEFAULT_SYMBOL, state};
 use clap::Args as ClapArgs;
 use ibapi::{
@@ -16,7 +17,7 @@ use std::{
     io, mem,
 };
 use time::{Duration, OffsetDateTime, Time};
-use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
+use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 

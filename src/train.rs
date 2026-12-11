@@ -1,3 +1,4 @@
+// Import the model and market-session types used for training.
 use crate::{
     DEFAULT_SYMBOL,
     market_data::{BAR_SECONDS, Bar, load_bars},
@@ -25,7 +26,7 @@ use std::{
 };
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use time::{Date, OffsetDateTime, Time};
-use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
+use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // Fix the price history supplied to the model and the future crossing horizon.
 pub const INPUTS: usize = 128;
