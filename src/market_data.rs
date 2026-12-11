@@ -10,7 +10,7 @@ use std::{
     str::{self, FromStr},
 };
 use time::{OffsetDateTime, Time};
-use time_tz::{OffsetDateTimeExt, timezones::db::america::NEW_YORK};
+use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // Each Massive minute aggregate covers this many seconds.
 pub const BAR_SECONDS: i64 = 60;
