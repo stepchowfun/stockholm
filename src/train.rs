@@ -1,4 +1,3 @@
-// Import the model and market-session types used for training.
 use crate::{
     DEFAULT_SYMBOL,
     market_data::{BAR_SECONDS, Bar, load_bars},

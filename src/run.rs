@@ -1,4 +1,3 @@
-// Import the broker client and trading session types.
 use crate::{DEFAULT_SYMBOL, state};
 use clap::Args as ClapArgs;
 use ibapi::{

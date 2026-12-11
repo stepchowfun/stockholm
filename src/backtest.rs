@@ -1,4 +1,3 @@
-// Import the market data and prediction types used to replay a trading session.
 use crate::{
     DEFAULT_SYMBOL,
     infer::{OutcomeProbabilities, Predictor},

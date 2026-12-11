@@ -1,4 +1,3 @@
-// Import the CSV and time-zone APIs used to load market bars.
 use csv::{ByteRecord, Position};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
