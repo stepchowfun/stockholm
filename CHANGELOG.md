@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Show the bot's open orders and when the current run loop iteration started on the status page, and show how long ago each time on the page was. The page reads the bot's live state when it's loaded.
+- Show the bot's open orders, including their permanent IDs, and when the current run loop iteration started on the status page, and show how long ago each time on the page was. The page reads the bot's live state when it's loaded.
 
 ## [0.2.64] - 2026-12-12
 

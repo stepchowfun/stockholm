@@ -316,6 +316,12 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         .iter()
         .map(|(order_id, order)| web::OpenOrder {
             order_id: *order_id,
+            perm_id: state
+                .persistent
+                .open_orders
+                .iter()
+                .find(|persistent| persistent.order_ref == order.order_ref)
+                .and_then(|persistent| persistent.perm_id),
             side: match order.side {
                 Side::Buy => "Buy",
                 Side::Sell => "Sell",
@@ -1698,7 +1704,8 @@ mod tests {
 
     #[tokio::test]
     async fn connection_status_follows_state_lifetime() {
-        // Track two orders, inserted out of order, in a connection's state.
+        // Track two orders, inserted out of order, in a connection's state, with a permanent ID
+        // assigned to only one of them.
         let started_at: ZonedDateTime = "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap();
         let mut state = RuntimeState {
             persistent: state::initial(),
@@ -1706,7 +1713,15 @@ mod tests {
             dry_run: false,
             iteration_started_at: started_at.clone(),
         };
-        for (order_id, side) in [(9_i32, Side::Sell), (3_i32, Side::Buy)] {
+        for (order_id, side, perm_id) in
+            [(9_i32, Side::Sell, Some(90_i64)), (3_i32, Side::Buy, None)]
+        {
+            state.persistent.open_orders.push(state::OpenOrder {
+                order_ref: format!("stockholm:{order_id}"),
+                perm_id,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                last_cancelled_at: None,
+            });
             state.volatile.open_orders.insert(
                 order_id,
                 VolatileOrder {
@@ -1734,9 +1749,19 @@ mod tests {
             connection
                 .open_orders
                 .iter()
-                .map(|order| (order.order_id, order.side, order.symbol.as_str()))
+                .map(|order| {
+                    (
+                        order.order_id,
+                        order.perm_id,
+                        order.side,
+                        order.symbol.as_str(),
+                    )
+                })
                 .collect::<Vec<_>>(),
-            [(3_i32, "Buy", "AAPL"), (9_i32, "Sell", "AAPL")],
+            [
+                (3_i32, None, "Buy", "AAPL"),
+                (9_i32, Some(90_i64), "Sell", "AAPL"),
+            ],
         );
 
         // Drop the state, as when a connection ends, and confirm the page sees no connection.

@@ -24,6 +24,9 @@ pub struct OpenOrder {
     // The connection-specific order identifier.
     pub order_id: i32,
 
+    // The permanent order identifier, once assigned by Interactive Brokers.
+    pub perm_id: Option<i64>,
+
     // Whether the order buys or sells shares.
     pub side: &'static str,
 
@@ -165,6 +168,7 @@ fn render_orders(orders: &[OpenOrder]) -> String {
           <td>{}</td>
           <td>{}</td>
           <td>{}</td>
+          <td>{}</td>
           <td>{:.2}</td>
           <td>{}</td>
           <td>{}</td>
@@ -172,6 +176,9 @@ fn render_orders(orders: &[OpenOrder]) -> String {
         </tr>
 ",
             order.order_id,
+            order
+                .perm_id
+                .map_or_else(|| "Not assigned".to_string(), |perm_id| perm_id.to_string()),
             order.side,
             escape(&order.symbol),
             order.price,
@@ -187,6 +194,7 @@ fn render_orders(orders: &[OpenOrder]) -> String {
       <thead>
         <tr>
           <th>Order ID</th>
+          <th>Permanent ID</th>
           <th>Side</th>
           <th>Symbol</th>
           <th>Limit price</th>
@@ -253,6 +261,7 @@ mod tests {
             iteration_started_at: time("2026-12-12T10:00:00-05:00[-05:00]"),
             open_orders: vec![OpenOrder {
                 order_id: 7_i32,
+                perm_id: Some(42_i64),
                 side: "Buy",
                 symbol: "A<B>".to_string(),
                 price: 123.4,
@@ -297,10 +306,22 @@ mod tests {
         assert!(html.contains("<dd>2026-12-12 09:30:00 -05:00 (1h 2m 3s ago)</dd>"));
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (32m 3s ago)</dd>"));
         assert!(html.contains("<td>7</td>"));
+        assert!(html.contains("<td>42</td>"));
         assert!(html.contains("<td>Buy</td>"));
         assert!(html.contains("<td>A&lt;B&gt;</td>"));
         assert!(html.contains("<td>123.40</td>"));
         assert!(html.contains("<td>stockholm:&quot;x&quot;&amp;&#39;y&#39;</td>"));
+    }
+
+    #[test]
+    fn render_unassigned_perm_id() {
+        // Confirm an order without a permanent ID says so.
+        let mut connection = example_connection();
+        connection.open_orders[0].perm_id = None;
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let html = render(&now, Some(&connection), &now);
+
+        assert!(html.contains("<td>Not assigned</td>"));
     }
 
     #[test]
