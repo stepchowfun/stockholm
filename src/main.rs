@@ -1,3 +1,4 @@
+mod assessment;
 mod backtest;
 mod connection;
 mod count;

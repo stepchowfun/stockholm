@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.75] - 2026-12-13
+
+### Added
+
+- Add `--assess` to the `screen` subcommand, which has an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and its sources. It needs the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model and how much it reasons.
+
 ## [0.2.74] - 2026-12-13
 
 ### Added
