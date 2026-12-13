@@ -188,14 +188,14 @@ async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
     let history = status.history.borrow().clone();
 
     // Render the page, reading the current connection's state if it's still alive.
-    let current = match &state {
+    let state = match &state {
         Some(state) => Some(state.read().await),
         None => None,
     };
     Html(render(
         &status.started_at,
         status.dry_run,
-        current.as_deref(),
+        state.as_deref(),
         &history,
         &ZonedDateTime::now(),
     ))
@@ -205,11 +205,11 @@ async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
 fn render(
     started_at: &ZonedDateTime,
     dry_run: bool,
-    current: Option<&RuntimeState>,
+    state: Option<&RuntimeState>,
     history: &ConnectionHistory,
     now: &ZonedDateTime,
 ) -> String {
-    let details = current.map_or_else(String::new, |state| render_connection_details(state, now));
+    let details = state.map_or_else(String::new, |state| render_connection_details(state, now));
     format!(
         "\
 <!DOCTYPE html>
@@ -241,7 +241,7 @@ fn render(
             "Live"
         },
         format_past_time(started_at, now),
-        render_summary(current.is_some(), history, now),
+        render_summary(state.is_some(), history, now),
     )
 }
 
