@@ -233,13 +233,11 @@ pub async fn serve<F: Future<Output = ConnectionReport> + Send + 'static>(
         dry_run,
         report: Box::new(move || Box::pin(report())),
     });
-    serve_with_retries(&address, status, BIND_RETRY_DELAY).await;
-}
 
-// Bind and serve in a loop, logging every failure so a missing status page is obvious in the logs.
-async fn serve_with_retries(address: &str, status: Arc<Status>, retry_delay: Duration) {
+    // Bind and serve in a loop, logging every failure so a missing status page is obvious in the
+    // logs.
     loop {
-        match TcpListener::bind(address).await {
+        match TcpListener::bind(address.as_str()).await {
             Ok(listener) => {
                 info!("Serving the status page at http://{address}.");
                 if let Err(error) = serve_on(listener, status.clone()).await {
@@ -249,10 +247,10 @@ async fn serve_with_retries(address: &str, status: Arc<Status>, retry_delay: Dur
             Err(error) => error!(
                 "Unable to serve the status page at {address}. Retrying in {} seconds. Details: \
                  {error}",
-                retry_delay.as_secs(),
+                BIND_RETRY_DELAY.as_secs(),
             ),
         }
-        tokio::time::sleep(retry_delay).await;
+        tokio::time::sleep(BIND_RETRY_DELAY).await;
     }
 }
 
@@ -543,8 +541,7 @@ fn escape(text: &str) -> String {
 mod tests {
     use super::{
         ConnectionDetails, ConnectionHistory, ConnectionReport, ContractQuotes, Failure,
-        GatewayRestart, OpenOrder, Position, Quote, Status, escape, render, serve_on,
-        serve_with_retries,
+        GatewayRestart, OpenOrder, Position, Quote, Status, escape, render, serve, serve_on,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -552,7 +549,6 @@ mod tests {
         io::{Read, Write},
         net::{self, SocketAddr, TcpStream},
         sync::Arc,
-        thread,
     };
     use tokio::{net::TcpListener, time::Duration};
 
@@ -903,34 +899,30 @@ mod tests {
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retry_until_address_is_free() {
-        // Occupy a port so the first attempts to bind it fail.
+        // Occupy a port so the first attempt to bind it fails. The paused clock skips ahead through
+        // the delay between attempts whenever nothing else is happening.
         let blocker = net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = blocker.local_addr().unwrap();
-        tokio::spawn(async move {
-            serve_with_retries(
-                &address.to_string(),
-                example_status(never_connected()),
-                Duration::from_millis(10),
-            )
-            .await;
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::spawn(serve(
+            address.to_string(),
+            time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
+            || future::ready(never_connected()),
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // Free the port, then wait for a later attempt to bind it and serve the page.
+        // Free the port, then wait for a later attempt to bind it.
         drop(blocker);
-        let response = tokio::task::spawn_blocking(move || {
-            for _ in 0_u32..500_u32 {
-                if TcpStream::connect(address).is_ok() {
-                    return request(address, "/");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            panic!("The status page never came up.");
-        })
-        .await
-        .unwrap();
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        // Confirm the page is served.
+        let response = tokio::task::spawn_blocking(move || request(address, "/"))
+            .await
+            .unwrap();
 
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(response.contains("<dd>Not connected yet</dd>"));
