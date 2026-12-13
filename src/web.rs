@@ -82,43 +82,6 @@ pub struct ConnectionReport {
     pub history: ConnectionHistory,
 }
 
-// This is what the status page can see of the bot's past and present connections to Interactive
-// Brokers.
-#[derive(Clone, Default)]
-pub struct ConnectionHistory {
-    // When the most recent connection was made, if any has been
-    pub connected_at: Option<ZonedDateTime>,
-
-    // When the most recent connection ended, if any has
-    pub disconnected_at: Option<ZonedDateTime>,
-
-    // The most recent error that ended a connection or prevented one, if any
-    pub last_error: Option<Failure>,
-
-    // The most recent attempt to restart IB Gateway, if any
-    pub last_gateway_restart: Option<GatewayRestart>,
-}
-
-// This error ended a connection or prevented one.
-#[derive(Clone)]
-pub struct Failure {
-    // When the error happened
-    pub at: ZonedDateTime,
-
-    // What went wrong
-    pub reason: String,
-}
-
-// This attempt to restart IB Gateway happened after the bot went too long without a connection.
-#[derive(Clone)]
-pub struct GatewayRestart {
-    // When the restart command finished
-    pub at: ZonedDateTime,
-
-    // What went wrong, or `None` if the command succeeded
-    pub error: Option<String>,
-}
-
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct ConnectionDetails {
@@ -204,6 +167,43 @@ pub struct OpenOrder {
 
     // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
+}
+
+// This is what the status page can see of the bot's past and present connections to Interactive
+// Brokers.
+#[derive(Clone, Default)]
+pub struct ConnectionHistory {
+    // When the most recent connection was made, if any has been
+    pub connected_at: Option<ZonedDateTime>,
+
+    // When the most recent connection ended, if any has
+    pub disconnected_at: Option<ZonedDateTime>,
+
+    // The most recent error that ended a connection or prevented one, if any
+    pub last_error: Option<Failure>,
+
+    // The most recent attempt to restart IB Gateway, if any
+    pub last_gateway_restart: Option<GatewayRestart>,
+}
+
+// This error ended a connection or prevented one.
+#[derive(Clone)]
+pub struct Failure {
+    // When the error happened
+    pub at: ZonedDateTime,
+
+    // What went wrong
+    pub reason: String,
+}
+
+// This attempt to restart IB Gateway happened after the bot went too long without a connection.
+#[derive(Clone)]
+pub struct GatewayRestart {
+    // When the restart command finished
+    pub at: ZonedDateTime,
+
+    // What went wrong, or `None` if the command succeeded
+    pub error: Option<String>,
 }
 
 // This information is shared by every status page request.
