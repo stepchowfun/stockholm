@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.65] - 2026-12-12
+
+### Added
+
+- Show the bot's open orders and when the current run loop iteration started on the status page, and show how long ago each time on the page was. The page reads the bot's live state when it's loaded.
+
 ## [0.2.64] - 2026-12-12
 
 ### Changed

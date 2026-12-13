@@ -15,10 +15,11 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     io, mem,
+    sync::{Arc, Weak},
 };
 use time::{Duration, OffsetDateTime, Time};
 use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 // These constants configure trading defaults, routing, and failure recovery.
@@ -128,7 +129,14 @@ struct RuntimeState {
     // setting fixed for the whole run rather than state; it lives here so every function that
     // saves state can see it.
     dry_run: bool,
+
+    // When the run loop iteration that created this state started.
+    iteration_started_at: ZonedDateTime,
 }
+
+// This handle lets the status page read the current connection's state. It holds only a weak
+// reference, so the state stops being readable as soon as its connection ends.
+struct ConnectionStatus(watch::Receiver<Weak<RwLock<RuntimeState>>>);
 
 // These connection-local details describe one open Stockholm order.
 struct VolatileOrder {
@@ -195,11 +203,11 @@ fn initial_volatile_state() -> VolatileState {
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
+    let (current_state, current_state_receiver) = watch::channel(Weak::new());
     tokio::spawn(web::serve(
         args.web_address.clone(),
-        web::Status {
-            started_at: ZonedDateTime::now(),
-        },
+        ZonedDateTime::now(),
+        ConnectionStatus(current_state_receiver),
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -210,9 +218,12 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
         // Connect to the configured TWS or IB Gateway instance for this attempt.
+        let iteration_started_at = ZonedDateTime::now();
         match Client::connect(address, client_id).await {
             Ok(client) => {
-                if let Err(error) = run_with_connection(&client, args).await {
+                if let Err(error) =
+                    run_with_connection(&client, args, iteration_started_at, &current_state).await
+                {
                     error!("{error}");
                 }
             }
@@ -224,7 +235,12 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 }
 
 // Run the control and streaming futures together on one connection.
-async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn Error>> {
+async fn run_with_connection(
+    client: &Client,
+    args: &Args,
+    iteration_started_at: ZonedDateTime,
+    current_state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
+) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
@@ -245,8 +261,9 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         contract.contract_id,
     );
 
-    // Load persisted state and pair it with empty state for this connection's broker details.
-    let runtime_state = RwLock::new(RuntimeState {
+    // Load persisted state and pair it with empty state for this connection's broker details. The
+    // status page can read it until it's dropped when this connection ends.
+    let runtime_state = Arc::new(RwLock::new(RuntimeState {
         persistent: state::load().unwrap_or_else(|error| {
             warn!(
                 "Unable to load state from disk. Proceeding with initial state. Details: {error}",
@@ -255,7 +272,9 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         }),
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
-    });
+        iteration_started_at,
+    }));
+    current_state.send_replace(Arc::downgrade(&runtime_state));
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
@@ -278,6 +297,41 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
     )?;
 
     Ok(())
+}
+
+// Read the current connection's state for the status page, if there is a connection.
+impl web::ConnectionSource for ConnectionStatus {
+    async fn connection(&self) -> Option<web::Connection> {
+        let state = self.0.borrow().upgrade()?;
+        let state = state.read().await;
+        Some(connection_view(&state))
+    }
+}
+
+// Describe a connection's state for the status page.
+fn connection_view(state: &RuntimeState) -> web::Connection {
+    let mut open_orders = state
+        .volatile
+        .open_orders
+        .iter()
+        .map(|(order_id, order)| web::OpenOrder {
+            order_id: *order_id,
+            side: match order.side {
+                Side::Buy => "Buy",
+                Side::Sell => "Sell",
+            },
+            symbol: order.contract.symbol.as_str().to_string(),
+            price: order.price,
+            filled_shares: order.filled_shares,
+            remaining_shares: order.remaining_shares,
+            order_ref: order.order_ref.clone(),
+        })
+        .collect::<Vec<_>>();
+    open_orders.sort_by_key(|order| order.order_id);
+    web::Connection {
+        iteration_started_at: state.iteration_started_at.clone(),
+        open_orders,
+    }
 }
 
 // Reject gateways too old for orders that include the EARLY session.
@@ -1257,13 +1311,14 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder, calculate_buying_power,
-        calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        clear_stale_quote_prices, data_or_resync, initial_volatile_state, order_missing_at_ibkr,
-        remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
-        round_up_to_cent, update_account_metric, update_quote,
+        Args, ConnectionStatus, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
+        calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
+        calculate_order_limits, clear_stale_quote_prices, data_or_resync, initial_volatile_state,
+        order_missing_at_ibkr, remove_open_order, require_early_session_support,
+        resolve_contract_id, round_down_to_cent, round_up_to_cent, update_account_metric,
+        update_quote,
     };
-    use crate::state;
+    use crate::{state, web::ConnectionSource};
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
@@ -1271,9 +1326,13 @@ mod tests {
         notices::Notice,
         prelude::{Gap, SubscriptionItem},
     };
-    use std::collections::HashMap;
+    use jiff::ZonedDateTime;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Weak},
+    };
     use time::{Duration, OffsetDateTime};
-    use tokio::sync::RwLock;
+    use tokio::sync::{RwLock, watch};
 
     // This parser exposes the run arguments for focused tests.
     #[derive(Parser)]
@@ -1437,6 +1496,7 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
+            iteration_started_at: ZonedDateTime::now(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
             state.persistent.open_orders.push(state::OpenOrder {
@@ -1616,6 +1676,7 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
+            iteration_started_at: ZonedDateTime::now(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
             .await
@@ -1633,5 +1694,53 @@ mod tests {
         let state = state.read().await;
         assert_eq!(state.volatile.equity_with_loan_value, Some(1234.5_f64));
         assert_eq!(state.volatile.init_margin_req, Some(234.5_f64));
+    }
+
+    #[tokio::test]
+    async fn connection_status_follows_state_lifetime() {
+        // Track two orders, inserted out of order, in a connection's state.
+        let started_at: ZonedDateTime = "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap();
+        let mut state = RuntimeState {
+            persistent: state::initial(),
+            volatile: initial_volatile_state(),
+            dry_run: false,
+            iteration_started_at: started_at.clone(),
+        };
+        for (order_id, side) in [(9_i32, Side::Sell), (3_i32, Side::Buy)] {
+            state.volatile.open_orders.insert(
+                order_id,
+                VolatileOrder {
+                    order_ref: format!("stockholm:{order_id}"),
+                    contract: Contract::stock("AAPL").build(),
+                    price: 10.0,
+                    side,
+                    filled_shares: 0.0,
+                    remaining_shares: 1.0,
+                },
+            );
+        }
+        let state = Arc::new(RwLock::new(state));
+        let (current_state, receiver) = watch::channel(Weak::new());
+        let status = ConnectionStatus(receiver);
+
+        // Confirm there's no connection before any state is registered.
+        assert!(status.connection().await.is_none());
+
+        // Register the state and confirm the page sees its orders, sorted by order ID.
+        current_state.send_replace(Arc::downgrade(&state));
+        let connection = status.connection().await.unwrap();
+        assert_eq!(connection.iteration_started_at, started_at);
+        assert_eq!(
+            connection
+                .open_orders
+                .iter()
+                .map(|order| (order.order_id, order.side, order.symbol.as_str()))
+                .collect::<Vec<_>>(),
+            [(3_i32, "Buy", "AAPL"), (9_i32, "Sell", "AAPL")],
+        );
+
+        // Drop the state, as when a connection ends, and confirm the page sees no connection.
+        drop(state);
+        assert!(status.connection().await.is_none());
     }
 }
