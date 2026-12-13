@@ -23,6 +23,12 @@ command_prefix: |
   #   https://rust-lang.github.io/rustup-components-history/x86_64-unknown-linux-gnu.html
   cargo-fmt () { cargo +nightly-2026-11-30 --frozen --offline fmt --all -- "$@"; }
 
+  # Set the linkers for the Linux release targets.
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-gnu-gcc
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc
+
   # Make Bash log commands.
   set -x
 tasks:
@@ -82,6 +88,12 @@ tasks:
       # Install nightly Rust [ref:rust_fmt_nightly_2026-11-30].
       rustup toolchain install nightly-2026-11-30 --profile minimal --component rustfmt
 
+      # Add the Linux release targets.
+      rustup target add x86_64-unknown-linux-gnu
+      rustup target add x86_64-unknown-linux-musl
+      rustup target add aarch64-unknown-linux-gnu
+      rustup target add aarch64-unknown-linux-musl
+
   install_tools:
     description: Install the tools needed to build and validate the program.
     dependencies:
@@ -104,19 +116,28 @@ tasks:
       mv Cargo.lock.og Cargo.lock
       mv Cargo.toml.og Cargo.toml
 
-      # Ask Cargo to build the project in order to fetch the dependencies. The placeholder doesn't
-      # use them, so allow unused dependencies for these builds only. Other warnings are still
-      # denied [ref:deny_cargo_warnings].
+      # Ask Cargo to build the project, for the host and for each Linux release target, in order to
+      # fetch and build the dependencies. The placeholder doesn't use them, so allow unused
+      # dependencies for these builds only. Other warnings are still denied
+      # [ref:deny_cargo_warnings].
       cp Cargo.toml Cargo.toml.og
       printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml
       cargo-online build
       cargo-online build --release
       cargo-online clippy --all-features --all-targets --workspace
+      cargo-online build --release --target x86_64-unknown-linux-gnu
+      cargo-online build --release --target x86_64-unknown-linux-musl
+      cargo-online build --release --target aarch64-unknown-linux-gnu
+      cargo-online build --release --target aarch64-unknown-linux-musl
       mv Cargo.toml.og Cargo.toml
 
       # Delete the build artifacts for the placeholder package while keeping the dependencies.
       cargo-offline clean --package stockholm
       cargo-offline clean --release --package stockholm
+      cargo-offline clean --release --target x86_64-unknown-linux-gnu --package stockholm
+      cargo-offline clean --release --target x86_64-unknown-linux-musl --package stockholm
+      cargo-offline clean --release --target aarch64-unknown-linux-gnu --package stockholm
+      cargo-offline clean --release --target aarch64-unknown-linux-musl --package stockholm
 
       # Delete the "hello world" code.
       rm -rf src
@@ -244,19 +265,8 @@ tasks:
     output_paths:
       - artifacts
     command: |
-      # Add the targets.
-      rustup target add x86_64-unknown-linux-gnu
-      rustup target add x86_64-unknown-linux-musl
-      rustup target add aarch64-unknown-linux-gnu
-      rustup target add aarch64-unknown-linux-musl
-
-      # Set the linkers.
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-gnu-gcc
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc
-
-      # Build the project with Cargo for each Linux target.
+      # Build the project with Cargo for each Linux target. The dependencies are already built for
+      # these targets by `fetch_crates`.
       cargo-online build --release --target x86_64-unknown-linux-gnu
       cargo-online build --release --target x86_64-unknown-linux-musl
       cargo-online build --release --target aarch64-unknown-linux-gnu
