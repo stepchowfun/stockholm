@@ -1,8 +1,8 @@
-use crate::{count::count, gateway_watchdog, web};
+use crate::{gateway_watchdog, web};
 use clap::Args as ClapArgs;
 use ibapi::Client;
 use jiff::ZonedDateTime;
-use log::{error, info, warn};
+use log::error;
 use std::error::Error;
 use tokio::{
     sync::watch,
@@ -52,14 +52,14 @@ pub async fn run(
     address: &str,
     client_id: i32,
     args: &Args,
-    history: watch::Sender<web::History>,
+    history: watch::Sender<web::ConnectionHistory>,
     mut session: impl AsyncFnMut(&Client) -> Result<(), Box<dyn Error>>,
 ) -> ! {
     // Say since when the bot hasn't been connected to the gateway, or `None` while it is, and
     // restart the gateway if configured to when that goes on for too long.
     let (disconnected_since, disconnected_since_receiver) = watch::channel(Some(Instant::now()));
     if let Some(command) = &args.gateway_restart_command {
-        tokio::spawn(watch_gateway(
+        tokio::spawn(gateway_watchdog::run(
             command.clone(),
             args.gateway_restart_after,
             disconnected_since_receiver,
@@ -107,46 +107,6 @@ pub async fn run(
 
         time::sleep(RETRY_DELAY).await;
     }
-}
-
-// Restart IB Gateway with the given command whenever the bot goes `restart_after_minutes` without a
-// connection to it, logging each attempt and showing the latest on the status page.
-async fn watch_gateway(
-    command: String,
-    restart_after_minutes: u64,
-    disconnected_since: watch::Receiver<Option<Instant>>,
-    history: watch::Sender<web::History>,
-) {
-    let (command, history) = (&command, &history);
-    gateway_watchdog::run(
-        Duration::from_mins(restart_after_minutes),
-        disconnected_since,
-        move || async move {
-            // Run the command, and log how it went.
-            warn!(
-                "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \
-                `{command}`.",
-                count(
-                    usize::try_from(restart_after_minutes).unwrap_or(usize::MAX),
-                    "minute",
-                ),
-            );
-            let result = gateway_watchdog::run_restart_command(command).await;
-            match &result {
-                Ok(()) => info!("Restarted Interactive Brokers Gateway."),
-                Err(error) => error!("Unable to restart Interactive Brokers Gateway: {error}"),
-            }
-
-            // Show the attempt on the status page.
-            history.send_modify(|history| {
-                history.last_gateway_restart = Some(web::GatewayRestart {
-                    at: ZonedDateTime::now(),
-                    error: result.err(),
-                });
-            });
-        },
-    )
-    .await;
 }
 
 #[cfg(test)]
