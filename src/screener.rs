@@ -4,7 +4,7 @@ use futures::future::join_all;
 use ibapi::{
     Client,
     contracts::{Contract, TagValue},
-    market_data::realtime::Quote,
+    market_data::{MarketDataType, realtime::Quote},
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
 };
@@ -111,6 +111,12 @@ pub async fn run(address: &str, client_id: i32, criteria: &Criteria) -> Result<(
             connection::CONNECT_TIMEOUT.as_secs(),
         )
     })??;
+
+    // Fall back to the last recorded quotes while the market is closed. Live quotes still take
+    // precedence whenever they're available.
+    client
+        .switch_market_data_type(MarketDataType::Frozen)
+        .await?;
 
     // Screen the market and print both lists.
     let screen = screen(&client, criteria).await?;
