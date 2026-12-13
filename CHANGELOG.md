@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.70] - 2026-12-13
+
+### Changed
+
+- Reorganize the code without changing what it does. Buy and sell orders are placed by one function, the market session and liquidation window live in one module shared by every subcommand, the command-line value checks are shared across subcommands, and the model and its input preparation are separate from the training loop. Some error messages for invalid command-line values are worded slightly differently.
+
 ## [0.2.69] - 2026-12-13
 
 ### Changed
