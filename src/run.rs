@@ -138,9 +138,6 @@ struct RuntimeState {
     // that saves state can see it.
     dry_run: bool,
 
-    // When the connection this state belongs to was made
-    connected_at: ZonedDateTime,
-
     // The contract this connection quotes and trades
     trading_contract: Contract,
 }
@@ -152,7 +149,7 @@ struct StatusSource {
     state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
 
     // What happened to earlier connections and attempts to make them
-    history: watch::Receiver<connection::History>,
+    history: watch::Receiver<web::History>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -232,7 +229,7 @@ fn initial_volatile_state() -> VolatileState {
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
     let (state, state_receiver) = watch::channel(Weak::new());
-    let (history, history_receiver) = watch::channel(connection::History::default());
+    let (history, history_receiver) = watch::channel(web::History::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
@@ -265,9 +262,6 @@ async fn run_with_connection(
     args: &Args,
     state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
 ) -> Result<(), Box<dyn Error>> {
-    // Note when the connection was made, for the status page.
-    let connected_at = ZonedDateTime::now();
-
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
@@ -299,7 +293,6 @@ async fn run_with_connection(
         }),
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
-        connected_at,
         trading_contract: contract.clone(),
     }));
     state.send_replace(Arc::downgrade(&runtime_state));
@@ -332,23 +325,14 @@ impl web::ConnectionSource for StatusSource {
     async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the channels, releasing them before waiting for the state.
         let state = self.state.borrow().upgrade();
-        let connection::History {
-            disconnected_at,
-            last_error,
-            last_gateway_restart,
-        } = self.history.borrow().clone();
+        let history = self.history.borrow().clone();
 
         // Describe the connection if it's still alive.
         let current = match state {
             Some(state) => Some(connection_view(&*state.read().await)),
             None => None,
         };
-        web::ConnectionReport {
-            current,
-            disconnected_at,
-            last_error,
-            last_gateway_restart,
-        }
+        web::ConnectionReport { current, history }
     }
 }
 
@@ -411,7 +395,6 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         })
         .collect();
     web::Connection {
-        connected_at: state.connected_at.clone(),
         equity_with_loan_value: state.volatile.equity_with_loan_value,
         init_margin_req: state.volatile.init_margin_req,
         positions,
@@ -1341,7 +1324,7 @@ mod tests {
         update_account_metric, update_quote,
     };
     use crate::{
-        connection, state,
+        state,
         web::{self, ConnectionSource},
     };
     use clap::Parser;
@@ -1520,7 +1503,6 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            connected_at: ZonedDateTime::now(),
             trading_contract: Contract::stock("AAPL").build(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
@@ -1701,7 +1683,6 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            connected_at: ZonedDateTime::now(),
             trading_contract: Contract::stock("AAPL").build(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
@@ -1759,7 +1740,6 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            connected_at: "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap(),
             trading_contract,
         }
     }
@@ -1788,8 +1768,7 @@ mod tests {
             BTreeMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
         let connection = connection_view(&state);
 
-        // Confirm the connection time and the account metrics carry over.
-        assert_eq!(connection.connected_at, state.connected_at);
+        // Confirm the account metrics carry over.
         assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
         assert_eq!(connection.init_margin_req, Some(250.0_f64));
 
@@ -1900,16 +1879,16 @@ mod tests {
     async fn status_source_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
         let (state_sender, state_receiver) = watch::channel(Weak::new());
-        let (history, history_receiver) = watch::channel(connection::History::default());
+        let (history, history_receiver) = watch::channel(web::History::default());
         let status = StatusSource {
             state: state_receiver,
             history: history_receiver,
         };
         let report = status.connection().await;
         assert!(report.current.is_none());
-        assert!(report.disconnected_at.is_none());
-        assert!(report.last_error.is_none());
-        assert!(report.last_gateway_restart.is_none());
+        assert!(report.history.disconnected_at.is_none());
+        assert!(report.history.last_error.is_none());
+        assert!(report.history.last_gateway_restart.is_none());
 
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
@@ -1932,8 +1911,11 @@ mod tests {
         });
         let report = status.connection().await;
         assert!(report.current.is_none());
-        assert_eq!(report.disconnected_at, Some(disconnected_at.clone()));
-        let last_error = report.last_error.unwrap();
+        assert_eq!(
+            report.history.disconnected_at,
+            Some(disconnected_at.clone()),
+        );
+        let last_error = report.history.last_error.unwrap();
         assert_eq!(last_error.at, disconnected_at);
         assert_eq!(last_error.reason, "Connection reset");
 
@@ -1944,7 +1926,12 @@ mod tests {
                 error: Some("exit status: 1".to_string()),
             });
         });
-        let last_gateway_restart = status.connection().await.last_gateway_restart.unwrap();
+        let last_gateway_restart = status
+            .connection()
+            .await
+            .history
+            .last_gateway_restart
+            .unwrap();
         assert_eq!(last_gateway_restart.at, disconnected_at);
         assert_eq!(
             last_gateway_restart.error.as_deref(),

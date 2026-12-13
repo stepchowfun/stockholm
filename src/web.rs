@@ -78,7 +78,18 @@ pub struct ConnectionReport {
     // The current connection's details, or `None` while the bot isn't connected
     pub current: Option<Connection>,
 
-    // When the most recent connection ended, or `None` if none has
+    // What happened to the bot's connections and attempts to make them
+    pub history: History,
+}
+
+// This is what the status page can see of the bot's past and present connections to Interactive
+// Brokers.
+#[derive(Clone, Default)]
+pub struct History {
+    // When the most recent connection was made, if any has been
+    pub connected_at: Option<ZonedDateTime>,
+
+    // When the most recent connection ended, if any has
     pub disconnected_at: Option<ZonedDateTime>,
 
     // The most recent error that ended a connection or prevented one, if any
@@ -111,9 +122,6 @@ pub struct GatewayRestart {
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct Connection {
-    // When this connection was made
-    pub connected_at: ZonedDateTime,
-
     // The most recently reported account equity including loan value, if any
     pub equity_with_loan_value: Option<f64>,
 
@@ -331,35 +339,35 @@ fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
 
     // Say since when the bot has been connected, and when the previous connection ended, if there
     // was one. Without a connection, say since when it has not been connected.
-    match &report.current {
-        Some(connection) => {
+    let history = &report.history;
+    if report.current.is_some() {
+        if let Some(connected_at) = &history.connected_at {
             let _ = write!(
                 html,
                 "      <dt>Connected since</dt>\n      <dd>{}</dd>\n",
-                format_past_time(&connection.connected_at, now),
+                format_past_time(connected_at, now),
             );
-            if let Some(disconnected_at) = &report.disconnected_at {
-                let _ = write!(
-                    html,
-                    "      <dt>Previous connection ended</dt>\n      <dd>{}</dd>\n",
-                    format_past_time(disconnected_at, now),
-                );
-            }
         }
-        None => {
+        if let Some(disconnected_at) = &history.disconnected_at {
             let _ = write!(
                 html,
-                "      <dt>Connection</dt>\n      <dd>{}</dd>\n",
-                report.disconnected_at.as_ref().map_or_else(
-                    || "Not connected yet".to_string(),
-                    |since| format!("Not connected since {}", format_past_time(since, now)),
-                ),
+                "      <dt>Previous connection ended</dt>\n      <dd>{}</dd>\n",
+                format_past_time(disconnected_at, now),
             );
         }
+    } else {
+        let _ = write!(
+            html,
+            "      <dt>Connection</dt>\n      <dd>{}</dd>\n",
+            history.disconnected_at.as_ref().map_or_else(
+                || "Not connected yet".to_string(),
+                |since| format!("Not connected since {}", format_past_time(since, now)),
+            ),
+        );
     }
 
     // Say what went wrong most recently, escaping the error's text.
-    if let Some(failure) = &report.last_error {
+    if let Some(failure) = &history.last_error {
         let _ = write!(
             html,
             "      <dt>Last error</dt>\n      <dd>{}: {}</dd>\n",
@@ -369,7 +377,7 @@ fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
     }
 
     // Say when the gateway was last restarted and whether that worked, escaping any error's text.
-    if let Some(restart) = &report.last_gateway_restart {
+    if let Some(restart) = &history.last_gateway_restart {
         let _ = write!(
             html,
             "      <dt>Last gateway restart</dt>\n      <dd>{}: {}</dd>\n",
@@ -546,7 +554,7 @@ fn escape(text: &str) -> String {
 mod tests {
     use super::{
         Connection, ConnectionReport, ConnectionSource, ContractQuotes, Failure, GatewayRestart,
-        OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
+        History, OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -577,7 +585,6 @@ mod tests {
     // needs escaping.
     fn example_connection() -> Connection {
         Connection {
-            connected_at: time("2026-12-12T10:00:00-05:00[-05:00]"),
             equity_with_loan_value: Some(1234.5),
             init_margin_req: Some(67.891),
             positions: Some(vec![Position {
@@ -607,11 +614,14 @@ mod tests {
         }
     }
 
-    // Report a connection with no history of disconnects or errors.
+    // Report a connection made at 10:00 with no history of disconnects or errors.
     fn connected(connection: Connection) -> ConnectionReport {
         ConnectionReport {
             current: Some(connection),
-            ..never_connected()
+            history: History {
+                connected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
+                ..History::default()
+            },
         }
     }
 
@@ -619,9 +629,7 @@ mod tests {
     fn never_connected() -> ConnectionReport {
         ConnectionReport {
             current: None,
-            disconnected_at: None,
-            last_error: None,
-            last_gateway_restart: None,
+            history: History::default(),
         }
     }
 
@@ -780,12 +788,15 @@ mod tests {
             false,
             &ConnectionReport {
                 current: None,
-                disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
-                last_error: Some(Failure {
-                    at: time("2026-12-12T10:05:00-05:00[-05:00]"),
-                    reason: "Can't <connect>".to_string(),
-                }),
-                last_gateway_restart: None,
+                history: History {
+                    connected_at: Some(time("2026-12-12T09:45:00-05:00[-05:00]")),
+                    disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
+                    last_error: Some(Failure {
+                        at: time("2026-12-12T10:05:00-05:00[-05:00]"),
+                        reason: "Can't <connect>".to_string(),
+                    }),
+                    last_gateway_restart: None,
+                },
             },
             &time("2026-12-12T10:06:30-05:00[-05:00]"),
         );
@@ -805,14 +816,12 @@ mod tests {
     #[test]
     fn render_reconnected() {
         // Render the page for a connection made after an earlier one ended with an error.
-        let report = ConnectionReport {
-            disconnected_at: Some(time("2026-12-12T09:58:00-05:00[-05:00]")),
-            last_error: Some(Failure {
-                at: time("2026-12-12T09:58:00-05:00[-05:00]"),
-                reason: "Connection reset".to_string(),
-            }),
-            ..connected(example_connection())
-        };
+        let mut report = connected(example_connection());
+        report.history.disconnected_at = Some(time("2026-12-12T09:58:00-05:00[-05:00]"));
+        report.history.last_error = Some(Failure {
+            at: time("2026-12-12T09:58:00-05:00[-05:00]"),
+            reason: "Connection reset".to_string(),
+        });
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
             false,
@@ -821,7 +830,10 @@ mod tests {
         );
 
         // Confirm the page shows the connection, plus when the previous one ended and why.
-        assert!(html.contains("<dt>Connected since</dt>"));
+        assert!(html.contains(concat!(
+            "<dt>Connected since</dt>\n",
+            "      <dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>",
+        )));
         assert!(html.contains(concat!(
             "<dt>Previous connection ended</dt>\n",
             "      <dd>2026-12-12 09:58:00 -05:00 (2m ago)</dd>",
@@ -852,11 +864,14 @@ mod tests {
                 &time("2026-12-12T09:00:00-05:00[-05:00]"),
                 false,
                 &ConnectionReport {
-                    last_gateway_restart: Some(GatewayRestart {
-                        at: time("2026-12-12T09:30:00-05:00[-05:00]"),
-                        error: error.map(str::to_string),
-                    }),
-                    ..never_connected()
+                    current: None,
+                    history: History {
+                        last_gateway_restart: Some(GatewayRestart {
+                            at: time("2026-12-12T09:30:00-05:00[-05:00]"),
+                            error: error.map(str::to_string),
+                        }),
+                        ..History::default()
+                    },
                 },
                 &now,
             )
