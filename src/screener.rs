@@ -23,6 +23,10 @@ const LOSERS_SCAN_CODE: &str = "TOP_PERC_LOSE";
 const MIN_PRICE_FILTER: &str = "priceAbove";
 const MIN_AVERAGE_VOLUME_FILTER: &str = "avgVolumeAbove";
 
+// This scanner filter keeps only common stock, ruling out ETFs, ETNs, ADRs, REITs, and funds.
+const STOCK_TYPE_FILTER: &str = "stkTypes";
+const COMMON_STOCK: &str = "inc:CORP";
+
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
 
@@ -36,9 +40,9 @@ const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 
-// These criteria say how many movers to find in each direction and which stocks qualify.
+// These arguments say how many movers to find in each direction and which stocks qualify.
 #[derive(ClapArgs, Clone, Debug, PartialEq)]
-pub struct Criteria {
+pub struct Args {
     /// Number of gainers and of losers to list, at most 50 each.
     #[arg(
         long,
@@ -57,7 +61,7 @@ pub struct Criteria {
 }
 
 // Supply the command-line defaults to callers that don't parse arguments, such as the trading bot.
-impl Default for Criteria {
+impl Default for Args {
     fn default() -> Self {
         Self {
             count: DEFAULT_COUNT,
@@ -98,7 +102,7 @@ impl Mover {
 }
 
 // Connect to IB Gateway, screen the market once, and print the movers.
-pub async fn run(address: &str, client_id: i32, criteria: &Criteria) -> Result<(), Box<dyn Error>> {
+pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Connect once, since a screen is a one-off request rather than a long-running session.
     let client = time::timeout(
         connection::CONNECT_TIMEOUT,
@@ -119,7 +123,7 @@ pub async fn run(address: &str, client_id: i32, criteria: &Criteria) -> Result<(
         .await?;
 
     // Screen the market and print both lists.
-    let screen = screen(&client, criteria).await?;
+    let screen = screen(&client, args).await?;
     print!(
         "{}\n{}",
         format_movers("Biggest gainers since the previous close:", &screen.gainers),
@@ -129,13 +133,13 @@ pub async fn run(address: &str, client_id: i32, criteria: &Criteria) -> Result<(
     Ok(())
 }
 
-// Find the stocks that rose and fell the most since the previous close among those that meet the
-// criteria, along with a snapshot of each one's market data.
-pub async fn screen(client: &Client, criteria: &Criteria) -> Result<Screen, Box<dyn Error>> {
+// Find the stocks that rose and fell the most since the previous close among those that qualify
+// under the arguments, along with a snapshot of each one's market data.
+pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error>> {
     // Run both scans at once.
     let (gainers, losers) = tokio::try_join!(
-        scan(client, GAINERS_SCAN_CODE, criteria),
-        scan(client, LOSERS_SCAN_CODE, criteria),
+        scan(client, GAINERS_SCAN_CODE, args),
+        scan(client, LOSERS_SCAN_CODE, args),
     )?;
 
     // Snapshot every mover's market data at once.
@@ -149,11 +153,11 @@ pub async fn screen(client: &Client, criteria: &Criteria) -> Result<Screen, Box<
 async fn scan(
     client: &Client,
     scan_code: &str,
-    criteria: &Criteria,
+    args: &Args,
 ) -> Result<Vec<Contract>, Box<dyn Error>> {
     // Take the first batch of results. Dropping the subscription afterward cancels the scan.
     let mut results = client
-        .scanner_subscription(&scanner_subscription(scan_code, criteria))
+        .scanner_subscription(&scanner_subscription(scan_code, args))
         .await?;
     let mut rows = time::timeout(SCAN_TIMEOUT, first_batch(&mut results, scan_code))
         .await
@@ -176,19 +180,23 @@ async fn scan(
         .collect())
 }
 
-// Describe a scan of US stocks on major exchanges that meet the criteria.
-fn scanner_subscription(scan_code: &str, criteria: &Criteria) -> ScannerSubscription {
+// Describe a scan of US common stocks on major exchanges that qualify under the arguments.
+fn scanner_subscription(scan_code: &str, args: &Args) -> ScannerSubscription {
     let mut subscription = ScannerSubscription::new(STOCK_INSTRUMENT, scan_code);
     subscription.location_code = Some(MAJOR_US_EXCHANGES.to_owned());
-    subscription.number_of_rows = Some(criteria.count);
+    subscription.number_of_rows = Some(args.count);
     subscription.filter_options = vec![
         TagValue {
             tag: MIN_PRICE_FILTER.to_owned(),
-            value: criteria.min_price.to_string(),
+            value: args.min_price.to_string(),
         },
         TagValue {
             tag: MIN_AVERAGE_VOLUME_FILTER.to_owned(),
-            value: criteria.min_average_volume.to_string(),
+            value: args.min_average_volume.to_string(),
+        },
+        TagValue {
+            tag: STOCK_TYPE_FILTER.to_owned(),
+            value: COMMON_STOCK.to_owned(),
         },
     ];
     subscription
@@ -296,18 +304,18 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Criteria, Mover, change_percent, format_movers, scanner_subscription};
+    use super::{Args, Mover, change_percent, format_movers, scanner_subscription};
     use clap::Parser;
     use ibapi::{
         contracts::{Contract, TagValue},
         market_data::realtime::Quote,
     };
 
-    // This parser exposes the screening criteria for focused tests.
+    // This parser exposes the screener arguments for focused tests.
     #[derive(Parser)]
     struct TestCli {
         #[command(flatten)]
-        criteria: Criteria,
+        args: Args,
     }
 
     // Build a mover with the given market data, leaving the rest of its quote unknown.
@@ -323,18 +331,18 @@ mod tests {
     }
 
     #[test]
-    fn default_criteria() {
+    fn default_args() {
         // Confirm the command line and the bot get the same defaults.
         let cli = TestCli::try_parse_from(["screen"]).unwrap();
 
-        assert_eq!(cli.criteria, Criteria::default());
-        assert_eq!(cli.criteria.count, 5);
-        assert!((cli.criteria.min_price - 10.0_f64).abs() < f64::EPSILON);
-        assert_eq!(cli.criteria.min_average_volume, 1_000_000);
+        assert_eq!(cli.args, Args::default());
+        assert_eq!(cli.args.count, 5);
+        assert!((cli.args.min_price - 10.0_f64).abs() < f64::EPSILON);
+        assert_eq!(cli.args.min_average_volume, 1_000_000);
     }
 
     #[test]
-    fn validate_criteria() {
+    fn validate_args() {
         // Confirm the count must fit in one scan and the price can't be negative.
         let cli = TestCli::try_parse_from([
             "screen",
@@ -347,7 +355,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(cli.criteria.count, 50);
+        assert_eq!(cli.args.count, 50);
         assert!(TestCli::try_parse_from(["screen", "--count", "0"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--count", "51"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-price", "-1"]).is_err());
@@ -355,11 +363,12 @@ mod tests {
     }
 
     #[test]
-    fn scan_major_us_exchanges_with_filters() {
-        // Confirm the scan covers major US exchanges and applies the criteria as filters.
+    fn scan_common_stock_on_major_us_exchanges_with_filters() {
+        // Confirm the scan covers common stock on major US exchanges and applies the arguments as
+        // filters.
         let subscription = scanner_subscription(
             "TOP_PERC_GAIN",
-            &Criteria {
+            &Args {
                 count: 7,
                 min_price: 12.5_f64,
                 min_average_volume: 2_000_000,
@@ -380,6 +389,10 @@ mod tests {
                 TagValue {
                     tag: "avgVolumeAbove".to_owned(),
                     value: "2000000".to_owned(),
+                },
+                TagValue {
+                    tag: "stkTypes".to_owned(),
+                    value: "inc:CORP".to_owned(),
                 },
             ],
         );

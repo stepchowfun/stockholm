@@ -96,8 +96,8 @@ enum Subcommand {
     #[command(about = "Run inference with a trained neural network")]
     Infer(infer::Args),
 
-    #[command(about = "Screen US stocks for the biggest movers since the previous close")]
-    Screen(screener::Criteria),
+    #[command(about = "Screen US common stocks for the biggest movers since the previous close")]
+    Screen(screener::Args),
 
     #[command(about = "Train a neural network on historical stock data")]
     Train(train::Args),
@@ -117,9 +117,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Subcommand::Backtest(args)) => backtest::run(&args),
         Some(Subcommand::Run(args)) => run::run(&cli.address, cli.client_id, &args).await,
         Some(Subcommand::Infer(args)) => infer::run(&args),
-        Some(Subcommand::Screen(criteria)) => {
-            screener::run(&cli.address, cli.client_id, &criteria).await
-        }
+        Some(Subcommand::Screen(args)) => screener::run(&cli.address, cli.client_id, &args).await,
         Some(Subcommand::Train(args)) => train::run(&args),
         None => run::run(&cli.address, cli.client_id, &run::Args::default()).await,
     }
