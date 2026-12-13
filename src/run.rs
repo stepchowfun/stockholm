@@ -1,4 +1,4 @@
-use crate::{DEFAULT_SYMBOL, eastern_time::eastern_time, state, web};
+use crate::{DEFAULT_SYMBOL, eastern_time::eastern_time, gateway_watchdog, state, web};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -18,18 +18,23 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use tokio::sync::{RwLock, watch};
+use tokio::{
+    sync::{RwLock, watch},
+    time::Instant,
+};
 use uuid::Uuid;
 
 // These constants configure trading defaults, routing, and failure recovery.
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+const CONNECT_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_mins(1);
 const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
 const DEFAULT_BUYING_POWER_BUFFER: f64 = 20.0_f64;
 const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
 const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
 const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
+const DEFAULT_GATEWAY_RESTART_AFTER_MINUTES: u64 = 30;
 const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
 const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
 const LIQUIDATION_SELL_ORDER_TTL: SignedDuration = SignedDuration::from_mins(1);
@@ -76,6 +81,20 @@ pub struct Args {
     /// Address on which to serve the status page.
     #[arg(long, default_value = DEFAULT_WEB_ADDRESS)]
     web_address: String,
+
+    /// Shell command that restarts IB Gateway (e.g., `systemctl restart ib-gateway`), run whenever
+    /// the bot hasn't been connected to it for --gateway-restart-after minutes.
+    #[arg(long)]
+    gateway_restart_command: Option<String>,
+
+    /// Minutes without a connection to IB Gateway before running --gateway-restart-command, and
+    /// between runs while the bot remains disconnected.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_GATEWAY_RESTART_AFTER_MINUTES,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    gateway_restart_after: u64,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -152,6 +171,9 @@ struct ConnectionSlot {
 
     // The most recent error that ended a connection or prevented one, if any
     last_error: Option<web::Failure>,
+
+    // The most recent attempt to restart IB Gateway, if any
+    last_gateway_restart: Option<web::GatewayRestart>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -201,6 +223,8 @@ impl Default for Args {
             initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
             dry_run: false,
             web_address: DEFAULT_WEB_ADDRESS.to_string(),
+            gateway_restart_command: None,
+            gateway_restart_after: DEFAULT_GATEWAY_RESTART_AFTER_MINUTES,
         }
     }
 }
@@ -242,22 +266,42 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         info!("Dry run: orders and cancellations will be logged but not sent.");
     }
 
+    // Say since when the bot hasn't been connected to the gateway, or `None` while it is, and
+    // restart the gateway if configured to when that goes on for too long.
+    let (disconnected_since, disconnected_since_receiver) = watch::channel(Some(Instant::now()));
+    if let Some(command) = &args.gateway_restart_command {
+        tokio::spawn(watch_gateway(
+            command.clone(),
+            args.gateway_restart_after,
+            disconnected_since_receiver,
+            connection_slot.clone(),
+        ));
+    }
+
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
         // Connect to the configured TWS or IB Gateway instance for this attempt, and run until the
-        // connection ends, recording when it did for the status page.
+        // connection ends, recording when it did for the status page and the gateway watchdog.
         let iteration_started_at = ZonedDateTime::now();
-        let error = match Client::connect(address, client_id).await {
-            Ok(client) => {
+        let error = match tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(address, client_id))
+            .await
+        {
+            Ok(Ok(client)) => {
+                disconnected_since.send_replace(None);
                 let result =
                     run_with_connection(&client, args, iteration_started_at, &connection_slot)
                         .await;
+                disconnected_since.send_replace(Some(Instant::now()));
                 connection_slot
                     .send_modify(|slot| slot.disconnected_at = Some(ZonedDateTime::now()));
                 result.err().map(|error| error.to_string())
             }
-            Err(error) => Some(format!(
+            Ok(Err(error)) => Some(format!(
                 "Connection to Interactive Brokers Gateway failed: {error}",
+            )),
+            Err(_) => Some(format!(
+                "Connection to Interactive Brokers Gateway timed out after {} seconds",
+                CONNECT_TIMEOUT.as_secs(),
             )),
         };
 
@@ -274,6 +318,42 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
         tokio::time::sleep(RETRY_DELAY).await;
     }
+}
+
+// Restart IB Gateway with the given command whenever the bot goes `restart_after_minutes` without a
+// connection to it, logging each attempt and showing the latest on the status page.
+async fn watch_gateway(
+    command: String,
+    restart_after_minutes: u64,
+    disconnected_since: watch::Receiver<Option<Instant>>,
+    connection_slot: watch::Sender<ConnectionSlot>,
+) {
+    let (command, connection_slot) = (&command, &connection_slot);
+    gateway_watchdog::run(
+        tokio::time::Duration::from_mins(restart_after_minutes),
+        disconnected_since,
+        move || async move {
+            // Run the command, and log how it went.
+            warn!(
+                "Not connected to Interactive Brokers Gateway for at least {restart_after_minutes} \
+                minutes. Restarting it with `{command}`.",
+            );
+            let result = gateway_watchdog::run_restart_command(command).await;
+            match &result {
+                Ok(()) => info!("Restarted Interactive Brokers Gateway."),
+                Err(error) => error!("Unable to restart Interactive Brokers Gateway: {error}"),
+            }
+
+            // Show the attempt on the status page.
+            connection_slot.send_modify(|slot| {
+                slot.last_gateway_restart = Some(web::GatewayRestart {
+                    at: ZonedDateTime::now(),
+                    error: result.err(),
+                });
+            });
+        },
+    )
+    .await;
 }
 
 // Run the control and streaming futures together on one connection.
@@ -346,12 +426,13 @@ async fn run_with_connection(
 impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
     async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
-        let (state, disconnected_at, last_error) = {
+        let (state, disconnected_at, last_error, last_gateway_restart) = {
             let slot = self.borrow();
             (
                 slot.state.upgrade(),
                 slot.disconnected_at.clone(),
                 slot.last_error.clone(),
+                slot.last_gateway_restart.clone(),
             )
         };
 
@@ -364,6 +445,7 @@ impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
             current,
             disconnected_at,
             last_error,
+            last_gateway_restart,
         }
     }
 }
@@ -1465,6 +1547,8 @@ mod tests {
         assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.dry_run);
         assert_eq!(cli.args.web_address, "127.0.0.1:8000");
+        assert!(cli.args.gateway_restart_command.is_none());
+        assert_eq!(cli.args.gateway_restart_after, 30);
     }
 
     #[test]
@@ -1473,6 +1557,27 @@ mod tests {
         let cli = TestCli::try_parse_from(["run", "--dry-run"]).unwrap();
 
         assert!(cli.args.dry_run);
+    }
+
+    #[test]
+    fn gateway_restart_flags() {
+        // Confirm the run command accepts a restart command and interval, but not a zero interval.
+        let cli = TestCli::try_parse_from([
+            "run",
+            "--gateway-restart-command",
+            "systemctl restart ib-gateway",
+            "--gateway-restart-after",
+            "45",
+        ])
+        .unwrap();
+        let zero = TestCli::try_parse_from(["run", "--gateway-restart-after", "0"]);
+
+        assert_eq!(
+            cli.args.gateway_restart_command.as_deref(),
+            Some("systemctl restart ib-gateway"),
+        );
+        assert_eq!(cli.args.gateway_restart_after, 45);
+        assert!(zero.is_err());
     }
 
     #[test]
@@ -1994,6 +2099,7 @@ mod tests {
         assert!(report.current.is_none());
         assert!(report.disconnected_at.is_none());
         assert!(report.last_error.is_none());
+        assert!(report.last_gateway_restart.is_none());
 
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
@@ -2020,5 +2126,19 @@ mod tests {
         let last_error = report.last_error.unwrap();
         assert_eq!(last_error.at, disconnected_at);
         assert_eq!(last_error.reason, "Connection reset");
+
+        // Record a failed gateway restart, and confirm the page sees it.
+        connection_slot.send_modify(|slot| {
+            slot.last_gateway_restart = Some(web::GatewayRestart {
+                at: disconnected_at.clone(),
+                error: Some("exit status: 1".to_string()),
+            });
+        });
+        let last_gateway_restart = status.connection().await.last_gateway_restart.unwrap();
+        assert_eq!(last_gateway_restart.at, disconnected_at);
+        assert_eq!(
+            last_gateway_restart.error.as_deref(),
+            Some("exit status: 1"),
+        );
     }
 }

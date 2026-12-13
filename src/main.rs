@@ -1,5 +1,6 @@
 mod backtest;
 mod eastern_time;
+mod gateway_watchdog;
 mod infer;
 mod market_data;
 mod run;

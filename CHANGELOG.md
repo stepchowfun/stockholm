@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.68] - 2026-12-13
+
+### Added
+
+- Add `--gateway-restart-command` and `--gateway-restart-after` to the `run` subcommand. When the bot hasn't been connected to IB Gateway for that many minutes (30 by default), it runs the command to restart the gateway, e.g., after the gateway got stuck logged out because two-factor authentication prompts went unanswered. Each later restart waits another full interval. The status page shows the last restart and whether it succeeded, and the sample service definitions now pass a command that restarts the gateway's service.
+
+### Changed
+
+- Give up on a connection attempt to IB Gateway after one minute.
+
 ## [0.2.67] - 2026-12-13
 
 ### Changed
