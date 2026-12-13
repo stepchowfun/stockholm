@@ -339,7 +339,10 @@ async fn watch_gateway(
             warn!(
                 "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \
                 `{command}`.",
-                count(restart_after_minutes, "minute"),
+                count(
+                    usize::try_from(restart_after_minutes).unwrap_or(usize::MAX),
+                    "minute",
+                ),
             );
             let result = gateway_watchdog::run_restart_command(command).await;
             match &result {
