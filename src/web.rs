@@ -75,113 +75,113 @@ const STYLE: &str = "\
 // This report describes the bot's connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct ConnectionReport {
-    // The current connection's details, or `None` while the bot isn't connected.
+    // The current connection's details, or `None` while the bot isn't connected
     pub current: Option<Connection>,
 
-    // When the most recent connection ended, or `None` if none has.
+    // When the most recent connection ended, or `None` if none has
     pub disconnected_at: Option<ZonedDateTime>,
 
-    // The most recent error that ended a connection or prevented one, if any.
+    // The most recent error that ended a connection or prevented one, if any
     pub last_error: Option<Failure>,
 }
 
 // This error ended a connection or prevented one.
 #[derive(Clone)]
 pub struct Failure {
-    // When the error happened.
+    // When the error happened
     pub at: ZonedDateTime,
 
-    // What went wrong.
+    // What went wrong
     pub reason: String,
 }
 
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct Connection {
-    // When the run loop iteration that made this connection started.
+    // When the run loop iteration that made this connection started
     pub iteration_started_at: ZonedDateTime,
 
-    // The most recently reported account equity including loan value, if any.
+    // The most recently reported account equity including loan value, if any
     pub equity_with_loan_value: Option<f64>,
 
-    // The most recently reported initial margin requirement, if any.
+    // The most recently reported initial margin requirement, if any
     pub init_margin_req: Option<f64>,
 
     // The account's positions, sorted by contract ID, or `None` until the initial snapshot
-    // completes.
+    // completes
     pub positions: Option<Vec<Position>>,
 
-    // The most recent valid bid and ask for each quoted contract, sorted by contract ID.
+    // The most recent valid bid and ask for each quoted contract, sorted by contract ID
     pub quotes: Vec<ContractQuotes>,
 
-    // The bot's open orders, sorted by order ID.
+    // The bot's open orders, sorted by order ID
     pub open_orders: Vec<OpenOrder>,
 }
 
 // This position is the number of shares the account holds in one contract.
 #[derive(Clone)]
 pub struct Position {
-    // The contract's identifier.
+    // The contract's identifier
     pub contract_id: i32,
 
-    // The contract's symbol.
+    // The contract's symbol
     pub symbol: String,
 
-    // The number of shares held.
+    // The number of shares held
     pub shares: f64,
 }
 
 // These quotes are the most recent valid bid and ask for one contract.
 #[derive(Clone)]
 pub struct ContractQuotes {
-    // The contract's identifier.
+    // The contract's identifier
     pub contract_id: i32,
 
-    // The contract's symbol.
+    // The contract's symbol
     pub symbol: String,
 
-    // The most recent valid bid, if any.
+    // The most recent valid bid, if any
     pub bid: Option<Quote>,
 
-    // The most recent valid ask, if any.
+    // The most recent valid ask, if any
     pub ask: Option<Quote>,
 }
 
 // This price is one side of a quote, paired with its source timestamp.
 #[derive(Clone)]
 pub struct Quote {
-    // The quoted price.
+    // The quoted price
     pub price: f64,
 
-    // The source timestamp of the quote.
+    // The source timestamp of the quote
     pub timestamp: Timestamp,
 }
 
 // These details describe one open order.
 #[derive(Clone)]
 pub struct OpenOrder {
-    // The connection-specific order identifier.
+    // The connection-specific order identifier
     pub order_id: i32,
 
-    // The permanent order identifier, once assigned by Interactive Brokers.
+    // The permanent order identifier, once assigned by Interactive Brokers
     pub perm_id: Option<i64>,
 
-    // Whether the order buys or sells shares.
+    // Whether the order buys or sells shares
     pub side: String,
 
-    // The symbol of the traded contract.
+    // The symbol of the traded contract
     pub symbol: String,
 
-    // The order's limit price.
+    // The order's limit price
     pub price: f64,
 
-    // The number of shares filled so far.
+    // The number of shares filled so far
     pub filled_shares: f64,
 
-    // The number of shares still awaiting execution.
+    // The number of shares still awaiting execution
     pub remaining_shares: f64,
 
-    // The stable Stockholm-generated reference attached to the order.
+    // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
 }
 
@@ -192,10 +192,10 @@ pub trait ConnectionSource: Send + Sync + 'static {
 
 // This information is shared by every status page request.
 struct Status<S> {
-    // When the process started.
+    // When the process started
     started_at: ZonedDateTime,
 
-    // Where to get the report on the connection.
+    // Where to get the report on the connection
     source: S,
 }
 

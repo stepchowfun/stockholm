@@ -121,10 +121,10 @@ struct Quote {
 
 // This holding is the account's position in one contract.
 struct Holding {
-    // The contract held.
+    // The contract held
     contract: Contract,
 
-    // The number of shares held.
+    // The number of shares held
     shares: f64,
 }
 
@@ -141,24 +141,24 @@ struct RuntimeState {
     // saves state can see it.
     dry_run: bool,
 
-    // When the run loop iteration that created this state started.
+    // When the run loop iteration that created this state started
     iteration_started_at: ZonedDateTime,
 
-    // The contract this connection quotes and trades.
+    // The contract this connection quotes and trades
     trading_contract: Contract,
 }
 
 // This is what the status page can see of the bot's connection to Interactive Brokers.
 #[derive(Default)]
 struct ConnectionSlot {
-    // The current connection's state. It's only a weak reference, so the state stops being
-    // readable as soon as its connection ends.
+    // This weak reference to the current connection's state stops being readable as soon as its
+    // connection ends.
     state: Weak<RwLock<RuntimeState>>,
 
-    // When the most recent connection ended, if any has.
+    // When the most recent connection ended, if any has
     disconnected_at: Option<ZonedDateTime>,
 
-    // The most recent error that ended a connection or prevented one, if any.
+    // The most recent error that ended a connection or prevented one, if any
     last_error: Option<web::Failure>,
 }
 
