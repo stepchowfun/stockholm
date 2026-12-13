@@ -83,6 +83,37 @@ pub struct Args {
     connection: connection::Args,
 }
 
+// Supply the same defaults when the run subcommand is omitted.
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            symbol: DEFAULT_SYMBOL.to_string(),
+            buying_power_buffer: DEFAULT_BUYING_POWER_BUFFER,
+            initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
+            dry_run: false,
+            web_address: DEFAULT_WEB_ADDRESS.to_string(),
+            connection: connection::Args::default(),
+        }
+    }
+}
+
+// This runtime state keeps durable and connection-local data behind one lock.
+pub struct RuntimeState {
+    // The state serialized to disk and retained across connections
+    pub persistent: state::State,
+
+    // The state rebuilt from Interactive Brokers for each connection
+    pub volatile: VolatileState,
+
+    // This says whether orders and cancellations are only logged and state changes stay in memory.
+    // It's a setting fixed for the whole run rather than state; it lives here so every function
+    // that saves state can see it.
+    pub dry_run: bool,
+
+    // The contract this connection quotes and trades
+    pub trading_contract: Contract,
+}
+
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
 // ordered by ID, which the status log and status page rely on to list entries in a stable order.
 pub struct VolatileState {
@@ -104,42 +135,6 @@ pub struct VolatileState {
 
     // The most recent valid ask for each contract, keyed by contract ID
     pub asks: BTreeMap<i32, Quote>,
-}
-
-// This price is one side of a quote, paired with its source timestamp.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Quote {
-    // The quoted price
-    pub price: f64,
-
-    // The source timestamp of the quote
-    pub timestamp: Timestamp,
-}
-
-// This holding is the account's position in one contract.
-pub struct Holding {
-    // The contract held
-    pub contract: Contract,
-
-    // The number of shares held
-    pub shares: f64,
-}
-
-// This runtime state keeps durable and connection-local data behind one lock.
-pub struct RuntimeState {
-    // The state serialized to disk and retained across connections
-    pub persistent: state::State,
-
-    // The state rebuilt from Interactive Brokers for each connection
-    pub volatile: VolatileState,
-
-    // This says whether orders and cancellations are only logged and state changes stay in memory.
-    // It's a setting fixed for the whole run rather than state; it lives here so every function
-    // that saves state can see it.
-    pub dry_run: bool,
-
-    // The contract this connection quotes and trades
-    pub trading_contract: Contract,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -180,18 +175,23 @@ impl Display for Side {
     }
 }
 
-// Supply the same defaults when the run subcommand is omitted.
-impl Default for Args {
-    fn default() -> Self {
-        Self {
-            symbol: DEFAULT_SYMBOL.to_string(),
-            buying_power_buffer: DEFAULT_BUYING_POWER_BUFFER,
-            initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
-            dry_run: false,
-            web_address: DEFAULT_WEB_ADDRESS.to_string(),
-            connection: connection::Args::default(),
-        }
-    }
+// This holding is the account's position in one contract.
+pub struct Holding {
+    // The contract held
+    pub contract: Contract,
+
+    // The number of shares held
+    pub shares: f64,
+}
+
+// This price is one side of a quote, paired with its source timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quote {
+    // The quoted price
+    pub price: f64,
+
+    // The source timestamp of the quote
+    pub timestamp: Timestamp,
 }
 
 // Save the persistent state, except in a dry run, which must not disturb a live instance's file.
