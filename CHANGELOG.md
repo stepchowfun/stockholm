@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.66] - 2026-12-13
+
+### Added
+
+- Show the version and whether the bot is in dry-run mode on the status page, along with the spread of each two-sided quote and, for each open order, when it was created and when the bot last tried to cancel it.
+
+### Changed
+
+- Remove the contract ID column from the status page's positions and quotes tables, and drop the trailing period from the "None" shown for empty tables.
+
 ## [0.2.65] - 2026-12-12
 
 ### Added
