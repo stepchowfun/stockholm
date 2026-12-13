@@ -111,8 +111,8 @@ pub struct GatewayRestart {
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct Connection {
-    // When the run loop iteration that made this connection started
-    pub iteration_started_at: ZonedDateTime,
+    // When this connection was made
+    pub connected_at: ZonedDateTime,
 
     // The most recently reported account equity including loan value, if any
     pub equity_with_loan_value: Option<f64>,
@@ -329,14 +329,14 @@ fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = String::new();
 
-    // Say when the current connection's run loop iteration started, and when the previous
-    // connection ended, if there was one. Without a connection, say since when.
+    // Say since when the bot has been connected, and when the previous connection ended, if there
+    // was one. Without a connection, say since when it has not been connected.
     match &report.current {
         Some(connection) => {
             let _ = write!(
                 html,
-                "      <dt>Current run loop iteration started</dt>\n      <dd>{}</dd>\n",
-                format_past_time(&connection.iteration_started_at, now),
+                "      <dt>Connected since</dt>\n      <dd>{}</dd>\n",
+                format_past_time(&connection.connected_at, now),
             );
             if let Some(disconnected_at) = &report.disconnected_at {
                 let _ = write!(
@@ -577,7 +577,7 @@ mod tests {
     // needs escaping.
     fn example_connection() -> Connection {
         Connection {
-            iteration_started_at: time("2026-12-12T10:00:00-05:00[-05:00]"),
+            connected_at: time("2026-12-12T10:00:00-05:00[-05:00]"),
             equity_with_loan_value: Some(1234.5),
             init_margin_req: Some(67.891),
             positions: Some(vec![Position {
@@ -798,7 +798,7 @@ mod tests {
         assert!(html.contains(
             "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
         ));
-        assert!(!html.contains("Current run loop iteration started"));
+        assert!(!html.contains("<dt>Connected since</dt>"));
         assert!(!html.contains("<h2>"));
     }
 
@@ -821,7 +821,7 @@ mod tests {
         );
 
         // Confirm the page shows the connection, plus when the previous one ended and why.
-        assert!(html.contains("<dt>Current run loop iteration started</dt>"));
+        assert!(html.contains("<dt>Connected since</dt>"));
         assert!(html.contains(concat!(
             "<dt>Previous connection ended</dt>\n",
             "      <dd>2026-12-12 09:58:00 -05:00 (2m ago)</dd>",

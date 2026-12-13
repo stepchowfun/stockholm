@@ -59,14 +59,14 @@ pub struct History {
 }
 
 // Connect to the configured TWS or IB Gateway instance and run `session` on each connection, and
-// try again after a delay whenever the connection fails or the session ends. The session gets the
-// time its attempt started. Record what happens in `history` for the status page.
+// try again after a delay whenever the connection fails or the session ends. Record what happens in
+// `history` for the status page.
 pub async fn run(
     address: &str,
     client_id: i32,
     args: &Args,
     history: watch::Sender<History>,
-    mut session: impl AsyncFnMut(&Client, ZonedDateTime) -> Result<(), Box<dyn Error>>,
+    mut session: impl AsyncFnMut(&Client) -> Result<(), Box<dyn Error>>,
 ) -> ! {
     // Say since when the bot hasn't been connected to the gateway, or `None` while it is, and
     // restart the gateway if configured to when that goes on for too long.
@@ -84,12 +84,11 @@ pub async fn run(
     loop {
         // Connect for this attempt, and run the session until the connection ends, recording when
         // it did for the status page and the gateway watchdog.
-        let iteration_started_at = ZonedDateTime::now();
         let error = match time::timeout(CONNECT_TIMEOUT, Client::connect(address, client_id)).await
         {
             Ok(Ok(client)) => {
                 disconnected_since.send_replace(None);
-                let result = session(&client, iteration_started_at).await;
+                let result = session(&client).await;
                 disconnected_since.send_replace(Some(Instant::now()));
                 history.send_modify(|history| {
                     history.disconnected_at = Some(ZonedDateTime::now());

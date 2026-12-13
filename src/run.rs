@@ -138,8 +138,8 @@ struct RuntimeState {
     // that saves state can see it.
     dry_run: bool,
 
-    // When the run loop iteration that created this state started
-    iteration_started_at: ZonedDateTime,
+    // When the connection this state belongs to was made
+    connected_at: ZonedDateTime,
 
     // The contract this connection quotes and trades
     trading_contract: Contract,
@@ -254,9 +254,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         client_id,
         &args.connection,
         history,
-        async |client, iteration_started_at| {
-            run_with_connection(client, args, iteration_started_at, &state).await
-        },
+        async |client| run_with_connection(client, args, &state).await,
     )
     .await
 }
@@ -265,9 +263,11 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 async fn run_with_connection(
     client: &Client,
     args: &Args,
-    iteration_started_at: ZonedDateTime,
     state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
 ) -> Result<(), Box<dyn Error>> {
+    // Note when the connection was made, for the status page.
+    let connected_at = ZonedDateTime::now();
+
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
@@ -299,7 +299,7 @@ async fn run_with_connection(
         }),
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
-        iteration_started_at,
+        connected_at,
         trading_contract: contract.clone(),
     }));
     state.send_replace(Arc::downgrade(&runtime_state));
@@ -411,7 +411,7 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         })
         .collect();
     web::Connection {
-        iteration_started_at: state.iteration_started_at.clone(),
+        connected_at: state.connected_at.clone(),
         equity_with_loan_value: state.volatile.equity_with_loan_value,
         init_margin_req: state.volatile.init_margin_req,
         positions,
@@ -1520,7 +1520,7 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            iteration_started_at: ZonedDateTime::now(),
+            connected_at: ZonedDateTime::now(),
             trading_contract: Contract::stock("AAPL").build(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
@@ -1701,7 +1701,7 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            iteration_started_at: ZonedDateTime::now(),
+            connected_at: ZonedDateTime::now(),
             trading_contract: Contract::stock("AAPL").build(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
@@ -1759,7 +1759,7 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            iteration_started_at: "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap(),
+            connected_at: "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap(),
             trading_contract,
         }
     }
@@ -1788,8 +1788,8 @@ mod tests {
             BTreeMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
         let connection = connection_view(&state);
 
-        // Confirm the iteration's start time and the account metrics carry over.
-        assert_eq!(connection.iteration_started_at, state.iteration_started_at);
+        // Confirm the connection time and the account metrics carry over.
+        assert_eq!(connection.connected_at, state.connected_at);
         assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
         assert_eq!(connection.init_margin_req, Some(250.0_f64));
 
