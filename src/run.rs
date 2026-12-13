@@ -1,5 +1,5 @@
 use crate::{
-    DEFAULT_SYMBOL, connection,
+    DEFAULT_SYMBOL, SMART_EXCHANGE, connection,
     market_hours::is_liquidating,
     state,
     value_parsers::{parse_percent, parse_positive_percent},
@@ -41,7 +41,6 @@ const LIQUIDATION_SELL_ORDER_TTL: SignedDuration = SignedDuration::from_mins(1);
 const QUOTE_MAX_AGE: SignedDuration = SignedDuration::from_secs(30);
 const CANCEL_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
-const SMART_EXCHANGE: &str = "SMART";
 
 // Orders that include the EARLY session need this server version, matching ibapi's
 // `server_versions::EARLY_SESSION`.

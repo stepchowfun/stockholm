@@ -10,8 +10,8 @@ use tokio::{
 };
 
 // These constants pace connection attempts and restarts of IB Gateway.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_mins(1);
 const RETRY_DELAY: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_mins(1);
 const DEFAULT_GATEWAY_RESTART_AFTER_MINUTES: u64 = 30;
 
 // These arguments configure how the bot recovers when it can't connect to IB Gateway. They're

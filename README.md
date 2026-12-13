@@ -21,6 +21,7 @@ Commands:
   backtest  Backtest a trading strategy
   run       Run the trading bot (default)
   infer     Run inference with a trained neural network
+  screen    Screen US common stocks for the biggest movers since the previous close
   train     Train a neural network on historical stock data
   help      Print this message or the help of the given subcommand(s)
 
@@ -77,6 +78,12 @@ IB Gateway can get stuck logged out, e.g., after too many two-factor authenticat
 
 ```sh
 stockholm run --symbol AAPL --dry-run
+```
+
+Use the `screen` subcommand to list the US common stocks on major exchanges, excluding ETFs, ADRs, and other funds and securities, that rose and fell the most since the previous close, using Interactive Brokers' market scanner. By default it lists five of each, among stocks priced at $10 or more with an average daily volume of at least 1,000,000 shares, so they're liquid. Use `--count`, `--min-price`, and `--min-average-volume` to change those. For each stock, it shows the last price, the previous close, the change, and today's volume, or the last recorded ones while the market is closed. If the trading bot is connected to the same gateway, give the screener a different `--client-id`.
+
+```sh
+stockholm --client-id 101 screen --count 10 --min-price 20
 ```
 
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:

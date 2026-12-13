@@ -7,6 +7,7 @@ mod market_data;
 mod market_hours;
 mod model;
 mod run;
+mod screener;
 mod state;
 mod train;
 mod value_parsers;
@@ -21,6 +22,9 @@ use std::{env, error::Error, io::Write, str::FromStr};
 // These defaults select the instrument and operational log verbosity.
 const DEFAULT_SYMBOL: &str = "AAPL";
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Debug;
+
+// Quotes and orders are routed through IBKR's smart router.
+const SMART_EXCHANGE: &str = "SMART";
 
 // This format is used for timestamps shown to operators.
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S %:z";
@@ -92,6 +96,9 @@ enum Subcommand {
     #[command(about = "Run inference with a trained neural network")]
     Infer(infer::Args),
 
+    #[command(about = "Screen US common stocks for the biggest movers since the previous close")]
+    Screen(screener::Args),
+
     #[command(about = "Train a neural network on historical stock data")]
     Train(train::Args),
 }
@@ -110,6 +117,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Subcommand::Backtest(args)) => backtest::run(&args),
         Some(Subcommand::Run(args)) => run::run(&cli.address, cli.client_id, &args).await,
         Some(Subcommand::Infer(args)) => infer::run(&args),
+        Some(Subcommand::Screen(args)) => screener::run(&cli.address, cli.client_id, &args).await,
         Some(Subcommand::Train(args)) => train::run(&args),
         None => run::run(&cli.address, cli.client_id, &run::Args::default()).await,
     }
