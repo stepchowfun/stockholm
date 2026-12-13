@@ -1,3 +1,6 @@
+use crate::{count::count, web};
+use jiff::ZonedDateTime;
+use log::{error, info, warn};
 use std::{future, process::Stdio, time::Duration};
 use tokio::{
     process::Command,
@@ -8,10 +11,27 @@ use tokio::{
 // A restart command that hasn't finished after this long is stopped and counted as a failure.
 const COMMAND_TIMEOUT: Duration = Duration::from_mins(5);
 
+// Restart IB Gateway with `command` whenever the bot goes `restart_after_minutes` without a
+// connection to it, logging each attempt and showing the latest on the status page. The channel
+// says since when the bot hasn't been connected, or holds `None` while it's connected.
+pub async fn run(
+    command: String,
+    restart_after_minutes: u64,
+    disconnected_since: watch::Receiver<Option<Instant>>,
+    history: watch::Sender<web::History>,
+) {
+    schedule(
+        Duration::from_mins(restart_after_minutes),
+        disconnected_since,
+        || restart(&command, restart_after_minutes, &history),
+    )
+    .await;
+}
+
 // Call `restart` whenever the bot has gone `restart_after` without a connection to IB Gateway,
 // counting from when it was last connected or from the last restart, whichever is later. The
 // channel says since when the bot hasn't been connected, or holds `None` while it's connected.
-pub async fn run<F: Future<Output = ()>>(
+async fn schedule<F: Future<Output = ()>>(
     restart_after: Duration,
     mut disconnected_since: watch::Receiver<Option<Instant>>,
     mut restart: impl FnMut() -> F,
@@ -46,8 +66,35 @@ pub async fn run<F: Future<Output = ()>>(
     }
 }
 
+// Restart IB Gateway with `command` after `restart_after_minutes` without a connection, logging how
+// it went and showing the attempt on the status page.
+async fn restart(command: &str, restart_after_minutes: u64, history: &watch::Sender<web::History>) {
+    // Run the command, and log how it went.
+    warn!(
+        "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \
+        `{command}`.",
+        count(
+            usize::try_from(restart_after_minutes).unwrap_or(usize::MAX),
+            "minute",
+        ),
+    );
+    let result = run_restart_command(command).await;
+    match &result {
+        Ok(()) => info!("Restarted Interactive Brokers Gateway."),
+        Err(error) => error!("Unable to restart Interactive Brokers Gateway: {error}"),
+    }
+
+    // Show the attempt on the status page.
+    history.send_modify(|history| {
+        history.last_gateway_restart = Some(web::GatewayRestart {
+            at: ZonedDateTime::now(),
+            error: result.err(),
+        });
+    });
+}
+
 // Run a shell command that restarts IB Gateway, explaining what went wrong if it fails.
-pub async fn run_restart_command(command: &str) -> Result<(), String> {
+async fn run_restart_command(command: &str) -> Result<(), String> {
     // Run the command without input, and stop it if it hangs.
     let output = time::timeout(
         COMMAND_TIMEOUT,
@@ -77,7 +124,7 @@ pub async fn run_restart_command(command: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::schedule;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
@@ -103,7 +150,7 @@ mod tests {
         // Start disconnected, counting restarts.
         let (_sender, receiver) = watch::channel(Some(Instant::now()));
         let restarts = AtomicUsize::new(0);
-        let watchdog = run(RESTART_AFTER, receiver, || async {
+        let watchdog = schedule(RESTART_AFTER, receiver, || async {
             restarts.fetch_add(1, Ordering::SeqCst);
         });
 
@@ -137,7 +184,7 @@ mod tests {
         // Start disconnected, counting restarts.
         let (sender, receiver) = watch::channel(Some(Instant::now()));
         let restarts = AtomicUsize::new(0);
-        let watchdog = run(RESTART_AFTER, receiver, || async {
+        let watchdog = schedule(RESTART_AFTER, receiver, || async {
             restarts.fetch_add(1, Ordering::SeqCst);
         });
 
@@ -169,7 +216,7 @@ mod tests {
         // Confirm the watchdog returns once the bot drops its side of the channel.
         let (sender, receiver) = watch::channel(None);
         drop(sender);
-        run(RESTART_AFTER, receiver, || async {}).await;
+        schedule(RESTART_AFTER, receiver, || async {}).await;
     }
 
     #[cfg(unix)]

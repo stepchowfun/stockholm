@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.72] - 2026-12-13
+
+### Changed
+
+- Move the code that restarts IB Gateway, including logging each attempt and showing it on the status page, out of the connection module and into the gateway watchdog module, which now owns the whole job. Behavior and the command-line interface are unchanged.
+
 ## [0.2.71] - 2026-12-13
 
 ### Changed
