@@ -8,6 +8,32 @@ use tokio::{net::TcpListener, time::Duration};
 // This delay separates attempts to bind the status page address.
 const BIND_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+// This is the state of the bot's connection to Interactive Brokers.
+#[derive(Clone)]
+pub enum ConnectionState {
+    // The bot is connected, with these details.
+    Connected(Connection),
+
+    // The bot isn't connected.
+    Disconnected {
+        // When the most recent connection ended, or `None` if there hasn't been one.
+        since: Option<ZonedDateTime>,
+
+        // The most recent error that ended a connection or prevented one, if any.
+        last_error: Option<Failure>,
+    },
+}
+
+// This error ended a connection or prevented one.
+#[derive(Clone)]
+pub struct Failure {
+    // When the error happened.
+    pub at: ZonedDateTime,
+
+    // What went wrong.
+    pub reason: String,
+}
+
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct Connection {
@@ -98,10 +124,9 @@ pub struct OpenOrder {
     pub order_ref: String,
 }
 
-// This source reads the current connection's details on demand, or `None` when there's no
-// connection.
+// This source reads the state of the connection on demand.
 pub trait ConnectionSource: Send + Sync + 'static {
-    fn connection(&self) -> impl Future<Output = Option<Connection>> + Send;
+    fn connection(&self) -> impl Future<Output = ConnectionState> + Send;
 }
 
 // This information is shared by every status page request.
@@ -160,23 +185,25 @@ async fn status_page<S: ConnectionSource>(State(status): State<Arc<Status<S>>>) 
     let connection = status.source.connection().await;
     Html(render(
         &status.started_at,
-        connection.as_ref(),
+        &connection,
         &ZonedDateTime::now(),
     ))
 }
 
 // Build the HTML for the status page.
-fn render(
-    started_at: &ZonedDateTime,
-    connection: Option<&Connection>,
-    now: &ZonedDateTime,
-) -> String {
-    let (iteration, details) = match connection {
-        Some(connection) => (
-            format_past_time(&connection.iteration_started_at, now),
+fn render(started_at: &ZonedDateTime, connection: &ConnectionState, now: &ZonedDateTime) -> String {
+    let (summary, details) = match connection {
+        ConnectionState::Connected(connection) => (
+            format!(
+                "      <dt>Current run loop iteration started</dt>\n      <dd>{}</dd>\n",
+                format_past_time(&connection.iteration_started_at, now),
+            ),
             render_connection(connection, now),
         ),
-        None => ("Not connected".to_string(), String::new()),
+        ConnectionState::Disconnected { since, last_error } => (
+            render_disconnection(since.as_ref(), last_error.as_ref(), now),
+            String::new(),
+        ),
     };
     format!(
         "\
@@ -191,14 +218,39 @@ fn render(
     <dl>
       <dt>Started</dt>
       <dd>{}</dd>
-      <dt>Current run loop iteration started</dt>
-      <dd>{iteration}</dd>
-    </dl>
+{summary}    </dl>
 {details}  </body>
 </html>
 ",
         format_past_time(started_at, now),
     )
+}
+
+// Build the HTML describing the lack of a connection, as entries for the page's summary.
+fn render_disconnection(
+    since: Option<&ZonedDateTime>,
+    last_error: Option<&Failure>,
+    now: &ZonedDateTime,
+) -> String {
+    // Say when the connection ended, if there was one.
+    let mut html = format!(
+        "      <dt>Connection</dt>\n      <dd>{}</dd>\n",
+        since.map_or_else(
+            || "Not connected yet".to_string(),
+            |since| format!("Not connected since {}", format_past_time(since, now)),
+        ),
+    );
+
+    // Say what went wrong most recently, escaping the error's text.
+    if let Some(failure) = last_error {
+        let _ = write!(
+            html,
+            "      <dt>Last error</dt>\n      <dd>{}: {}</dd>\n",
+            format_past_time(&failure.at, now),
+            escape(&failure.reason),
+        );
+    }
+    html
 }
 
 // Build the HTML for the details of a connection.
@@ -360,8 +412,8 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Connection, ConnectionSource, ContractQuotes, OpenOrder, Position, Quote, Status, escape,
-        render, serve_on, serve_with_retries,
+        Connection, ConnectionSource, ConnectionState, ContractQuotes, Failure, OpenOrder,
+        Position, Quote, Status, escape, render, serve_on, serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -374,11 +426,11 @@ mod tests {
     use tokio::{net::TcpListener, time::Duration};
 
     // This source always reports the same connection details.
-    struct FixedSource(Option<Connection>);
+    struct FixedSource(ConnectionState);
 
     // Report the fixed connection details.
     impl ConnectionSource for FixedSource {
-        fn connection(&self) -> impl Future<Output = Option<Connection>> + Send {
+        fn connection(&self) -> impl Future<Output = ConnectionState> + Send {
             future::ready(self.0.clone())
         }
     }
@@ -423,7 +475,7 @@ mod tests {
     }
 
     // Build the shared status for a server test.
-    fn example_status(connection: Option<Connection>) -> Arc<Status<FixedSource>> {
+    fn example_status(connection: ConnectionState) -> Arc<Status<FixedSource>> {
         Arc::new(Status {
             started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
             source: FixedSource(connection),
@@ -448,7 +500,7 @@ mod tests {
         // Render the page an hour and a bit after the process started.
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
-            Some(&example_connection()),
+            &ConnectionState::Connected(example_connection()),
             &time("2026-12-12T10:32:03-05:00[-05:00]"),
         );
 
@@ -490,7 +542,7 @@ mod tests {
         let mut connection = example_connection();
         connection.open_orders[0].perm_id = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, Some(&connection), &now);
+        let html = render(&now, &ConnectionState::Connected(connection), &now);
 
         assert!(html.contains("<td>Not assigned</td>"));
     }
@@ -503,7 +555,7 @@ mod tests {
         connection.quotes.clear();
         connection.open_orders.clear();
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, Some(&connection), &now);
+        let html = render(&now, &ConnectionState::Connected(connection), &now);
 
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
         assert_eq!(html.matches("<p>None.</p>").count(), 3_usize);
@@ -518,7 +570,7 @@ mod tests {
         connection.init_margin_req = None;
         connection.positions = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, Some(&connection), &now);
+        let html = render(&now, &ConnectionState::Connected(connection), &now);
 
         assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
@@ -526,12 +578,46 @@ mod tests {
 
     #[test]
     fn render_disconnected() {
-        // Confirm the page says there's no connection and shows no connection details.
-        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, None, &now);
+        // Render the page some time after a connection ended and a later attempt failed.
+        let html = render(
+            &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            &ConnectionState::Disconnected {
+                since: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
+                last_error: Some(Failure {
+                    at: time("2026-12-12T10:05:00-05:00[-05:00]"),
+                    reason: "Can't <connect>".to_string(),
+                }),
+            },
+            &time("2026-12-12T10:06:30-05:00[-05:00]"),
+        );
 
-        assert!(html.contains("<dd>Not connected</dd>"));
+        // Confirm the page says when the connection ended and what went wrong, and shows no
+        // connection details.
+        assert!(
+            html.contains("<dd>Not connected since 2026-12-12 10:00:00 -05:00 (6m 30s ago)</dd>"),
+        );
+        assert!(html.contains(
+            "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
+        ));
+        assert!(!html.contains("Current run loop iteration started"));
         assert!(!html.contains("<h2>"));
+    }
+
+    #[test]
+    fn render_never_connected() {
+        // Confirm the page says there hasn't been a connection yet, without an error to report.
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let html = render(
+            &now,
+            &ConnectionState::Disconnected {
+                since: None,
+                last_error: None,
+            },
+            &now,
+        );
+
+        assert!(html.contains("<dd>Not connected yet</dd>"));
+        assert!(!html.contains("Last error"));
     }
 
     #[test]
@@ -550,7 +636,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(serve_on(
             listener,
-            example_status(Some(example_connection())),
+            example_status(ConnectionState::Connected(example_connection())),
         ));
 
         // Confirm the root path serves the page with the source's details.
@@ -575,7 +661,10 @@ mod tests {
         tokio::spawn(async move {
             serve_with_retries(
                 &address.to_string(),
-                example_status(None),
+                example_status(ConnectionState::Disconnected {
+                    since: None,
+                    last_error: None,
+                }),
                 Duration::from_millis(10),
             )
             .await;
@@ -597,6 +686,6 @@ mod tests {
         .unwrap();
 
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.contains("<dd>Not connected</dd>"));
+        assert!(response.contains("<dd>Not connected yet</dd>"));
     }
 }

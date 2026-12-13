@@ -147,9 +147,22 @@ struct RuntimeState {
     trading_contract: Contract,
 }
 
-// This handle lets the status page read the current connection's state. It holds only a weak
-// reference, so the state stops being readable as soon as its connection ends.
-struct ConnectionStatus(watch::Receiver<Weak<RwLock<RuntimeState>>>);
+// This is what the status page can see of the bot's connection to Interactive Brokers.
+#[derive(Default)]
+struct ConnectionSlot {
+    // The current connection's state. It's only a weak reference, so the state stops being
+    // readable as soon as its connection ends.
+    state: Weak<RwLock<RuntimeState>>,
+
+    // When the most recent connection ended, if any has.
+    disconnected_at: Option<ZonedDateTime>,
+
+    // The most recent error that ended a connection or prevented one, if any.
+    last_error: Option<web::Failure>,
+}
+
+// This handle lets the status page read the connection's slot.
+struct ConnectionStatus(watch::Receiver<ConnectionSlot>);
 
 // These connection-local details describe one open Stockholm order.
 struct VolatileOrder {
@@ -226,11 +239,11 @@ fn initial_volatile_state() -> VolatileState {
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
-    let (current_state, current_state_receiver) = watch::channel(Weak::new());
+    let (connection_slot, connection_slot_receiver) = watch::channel(ConnectionSlot::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
-        ConnectionStatus(current_state_receiver),
+        ConnectionStatus(connection_slot_receiver),
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -240,17 +253,32 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
-        // Connect to the configured TWS or IB Gateway instance for this attempt.
+        // Connect to the configured TWS or IB Gateway instance for this attempt, and run until the
+        // connection ends, recording when it did for the status page.
         let iteration_started_at = ZonedDateTime::now();
-        match Client::connect(address, client_id).await {
+        let error = match Client::connect(address, client_id).await {
             Ok(client) => {
-                if let Err(error) =
-                    run_with_connection(&client, args, iteration_started_at, &current_state).await
-                {
-                    error!("{error}");
-                }
+                let result =
+                    run_with_connection(&client, args, iteration_started_at, &connection_slot)
+                        .await;
+                connection_slot
+                    .send_modify(|slot| slot.disconnected_at = Some(ZonedDateTime::now()));
+                result.err().map(|error| error.to_string())
             }
-            Err(error) => error!("Connection to Interactive Brokers Gateway failed: {error}"),
+            Err(error) => Some(format!(
+                "Connection to Interactive Brokers Gateway failed: {error}",
+            )),
+        };
+
+        // Log the error that ended or prevented the connection, and show it on the status page.
+        if let Some(reason) = error {
+            error!("{reason}");
+            connection_slot.send_modify(|slot| {
+                slot.last_error = Some(web::Failure {
+                    at: ZonedDateTime::now(),
+                    reason,
+                });
+            });
         }
 
         tokio::time::sleep(RETRY_DELAY).await;
@@ -262,7 +290,7 @@ async fn run_with_connection(
     client: &Client,
     args: &Args,
     iteration_started_at: ZonedDateTime,
-    current_state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
+    connection_slot: &watch::Sender<ConnectionSlot>,
 ) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
@@ -298,7 +326,7 @@ async fn run_with_connection(
         iteration_started_at,
         trading_contract: contract.clone(),
     }));
-    current_state.send_replace(Arc::downgrade(&runtime_state));
+    connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&runtime_state));
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
@@ -323,12 +351,24 @@ async fn run_with_connection(
     Ok(())
 }
 
-// Read the current connection's state for the status page, if there is a connection.
+// Read the connection's state for the status page.
 impl web::ConnectionSource for ConnectionStatus {
-    async fn connection(&self) -> Option<web::Connection> {
-        let state = self.0.borrow().upgrade()?;
-        let state = state.read().await;
-        Some(connection_view(&state))
+    async fn connection(&self) -> web::ConnectionState {
+        // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
+        let (state, since, last_error) = {
+            let slot = self.0.borrow();
+            (
+                slot.state.upgrade(),
+                slot.disconnected_at.clone(),
+                slot.last_error.clone(),
+            )
+        };
+
+        // Describe the connection if it's still alive.
+        match state {
+            Some(state) => web::ConnectionState::Connected(connection_view(&*state.read().await)),
+            None => web::ConnectionState::Disconnected { since, last_error },
+        }
     }
 }
 
@@ -1390,14 +1430,18 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, ConnectionStatus, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
-        calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
-        format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
-        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
-        update_account_metric, update_quote,
+        Args, ConnectionSlot, ConnectionStatus, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side,
+        VolatileOrder, calculate_buying_power, calculate_open_buy_order_value,
+        calculate_open_sell_shares, calculate_order_limits, clear_stale_quote_prices,
+        connection_view, data_or_resync, format_open_orders, initial_volatile_state,
+        order_missing_at_ibkr, remove_open_order, require_early_session_support,
+        resolve_contract_id, round_down_to_cent, round_up_to_cent, update_account_metric,
+        update_quote,
     };
-    use crate::{state, web::ConnectionSource};
+    use crate::{
+        state,
+        web::{self, ConnectionSource, ConnectionState},
+    };
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
@@ -1406,10 +1450,7 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use jiff::{Timestamp, ZonedDateTime};
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Weak},
-    };
+    use std::{collections::HashMap, sync::Arc};
     use time::{Duration, OffsetDateTime};
     use tokio::sync::{RwLock, watch};
 
@@ -1943,17 +1984,47 @@ mod tests {
     #[tokio::test]
     async fn connection_status_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
-        let (current_state, receiver) = watch::channel(Weak::new());
+        let (connection_slot, receiver) = watch::channel(ConnectionSlot::default());
         let status = ConnectionStatus(receiver);
-        assert!(status.connection().await.is_none());
+        assert!(matches!(
+            status.connection().await,
+            ConnectionState::Disconnected {
+                since: None,
+                last_error: None,
+            },
+        ));
 
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
-        current_state.send_replace(Arc::downgrade(&state));
-        assert!(status.connection().await.is_some());
+        connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&state));
+        assert!(matches!(
+            status.connection().await,
+            ConnectionState::Connected(_),
+        ));
 
-        // Drop the state, as when a connection ends, and confirm the page sees no connection.
+        // Drop the state, as when a connection ends, and confirm the page sees no connection, even
+        // before the end of the connection is recorded.
         drop(state);
-        assert!(status.connection().await.is_none());
+        assert!(matches!(
+            status.connection().await,
+            ConnectionState::Disconnected { .. },
+        ));
+
+        // Record the end of the connection and its error, and confirm the page sees them.
+        let disconnected_at = ZonedDateTime::now();
+        connection_slot.send_modify(|slot| {
+            slot.disconnected_at = Some(disconnected_at.clone());
+            slot.last_error = Some(web::Failure {
+                at: disconnected_at.clone(),
+                reason: "Connection reset".to_string(),
+            });
+        });
+        let ConnectionState::Disconnected { since, last_error } = status.connection().await else {
+            panic!("The connection should be reported as ended.");
+        };
+        assert_eq!(since, Some(disconnected_at.clone()));
+        let last_error = last_error.unwrap();
+        assert_eq!(last_error.at, disconnected_at);
+        assert_eq!(last_error.reason, "Connection reset");
     }
 }
