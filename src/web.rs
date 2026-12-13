@@ -37,6 +37,9 @@ pub struct Position {
     // The contract's identifier.
     pub contract_id: i32,
 
+    // The contract's symbol.
+    pub symbol: String,
+
     // The number of shares held.
     pub shares: f64,
 }
@@ -46,6 +49,9 @@ pub struct Position {
 pub struct ContractQuotes {
     // The contract's identifier.
     pub contract_id: i32,
+
+    // The contract's symbol.
+    pub symbol: String,
 
     // The most recent valid bid, if any.
     pub bid: Option<Quote>,
@@ -197,15 +203,17 @@ fn render(
 
 // Build the HTML for the details of a connection.
 fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
-    // List the positions, which are unknown until the initial snapshot completes.
+    // List the positions, which are unknown until the initial snapshot completes. Text that comes
+    // from outside the program, such as symbols, is escaped in every table.
     let positions = match &connection.positions {
         Some(positions) => render_table(
-            &["Contract ID", "Shares"],
+            &["Contract ID", "Symbol", "Shares"],
             positions
                 .iter()
                 .map(|position| {
                     vec![
                         position.contract_id.to_string(),
+                        escape(&position.symbol),
                         position.shares.to_string(),
                     ]
                 })
@@ -216,12 +224,19 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
 
     // List each contract's quotes, with the time of each side.
     let quotes = render_table(
-        &["Contract ID", "Bid", "Bid time", "Ask", "Ask time"],
+        &[
+            "Contract ID",
+            "Symbol",
+            "Bid",
+            "Bid time",
+            "Ask",
+            "Ask time",
+        ],
         connection
             .quotes
             .iter()
             .map(|quotes| {
-                let mut row = vec![quotes.contract_id.to_string()];
+                let mut row = vec![quotes.contract_id.to_string(), escape(&quotes.symbol)];
                 row.extend(quote_cells(quotes.bid.as_ref(), now));
                 row.extend(quote_cells(quotes.ask.as_ref(), now));
                 row
@@ -229,7 +244,7 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
             .collect(),
     );
 
-    // List the open orders, escaping the text that comes from outside the program.
+    // List the open orders.
     let orders = render_table(
         &[
             "Order ID",
@@ -382,10 +397,12 @@ mod tests {
             init_margin_req: Some(67.891),
             positions: Some(vec![Position {
                 contract_id: 265_598_i32,
+                symbol: "P&Q".to_string(),
                 shares: 12.0,
             }]),
             quotes: vec![ContractQuotes {
                 contract_id: 265_598_i32,
+                symbol: "P&Q".to_string(),
                 bid: Some(Quote {
                     price: 99.5,
                     timestamp: "2026-12-12T15:31:00Z".parse().unwrap(),
@@ -444,9 +461,14 @@ mod tests {
         assert!(html.contains("<dd>67.89</dd>"));
 
         // Confirm the position and the quote, whose time is shown in the page's time zone.
-        assert!(html.contains("<td>265598</td>\n          <td>12</td>"));
         assert!(html.contains(concat!(
             "<td>265598</td>\n",
+            "          <td>P&amp;Q</td>\n",
+            "          <td>12</td>",
+        )));
+        assert!(html.contains(concat!(
+            "<td>265598</td>\n",
+            "          <td>P&amp;Q</td>\n",
             "          <td>99.50</td>\n",
             "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>\n",
             "          <td>None</td>\n",

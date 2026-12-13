@@ -93,7 +93,7 @@ struct VolatileState {
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
     // Afterward, contracts absent from the map hold no position.
-    position_shares: Option<HashMap<i32, f64>>,
+    positions: Option<HashMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value.
     equity_with_loan_value: Option<f64>,
@@ -118,6 +118,15 @@ struct Quote {
     timestamp: OffsetDateTime,
 }
 
+// This holding is the account's position in one contract.
+struct Holding {
+    // The contract held.
+    contract: Contract,
+
+    // The number of shares held.
+    shares: f64,
+}
+
 // This runtime state keeps durable and connection-local data behind one lock.
 struct RuntimeState {
     // The state serialized to disk and retained across connections.
@@ -133,6 +142,9 @@ struct RuntimeState {
 
     // When the run loop iteration that created this state started.
     iteration_started_at: ZonedDateTime,
+
+    // The contract this connection quotes and trades.
+    trading_contract: Contract,
 }
 
 // This handle lets the status page read the current connection's state. It holds only a weak
@@ -203,7 +215,7 @@ fn save_state(state: &RuntimeState) -> io::Result<()> {
 fn initial_volatile_state() -> VolatileState {
     VolatileState {
         open_orders: HashMap::new(),
-        position_shares: None,
+        positions: None,
         equity_with_loan_value: None,
         init_margin_req: None,
         bids: HashMap::new(),
@@ -284,6 +296,7 @@ async fn run_with_connection(
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
         iteration_started_at,
+        trading_contract: contract.clone(),
     }));
     current_state.send_replace(Arc::downgrade(&runtime_state));
 
@@ -322,19 +335,20 @@ impl web::ConnectionSource for ConnectionStatus {
 // Describe a connection's state for the status page.
 fn connection_view(state: &RuntimeState) -> web::Connection {
     // List the positions by contract ID, once the initial snapshot completes.
-    let positions = state.volatile.position_shares.as_ref().map(|positions| {
+    let positions = state.volatile.positions.as_ref().map(|positions| {
         let mut positions = positions
             .iter()
-            .map(|(contract_id, shares)| web::Position {
+            .map(|(contract_id, holding)| web::Position {
                 contract_id: *contract_id,
-                shares: *shares,
+                symbol: holding.contract.symbol.as_str().to_string(),
+                shares: holding.shares,
             })
             .collect::<Vec<_>>();
         positions.sort_by_key(|position| position.contract_id);
         positions
     });
 
-    // Pair up the bids and asks by contract ID.
+    // Pair up the bids and asks by contract ID. They're only streamed for the trading contract.
     let quotes = state
         .volatile
         .bids
@@ -345,6 +359,11 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         .into_iter()
         .map(|contract_id| web::ContractQuotes {
             contract_id,
+            symbol: if contract_id == state.trading_contract.contract_id {
+                state.trading_contract.symbol.as_str().to_string()
+            } else {
+                "Unknown".to_string()
+            },
             bid: state.volatile.bids.get(&contract_id).and_then(quote_view),
             ask: state.volatile.asks.get(&contract_id).and_then(quote_view),
         })
@@ -570,15 +589,21 @@ async fn stream_positions(
             PositionUpdate::Position(position) => {
                 state
                     .volatile
-                    .position_shares
+                    .positions
                     .as_mut()
                     .unwrap_or(&mut snapshot)
-                    .insert(position.contract.contract_id, position.position);
+                    .insert(
+                        position.contract.contract_id,
+                        Holding {
+                            contract: position.contract,
+                            shares: position.position,
+                        },
+                    );
             }
             PositionUpdate::End => {
                 state
                     .volatile
-                    .position_shares
+                    .positions
                     .get_or_insert_with(|| mem::take(&mut snapshot));
             }
         }
@@ -700,11 +725,10 @@ async fn run_control_step(
                     )
                 });
         let reserved_sell_shares = calculate_open_sell_shares(&state.open_orders, contract);
-        let sellable_shares = state.position_shares.as_ref().map(|positions| {
+        let sellable_shares = state.positions.as_ref().map(|positions| {
             let shares = positions
                 .get(&contract.contract_id)
-                .copied()
-                .unwrap_or(0.0_f64);
+                .map_or(0.0_f64, |holding| holding.shares);
             (shares - reserved_sell_shares).max(0.0_f64).floor()
         });
         let bid_price = state
@@ -1366,10 +1390,10 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, ConnectionStatus, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
+        Args, ConnectionStatus, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        calculate_order_limits, clear_stale_quote_prices, data_or_resync, format_open_orders,
-        initial_volatile_state, order_missing_at_ibkr, remove_open_order,
+        calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
+        format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
         require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
         update_account_metric, update_quote,
     };
@@ -1552,6 +1576,7 @@ mod tests {
             volatile: initial_volatile_state(),
             dry_run: false,
             iteration_started_at: ZonedDateTime::now(),
+            trading_contract: Contract::stock("AAPL").build(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
             state.persistent.open_orders.push(state::OpenOrder {
@@ -1732,6 +1757,7 @@ mod tests {
             volatile: initial_volatile_state(),
             dry_run: false,
             iteration_started_at: ZonedDateTime::now(),
+            trading_contract: Contract::stock("AAPL").build(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
             .await
@@ -1780,18 +1806,97 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn connection_status_follows_state_lifetime() {
-        // Track account metrics, positions and quotes for two contracts, and two orders, inserted
-        // out of order, in a connection's state. Only one of the orders has a permanent ID, and
-        // only one of the contracts has a bid.
-        let started_at: ZonedDateTime = "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap();
-        let mut state = RuntimeState {
+    // Build a connection's state with nothing reported yet, trading AAPL as contract 102.
+    fn example_runtime_state() -> RuntimeState {
+        let mut trading_contract = Contract::stock("AAPL").build();
+        trading_contract.contract_id = 102_i32;
+        RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            iteration_started_at: started_at.clone(),
+            iteration_started_at: "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap(),
+            trading_contract,
+        }
+    }
+
+    #[test]
+    fn connection_view_lists_account_details() {
+        // Track account metrics, and positions and quotes for two contracts, inserted out of order.
+        // Only one of the contracts is the trading contract, and only it has a bid.
+        let mut state = example_runtime_state();
+        state.volatile.equity_with_loan_value = Some(1000.0_f64);
+        state.volatile.init_margin_req = Some(250.0_f64);
+        let holding = |symbol, shares| Holding {
+            contract: Contract::stock(symbol).build(),
+            shares,
         };
+        state.volatile.positions = Some(HashMap::from([
+            (102_i32, holding("AAPL", 7.0_f64)),
+            (101_i32, holding("VGT", 5.0_f64)),
+        ]));
+        let quote = |price| Quote {
+            price,
+            timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
+        };
+        state.volatile.bids = HashMap::from([(102_i32, quote(20.0_f64))]);
+        state.volatile.asks =
+            HashMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
+        let connection = connection_view(&state);
+
+        // Confirm the iteration's start time and the account metrics carry over.
+        assert_eq!(connection.iteration_started_at, state.iteration_started_at);
+        assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
+        assert_eq!(connection.init_margin_req, Some(250.0_f64));
+
+        // Confirm the positions and paired quotes are sorted by contract ID, with their symbols.
+        assert_eq!(
+            connection.positions.map(|positions| {
+                positions
+                    .iter()
+                    .map(|position| {
+                        (
+                            position.contract_id,
+                            position.symbol.clone(),
+                            position.shares,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec![
+                (101_i32, "VGT".to_string(), 5.0_f64),
+                (102_i32, "AAPL".to_string(), 7.0_f64),
+            ]),
+        );
+        let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
+        assert_eq!(
+            connection
+                .quotes
+                .iter()
+                .map(|quotes| {
+                    (
+                        quotes.contract_id,
+                        quotes.symbol.as_str(),
+                        quotes.bid.as_ref().map(|bid| (bid.price, bid.timestamp)),
+                        quotes.ask.as_ref().map(|ask| (ask.price, ask.timestamp)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (101_i32, "Unknown", None, Some((10.1_f64, quoted_at))),
+                (
+                    102_i32,
+                    "AAPL",
+                    Some((20.0_f64, quoted_at)),
+                    Some((20.1_f64, quoted_at)),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn connection_view_lists_open_orders() {
+        // Track two orders, inserted out of order, only one of which has a permanent ID.
+        let mut state = example_runtime_state();
         for (order_id, side, perm_id) in
             [(9_i32, Side::Sell, Some(90_i64)), (3_i32, Side::Buy, None)]
         {
@@ -1813,83 +1918,39 @@ mod tests {
                 },
             );
         }
-        state.volatile.equity_with_loan_value = Some(1000.0_f64);
-        state.volatile.init_margin_req = Some(250.0_f64);
-        state.volatile.position_shares =
-            Some(HashMap::from([(102_i32, 7.0_f64), (101_i32, 5.0_f64)]));
-        let quote = |price| Quote {
-            price,
-            timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
-        };
-        state.volatile.bids = HashMap::from([(102_i32, quote(20.0_f64))]);
-        state.volatile.asks =
-            HashMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
-        let state = Arc::new(RwLock::new(state));
-        let (current_state, receiver) = watch::channel(Weak::new());
-        let status = ConnectionStatus(receiver);
 
-        // Confirm there's no connection before any state is registered.
-        assert!(status.connection().await.is_none());
-
-        // Register the state and confirm the page sees its account metrics.
-        current_state.send_replace(Arc::downgrade(&state));
-        let connection = status.connection().await.unwrap();
-        assert_eq!(connection.iteration_started_at, started_at);
-        assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
-        assert_eq!(connection.init_margin_req, Some(250.0_f64));
-
-        // Confirm the page sees the positions and paired quotes, sorted by contract ID.
+        // Confirm the orders are sorted by order ID, with permanent IDs from the persistent state.
         assert_eq!(
-            connection.positions.map(|positions| {
-                positions
-                    .iter()
-                    .map(|position| (position.contract_id, position.shares))
-                    .collect::<Vec<_>>()
-            }),
-            Some(vec![(101_i32, 5.0_f64), (102_i32, 7.0_f64)]),
-        );
-        let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
-        assert_eq!(
-            connection
-                .quotes
-                .iter()
-                .map(|quotes| {
-                    (
-                        quotes.contract_id,
-                        quotes.bid.as_ref().map(|bid| (bid.price, bid.timestamp)),
-                        quotes.ask.as_ref().map(|ask| (ask.price, ask.timestamp)),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            [
-                (101_i32, None, Some((10.1_f64, quoted_at))),
-                (
-                    102_i32,
-                    Some((20.0_f64, quoted_at)),
-                    Some((20.1_f64, quoted_at)),
-                ),
-            ],
-        );
-
-        // Confirm the page sees the orders, sorted by order ID.
-        assert_eq!(
-            connection
+            connection_view(&state)
                 .open_orders
                 .iter()
                 .map(|order| {
                     (
                         order.order_id,
                         order.perm_id,
-                        order.side.as_str(),
-                        order.symbol.as_str(),
+                        order.side.clone(),
+                        order.symbol.clone(),
                     )
                 })
                 .collect::<Vec<_>>(),
             [
-                (3_i32, None, "buy", "AAPL"),
-                (9_i32, Some(90_i64), "sell", "AAPL"),
+                (3_i32, None, "buy".to_string(), "AAPL".to_string()),
+                (9_i32, Some(90_i64), "sell".to_string(), "AAPL".to_string()),
             ],
         );
+    }
+
+    #[tokio::test]
+    async fn connection_status_follows_state_lifetime() {
+        // Confirm there's no connection before any state is registered.
+        let (current_state, receiver) = watch::channel(Weak::new());
+        let status = ConnectionStatus(receiver);
+        assert!(status.connection().await.is_none());
+
+        // Register a connection's state and confirm the page sees it.
+        let state = Arc::new(RwLock::new(example_runtime_state()));
+        current_state.send_replace(Arc::downgrade(&state));
+        assert!(status.connection().await.is_some());
 
         // Drop the state, as when a connection ends, and confirm the page sees no connection.
         drop(state);
