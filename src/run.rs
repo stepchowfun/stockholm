@@ -9,10 +9,10 @@ use ibapi::{
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
-use jiff::ZonedDateTime;
+use jiff::{Timestamp, ZonedDateTime};
 use log::{debug, error, info, warn};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     fmt::{self, Display, Formatter},
     io, mem,
@@ -321,6 +321,36 @@ impl web::ConnectionSource for ConnectionStatus {
 
 // Describe a connection's state for the status page.
 fn connection_view(state: &RuntimeState) -> web::Connection {
+    // List the positions by contract ID, once the initial snapshot completes.
+    let positions = state.volatile.position_shares.as_ref().map(|positions| {
+        let mut positions = positions
+            .iter()
+            .map(|(contract_id, shares)| web::Position {
+                contract_id: *contract_id,
+                shares: *shares,
+            })
+            .collect::<Vec<_>>();
+        positions.sort_by_key(|position| position.contract_id);
+        positions
+    });
+
+    // Pair up the bids and asks by contract ID.
+    let quotes = state
+        .volatile
+        .bids
+        .keys()
+        .chain(state.volatile.asks.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|contract_id| web::ContractQuotes {
+            contract_id,
+            bid: state.volatile.bids.get(&contract_id).and_then(quote_view),
+            ask: state.volatile.asks.get(&contract_id).and_then(quote_view),
+        })
+        .collect();
+
+    // List the open orders by order ID, with permanent IDs from the persistent state.
     let mut open_orders = state
         .volatile
         .open_orders
@@ -344,8 +374,22 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
     open_orders.sort_by_key(|order| order.order_id);
     web::Connection {
         iteration_started_at: state.iteration_started_at.clone(),
+        equity_with_loan_value: state.volatile.equity_with_loan_value,
+        init_margin_req: state.volatile.init_margin_req,
+        positions,
+        quotes,
         open_orders,
     }
+}
+
+// Describe one side of a quote for the status page. Quote timestamps come from the broker's clock,
+// well within the range of times the page can show, so one that can't be converted is corrupt and
+// is treated like a missing quote.
+fn quote_view(quote: &Quote) -> Option<web::Quote> {
+    Some(web::Quote {
+        price: quote.price,
+        timestamp: Timestamp::from_nanosecond(quote.timestamp.unix_timestamp_nanos()).ok()?,
+    })
 }
 
 // Reject gateways too old for orders that include the EARLY session.
@@ -1337,7 +1381,7 @@ mod tests {
         notices::Notice,
         prelude::{Gap, SubscriptionItem},
     };
-    use jiff::ZonedDateTime;
+    use jiff::{Timestamp, ZonedDateTime};
     use std::{
         collections::HashMap,
         sync::{Arc, Weak},
@@ -1738,8 +1782,9 @@ mod tests {
 
     #[tokio::test]
     async fn connection_status_follows_state_lifetime() {
-        // Track two orders, inserted out of order, in a connection's state, with a permanent ID
-        // assigned to only one of them.
+        // Track account metrics, positions and quotes for two contracts, and two orders, inserted
+        // out of order, in a connection's state. Only one of the orders has a permanent ID, and
+        // only one of the contracts has a bid.
         let started_at: ZonedDateTime = "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap();
         let mut state = RuntimeState {
             persistent: state::initial(),
@@ -1768,6 +1813,17 @@ mod tests {
                 },
             );
         }
+        state.volatile.equity_with_loan_value = Some(1000.0_f64);
+        state.volatile.init_margin_req = Some(250.0_f64);
+        state.volatile.position_shares =
+            Some(HashMap::from([(102_i32, 7.0_f64), (101_i32, 5.0_f64)]));
+        let quote = |price| Quote {
+            price,
+            timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
+        };
+        state.volatile.bids = HashMap::from([(102_i32, quote(20.0_f64))]);
+        state.volatile.asks =
+            HashMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
         let state = Arc::new(RwLock::new(state));
         let (current_state, receiver) = watch::channel(Weak::new());
         let status = ConnectionStatus(receiver);
@@ -1775,10 +1831,47 @@ mod tests {
         // Confirm there's no connection before any state is registered.
         assert!(status.connection().await.is_none());
 
-        // Register the state and confirm the page sees its orders, sorted by order ID.
+        // Register the state and confirm the page sees its account metrics.
         current_state.send_replace(Arc::downgrade(&state));
         let connection = status.connection().await.unwrap();
         assert_eq!(connection.iteration_started_at, started_at);
+        assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
+        assert_eq!(connection.init_margin_req, Some(250.0_f64));
+
+        // Confirm the page sees the positions and paired quotes, sorted by contract ID.
+        assert_eq!(
+            connection.positions.map(|positions| {
+                positions
+                    .iter()
+                    .map(|position| (position.contract_id, position.shares))
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec![(101_i32, 5.0_f64), (102_i32, 7.0_f64)]),
+        );
+        let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
+        assert_eq!(
+            connection
+                .quotes
+                .iter()
+                .map(|quotes| {
+                    (
+                        quotes.contract_id,
+                        quotes.bid.as_ref().map(|bid| (bid.price, bid.timestamp)),
+                        quotes.ask.as_ref().map(|ask| (ask.price, ask.timestamp)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (101_i32, None, Some((10.1_f64, quoted_at))),
+                (
+                    102_i32,
+                    Some((20.0_f64, quoted_at)),
+                    Some((20.1_f64, quoted_at)),
+                ),
+            ],
+        );
+
+        // Confirm the page sees the orders, sorted by order ID.
         assert_eq!(
             connection
                 .open_orders
