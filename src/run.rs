@@ -1,4 +1,4 @@
-use crate::{DEFAULT_SYMBOL, state};
+use crate::{DEFAULT_SYMBOL, state, web};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -9,6 +9,7 @@ use ibapi::{
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
+use jiff::ZonedDateTime;
 use log::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
@@ -28,6 +29,7 @@ const DEFAULT_BUYING_POWER_BUFFER: f64 = 20.0_f64;
 const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
 const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
 const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
+const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
 const BUY_ORDER_TTL: Duration = Duration::seconds(5);
 const SELL_ORDER_TTL: Duration = Duration::seconds(120);
 const LIQUIDATION_SELL_ORDER_TTL: Duration = Duration::minutes(1);
@@ -76,6 +78,10 @@ pub struct Args {
     /// Log orders and cancellations instead of sending them, and leave the state file untouched.
     #[arg(long)]
     dry_run: bool,
+
+    /// Address on which to serve the status page.
+    #[arg(long, default_value = DEFAULT_WEB_ADDRESS)]
+    web_address: String,
 }
 
 // This connection-local state tracks values that do not need to survive a restart.
@@ -160,6 +166,7 @@ impl Default for Args {
             buying_power_buffer: DEFAULT_BUYING_POWER_BUFFER,
             initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
             dry_run: false,
+            web_address: DEFAULT_WEB_ADDRESS.to_string(),
         }
     }
 }
@@ -187,6 +194,14 @@ fn initial_volatile_state() -> VolatileState {
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+    // Serve the status page for the life of the process, independently of broker connections.
+    tokio::spawn(web::serve(
+        args.web_address.clone(),
+        web::Status {
+            started_at: ZonedDateTime::now(),
+        },
+    ));
+
     // Make it clear from the start that no orders will reach Interactive Brokers.
     if args.dry_run {
         info!("Dry run: orders and cancellations will be logged but not sent.");
@@ -1276,6 +1291,7 @@ mod tests {
         assert!((cli.args.buying_power_buffer - 20.0_f64).abs() < f64::EPSILON);
         assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.dry_run);
+        assert_eq!(cli.args.web_address, "127.0.0.1:8000");
     }
 
     #[test]

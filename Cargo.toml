@@ -1,6 +1,6 @@
 [package]
 name = "stockholm"
-version = "0.2.62"
+version = "0.2.63"
 edition = "2024"
 description = "A laboratory for algorithmic trading."
 documentation = "https://github.com/stepchowfun/stockholm"
@@ -9,6 +9,7 @@ repository = "https://github.com/stepchowfun/stockholm"
 license = "MIT"
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 burn = { version = "0.22.1", features = ["autodiff", "dataset", "flex"] }
 clap = { version = "4.6.10", features = ["derive"] }
 csv = "1.4.0"
@@ -23,7 +24,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["serde"] }
 time-tz = "4.1.1"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 yaml_serde = "0.10.7"
 
