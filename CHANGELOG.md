@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.74] - 2026-12-13
+
+### Added
+
+- Add `--max-iv-rank` to the `screen` subcommand, which limits the screen to stocks whose 13-week implied volatility rank, from 0 to 100, is below the given value (40 by default). Stocks without listed options have no rank, so they no longer qualify.
+
 ## [0.2.73] - 2026-12-13
 
 ### Added
