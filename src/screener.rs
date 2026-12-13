@@ -19,9 +19,9 @@ const MAJOR_US_EXCHANGES: &str = "STK.US.MAJOR";
 const GAINERS_SCAN_CODE: &str = "TOP_PERC_GAIN";
 const LOSERS_SCAN_CODE: &str = "TOP_PERC_LOSE";
 
-// These scanner filters set the minimum share price and the minimum number of shares traded today.
+// These scanner filters set the minimum share price and the minimum average daily volume in shares.
 const MIN_PRICE_FILTER: &str = "priceAbove";
-const MIN_VOLUME_FILTER: &str = "volumeAbove";
+const MIN_AVERAGE_VOLUME_FILTER: &str = "avgVolumeAbove";
 
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
@@ -34,7 +34,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 // These defaults list five gainers and five losers, excluding penny stocks and thin trading.
 const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
-const DEFAULT_MIN_VOLUME: u64 = 1_000_000;
+const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 
 // These criteria say how many movers to find in each direction and which stocks qualify.
 #[derive(ClapArgs, Clone, Debug, PartialEq)]
@@ -51,9 +51,9 @@ pub struct Criteria {
     #[arg(long, default_value_t = DEFAULT_MIN_PRICE, value_parser = parse_nonnegative_f64)]
     pub min_price: f64,
 
-    /// Minimum number of shares traded today.
-    #[arg(long, default_value_t = DEFAULT_MIN_VOLUME)]
-    pub min_volume: u64,
+    /// Minimum average daily volume in shares.
+    #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_VOLUME)]
+    pub min_average_volume: u64,
 }
 
 // Supply the command-line defaults to callers that don't parse arguments, such as the trading bot.
@@ -62,7 +62,7 @@ impl Default for Criteria {
         Self {
             count: DEFAULT_COUNT,
             min_price: DEFAULT_MIN_PRICE,
-            min_volume: DEFAULT_MIN_VOLUME,
+            min_average_volume: DEFAULT_MIN_AVERAGE_VOLUME,
         }
     }
 }
@@ -181,8 +181,8 @@ fn scanner_subscription(scan_code: &str, criteria: &Criteria) -> ScannerSubscrip
             value: criteria.min_price.to_string(),
         },
         TagValue {
-            tag: MIN_VOLUME_FILTER.to_owned(),
-            value: criteria.min_volume.to_string(),
+            tag: MIN_AVERAGE_VOLUME_FILTER.to_owned(),
+            value: criteria.min_average_volume.to_string(),
         },
     ];
     subscription
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(cli.criteria, Criteria::default());
         assert_eq!(cli.criteria.count, 5);
         assert!((cli.criteria.min_price - 10.0_f64).abs() < f64::EPSILON);
-        assert_eq!(cli.criteria.min_volume, 1_000_000);
+        assert_eq!(cli.criteria.min_average_volume, 1_000_000);
     }
 
     #[test]
@@ -336,7 +336,7 @@ mod tests {
             "50",
             "--min-price",
             "0",
-            "--min-volume",
+            "--min-average-volume",
             "0",
         ])
         .unwrap();
@@ -345,7 +345,7 @@ mod tests {
         assert!(TestCli::try_parse_from(["screen", "--count", "0"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--count", "51"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-price", "-1"]).is_err());
-        assert!(TestCli::try_parse_from(["screen", "--min-volume", "-1"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--min-average-volume", "-1"]).is_err());
     }
 
     #[test]
@@ -356,7 +356,7 @@ mod tests {
             &Criteria {
                 count: 7,
                 min_price: 12.5_f64,
-                min_volume: 2_000_000,
+                min_average_volume: 2_000_000,
             },
         );
 
@@ -372,7 +372,7 @@ mod tests {
                     value: "12.5".to_owned(),
                 },
                 TagValue {
-                    tag: "volumeAbove".to_owned(),
+                    tag: "avgVolumeAbove".to_owned(),
                     value: "2000000".to_owned(),
                 },
             ],

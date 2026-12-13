@@ -80,7 +80,7 @@ IB Gateway can get stuck logged out, e.g., after too many two-factor authenticat
 stockholm run --symbol AAPL --dry-run
 ```
 
-Use the `screen` subcommand to list the US stocks on major exchanges that rose and fell the most since the previous close, using Interactive Brokers' market scanner. By default it lists five of each, among stocks priced at $10 or more with at least 1,000,000 shares traded today. Use `--count`, `--min-price`, and `--min-volume` to change those. For each stock, it shows the last price, the previous close, the change, and today's volume. If the trading bot is connected to the same gateway, give the screener a different `--client-id`.
+Use the `screen` subcommand to list the US stocks on major exchanges that rose and fell the most since the previous close, using Interactive Brokers' market scanner. By default it lists five of each, among stocks priced at $10 or more with an average daily volume of at least 1,000,000 shares, so they're liquid. Use `--count`, `--min-price`, and `--min-average-volume` to change those. For each stock, it shows the last price, the previous close, the change, and today's volume. If the trading bot is connected to the same gateway, give the screener a different `--client-id`.
 
 ```sh
 stockholm --client-id 101 screen --count 10 --min-price 20
