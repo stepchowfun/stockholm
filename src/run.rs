@@ -321,7 +321,7 @@ fn connection_report(
     // Describe the connection if it's still alive.
     async move {
         let current = match state {
-            Some(state) => Some(connection_view(&*state.read().await)),
+            Some(state) => Some(connection_details(&*state.read().await)),
             None => None,
         };
         web::ConnectionReport { current, history }
@@ -329,7 +329,7 @@ fn connection_report(
 }
 
 // Describe a connection's state for the status page.
-fn connection_view(state: &RuntimeState) -> web::Connection {
+fn connection_details(state: &RuntimeState) -> web::ConnectionDetails {
     // List the positions by contract ID, once the initial snapshot completes.
     let positions = state.volatile.positions.as_ref().map(|positions| {
         positions
@@ -386,7 +386,7 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
             }
         })
         .collect();
-    web::Connection {
+    web::ConnectionDetails {
         equity_with_loan_value: state.volatile.equity_with_loan_value,
         init_margin_req: state.volatile.init_margin_req,
         positions,
@@ -1310,7 +1310,7 @@ mod tests {
     use super::{
         Args, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        calculate_order_limits, clear_stale_quote_prices, connection_report, connection_view,
+        calculate_order_limits, clear_stale_quote_prices, connection_details, connection_report,
         data_or_resync, format_open_orders, initial_volatile_state, order_missing_at_ibkr,
         remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
         round_up_to_cent, update_account_metric, update_quote,
@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_view_lists_account_details() {
+    fn connection_details_lists_account_details() {
         // Track account metrics, and positions and quotes for two contracts, inserted out of order.
         // Only one of the contracts is the trading contract, and only it has a bid.
         let mut state = example_runtime_state();
@@ -1755,15 +1755,15 @@ mod tests {
         state.volatile.bids = BTreeMap::from([(102_i32, quote(20.0_f64))]);
         state.volatile.asks =
             BTreeMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
-        let connection = connection_view(&state);
+        let details = connection_details(&state);
 
         // Confirm the account metrics carry over.
-        assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
-        assert_eq!(connection.init_margin_req, Some(250.0_f64));
+        assert_eq!(details.equity_with_loan_value, Some(1000.0_f64));
+        assert_eq!(details.init_margin_req, Some(250.0_f64));
 
         // Confirm the positions and paired quotes are sorted by contract ID, with their symbols.
         assert_eq!(
-            connection.positions.map(|positions| {
+            details.positions.map(|positions| {
                 positions
                     .iter()
                     .map(|position| (position.symbol.clone(), position.shares))
@@ -1776,7 +1776,7 @@ mod tests {
         );
         let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
         assert_eq!(
-            connection
+            details
                 .quotes
                 .iter()
                 .map(|quotes| {
@@ -1799,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_view_lists_open_orders() {
+    fn connection_details_lists_open_orders() {
         // Track two orders, inserted out of order, only one of which has a permanent ID and a
         // cancellation attempt.
         let mut state = example_runtime_state();
@@ -1829,7 +1829,7 @@ mod tests {
         // Confirm the orders are sorted by order ID, with permanent IDs and times from the
         // persistent state.
         assert_eq!(
-            connection_view(&state)
+            connection_details(&state)
                 .open_orders
                 .iter()
                 .map(|order| {

@@ -76,7 +76,7 @@ const STYLE: &str = "\
 #[derive(Clone)]
 pub struct ConnectionReport {
     // The current connection's details, or `None` while the bot isn't connected
-    pub current: Option<Connection>,
+    pub current: Option<ConnectionDetails>,
 
     // What happened to the bot's connections and attempts to make them
     pub history: ConnectionHistory,
@@ -121,7 +121,7 @@ pub struct GatewayRestart {
 
 // These details describe the bot's current connection to Interactive Brokers.
 #[derive(Clone)]
-pub struct Connection {
+pub struct ConnectionDetails {
     // The most recently reported account equity including loan value, if any
     pub equity_with_loan_value: Option<f64>,
 
@@ -277,11 +277,11 @@ async fn serve_on(listener: TcpListener, status: Arc<Status>) -> io::Result<()> 
 
 // Respond with the status page, reporting on the connection as of this request.
 async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
-    let connection = (status.report)().await;
+    let report = (status.report)().await;
     Html(render(
         &status.started_at,
         status.dry_run,
-        &connection,
+        &report,
         &ZonedDateTime::now(),
     ))
 }
@@ -293,10 +293,9 @@ fn render(
     report: &ConnectionReport,
     now: &ZonedDateTime,
 ) -> String {
-    let details = report
-        .current
-        .as_ref()
-        .map_or_else(String::new, |connection| render_connection(connection, now));
+    let details = report.current.as_ref().map_or_else(String::new, |details| {
+        render_connection_details(details, now)
+    });
     format!(
         "\
 <!DOCTYPE html>
@@ -392,11 +391,11 @@ fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
     html
 }
 
-// Build the HTML for the details of a connection.
-fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
+// Build the HTML for the details of the current connection.
+fn render_connection_details(details: &ConnectionDetails, now: &ZonedDateTime) -> String {
     // List the positions, which are unknown until the initial snapshot completes. Text that comes
     // from outside the program, such as symbols, is escaped in every table.
-    let positions = match &connection.positions {
+    let positions = match &details.positions {
         Some(positions) => render_table(
             &["Symbol", "Shares"],
             positions
@@ -410,7 +409,7 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
     // List each contract's quotes, with the time of each side and the spread when both are known.
     let quotes = render_table(
         &["Symbol", "Bid", "Bid time", "Ask", "Ask time", "Spread"],
-        connection
+        details
             .quotes
             .iter()
             .map(|quotes| {
@@ -440,7 +439,7 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
             "Last cancellation attempt",
             "Reference",
         ],
-        connection
+        details
             .open_orders
             .iter()
             .map(|order| {
@@ -483,8 +482,8 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
     <h2>Open orders</h2>
     {orders}
 ",
-        format_amount(connection.equity_with_loan_value),
-        format_amount(connection.init_margin_req),
+        format_amount(details.equity_with_loan_value),
+        format_amount(details.init_margin_req),
     )
 }
 
@@ -554,8 +553,9 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Connection, ConnectionHistory, ConnectionReport, ContractQuotes, Failure, GatewayRestart,
-        OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
+        ConnectionDetails, ConnectionHistory, ConnectionReport, ContractQuotes, Failure,
+        GatewayRestart, OpenOrder, Position, Quote, Status, escape, render, serve_on,
+        serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -572,10 +572,10 @@ mod tests {
         text.parse().unwrap()
     }
 
-    // Build a connection with every detail present, a one-sided quote, and an open order whose text
-    // needs escaping.
-    fn example_connection() -> Connection {
-        Connection {
+    // Build connection details with every field present, a one-sided quote, and an open order whose
+    // text needs escaping.
+    fn example_connection_details() -> ConnectionDetails {
+        ConnectionDetails {
             equity_with_loan_value: Some(1234.5),
             init_margin_req: Some(67.891),
             positions: Some(vec![Position {
@@ -606,9 +606,9 @@ mod tests {
     }
 
     // Report a connection made at 10:00 with no history of disconnects or errors.
-    fn connected(connection: Connection) -> ConnectionReport {
+    fn connected(details: ConnectionDetails) -> ConnectionReport {
         ConnectionReport {
-            current: Some(connection),
+            current: Some(details),
             history: ConnectionHistory {
                 connected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
                 ..ConnectionHistory::default()
@@ -652,7 +652,7 @@ mod tests {
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
             false,
-            &connected(example_connection()),
+            &connected(example_connection_details()),
             &time("2026-12-12T10:32:03-05:00[-05:00]"),
         );
 
@@ -702,13 +702,13 @@ mod tests {
     #[test]
     fn render_spread() {
         // Confirm a two-sided quote shows its spread.
-        let mut connection = example_connection();
-        connection.quotes[0].ask = Some(Quote {
+        let mut details = example_connection_details();
+        details.quotes[0].ask = Some(Quote {
             price: 99.75,
             timestamp: "2026-12-12T15:31:30Z".parse().unwrap(),
         });
         let now = time("2026-12-12T10:32:00-05:00[-05:00]");
-        let html = render(&now, false, &connected(connection), &now);
+        let html = render(&now, false, &connected(details), &now);
 
         assert!(html.contains(concat!(
             "<td>2026-12-12 10:31:30 -05:00 (30s ago)</td>\n",
@@ -719,11 +719,11 @@ mod tests {
     #[test]
     fn render_order_times() {
         // Confirm an order's cancellation attempt is shown, and a missing creation time is unknown.
-        let mut connection = example_connection();
-        connection.open_orders[0].created_at = None;
-        connection.open_orders[0].last_cancelled_at = Some("2026-12-12T14:59:00Z".parse().unwrap());
+        let mut details = example_connection_details();
+        details.open_orders[0].created_at = None;
+        details.open_orders[0].last_cancelled_at = Some("2026-12-12T14:59:00Z".parse().unwrap());
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, false, &connected(connection), &now);
+        let html = render(&now, false, &connected(details), &now);
 
         assert!(html.contains(concat!(
             "<td>Unknown</td>\n",
@@ -734,10 +734,10 @@ mod tests {
     #[test]
     fn render_unassigned_perm_id() {
         // Confirm an order without a permanent ID says so.
-        let mut connection = example_connection();
-        connection.open_orders[0].perm_id = None;
+        let mut details = example_connection_details();
+        details.open_orders[0].perm_id = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, false, &connected(connection), &now);
+        let html = render(&now, false, &connected(details), &now);
 
         assert!(html.contains("<td>Not assigned</td>"));
     }
@@ -745,12 +745,12 @@ mod tests {
     #[test]
     fn render_empty_lists() {
         // Confirm empty positions, quotes, and orders are each shown as such.
-        let mut connection = example_connection();
-        connection.positions = Some(Vec::new());
-        connection.quotes.clear();
-        connection.open_orders.clear();
+        let mut details = example_connection_details();
+        details.positions = Some(Vec::new());
+        details.quotes.clear();
+        details.open_orders.clear();
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, false, &connected(connection), &now);
+        let html = render(&now, false, &connected(details), &now);
 
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
         assert_eq!(html.matches("<p>None</p>").count(), 3_usize);
@@ -760,12 +760,12 @@ mod tests {
     #[test]
     fn render_before_reports() {
         // Confirm details Interactive Brokers hasn't reported yet are shown as such.
-        let mut connection = example_connection();
-        connection.equity_with_loan_value = None;
-        connection.init_margin_req = None;
-        connection.positions = None;
+        let mut details = example_connection_details();
+        details.equity_with_loan_value = None;
+        details.init_margin_req = None;
+        details.positions = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, false, &connected(connection), &now);
+        let html = render(&now, false, &connected(details), &now);
 
         assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn render_reconnected() {
         // Render the page for a connection made after an earlier one ended with an error.
-        let mut report = connected(example_connection());
+        let mut report = connected(example_connection_details());
         report.history.disconnected_at = Some(time("2026-12-12T09:58:00-05:00[-05:00]"));
         report.history.last_error = Some(Failure {
             at: time("2026-12-12T09:58:00-05:00[-05:00]"),
@@ -897,7 +897,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(serve_on(
             listener,
-            example_status(connected(example_connection())),
+            example_status(connected(example_connection_details())),
         ));
 
         // Confirm the root path serves the page with the source's details.
