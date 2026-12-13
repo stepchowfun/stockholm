@@ -85,87 +85,87 @@ pub struct Args {
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
 // ordered by ID, which the status log and status page rely on to list entries in a stable order.
-pub(crate) struct VolatileState {
+pub struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier
-    pub(crate) open_orders: BTreeMap<i32, VolatileOrder>,
+    pub open_orders: BTreeMap<i32, VolatileOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes;
     // afterward, contracts absent from the map hold no position
-    pub(crate) positions: Option<BTreeMap<i32, Holding>>,
+    pub positions: Option<BTreeMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value
-    pub(crate) equity_with_loan_value: Option<f64>,
+    pub equity_with_loan_value: Option<f64>,
 
     // The most recently reported initial margin requirement
-    pub(crate) init_margin_req: Option<f64>,
+    pub init_margin_req: Option<f64>,
 
     // The most recent valid bid for each contract, keyed by contract ID
-    pub(crate) bids: BTreeMap<i32, Quote>,
+    pub bids: BTreeMap<i32, Quote>,
 
     // The most recent valid ask for each contract, keyed by contract ID
-    pub(crate) asks: BTreeMap<i32, Quote>,
+    pub asks: BTreeMap<i32, Quote>,
 }
 
 // This price is one side of a quote, paired with its source timestamp.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Quote {
+pub struct Quote {
     // The quoted price
-    pub(crate) price: f64,
+    pub price: f64,
 
     // The source timestamp of the quote
-    pub(crate) timestamp: Timestamp,
+    pub timestamp: Timestamp,
 }
 
 // This holding is the account's position in one contract.
-pub(crate) struct Holding {
+pub struct Holding {
     // The contract held
-    pub(crate) contract: Contract,
+    pub contract: Contract,
 
     // The number of shares held
-    pub(crate) shares: f64,
+    pub shares: f64,
 }
 
 // This runtime state keeps durable and connection-local data behind one lock.
-pub(crate) struct RuntimeState {
+pub struct RuntimeState {
     // The state serialized to disk and retained across connections
-    pub(crate) persistent: state::State,
+    pub persistent: state::State,
 
     // The state rebuilt from Interactive Brokers for each connection
-    pub(crate) volatile: VolatileState,
+    pub volatile: VolatileState,
 
     // This says whether orders and cancellations are only logged and state changes stay in memory.
     // It's a setting fixed for the whole run rather than state; it lives here so every function
     // that saves state can see it.
-    pub(crate) dry_run: bool,
+    pub dry_run: bool,
 
     // The contract this connection quotes and trades
-    pub(crate) trading_contract: Contract,
+    pub trading_contract: Contract,
 }
 
 // These connection-local details describe one open Stockholm order.
-pub(crate) struct VolatileOrder {
+pub struct VolatileOrder {
     // The stable Stockholm-generated reference attached to the order
-    pub(crate) order_ref: String,
+    pub order_ref: String,
 
     // The contract associated with this order
-    pub(crate) contract: Contract,
+    pub contract: Contract,
 
     // The order's limit price
-    pub(crate) price: f64,
+    pub price: f64,
 
     // Whether the order buys or sells shares
-    pub(crate) side: Side,
+    pub side: Side,
 
     // The number of shares filled so far
-    pub(crate) filled_shares: f64,
+    pub filled_shares: f64,
 
     // The number of shares still awaiting execution
-    pub(crate) remaining_shares: f64,
+    pub remaining_shares: f64,
 }
 
 // This direction distinguishes buy orders from sell orders.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Side {
+pub enum Side {
     Buy,
     Sell,
 }
@@ -204,7 +204,7 @@ fn save_state(state: &RuntimeState) -> io::Result<()> {
 }
 
 // Construct empty connection-local state before broker snapshots arrive.
-pub(crate) fn initial_volatile_state() -> VolatileState {
+pub fn initial_volatile_state() -> VolatileState {
     VolatileState {
         open_orders: BTreeMap::new(),
         positions: None,
