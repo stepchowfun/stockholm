@@ -353,9 +353,9 @@ async fn run_with_connection(
 
 // Read the connection's state for the status page.
 impl web::ConnectionSource for ConnectionStatus {
-    async fn connection(&self) -> web::ConnectionState {
+    async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
-        let (state, since, last_error) = {
+        let (state, disconnected_at, last_error) = {
             let slot = self.0.borrow();
             (
                 slot.state.upgrade(),
@@ -365,9 +365,14 @@ impl web::ConnectionSource for ConnectionStatus {
         };
 
         // Describe the connection if it's still alive.
-        match state {
-            Some(state) => web::ConnectionState::Connected(connection_view(&*state.read().await)),
-            None => web::ConnectionState::Disconnected { since, last_error },
+        let current = match state {
+            Some(state) => Some(connection_view(&*state.read().await)),
+            None => None,
+        };
+        web::ConnectionReport {
+            current,
+            disconnected_at,
+            last_error,
         }
     }
 }
@@ -1440,7 +1445,7 @@ mod tests {
     };
     use crate::{
         state,
-        web::{self, ConnectionSource, ConnectionState},
+        web::{self, ConnectionSource},
     };
     use clap::Parser;
     use ibapi::{
@@ -1986,29 +1991,20 @@ mod tests {
         // Confirm there's no connection before any state is registered.
         let (connection_slot, receiver) = watch::channel(ConnectionSlot::default());
         let status = ConnectionStatus(receiver);
-        assert!(matches!(
-            status.connection().await,
-            ConnectionState::Disconnected {
-                since: None,
-                last_error: None,
-            },
-        ));
+        let report = status.connection().await;
+        assert!(report.current.is_none());
+        assert!(report.disconnected_at.is_none());
+        assert!(report.last_error.is_none());
 
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
         connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&state));
-        assert!(matches!(
-            status.connection().await,
-            ConnectionState::Connected(_),
-        ));
+        assert!(status.connection().await.current.is_some());
 
         // Drop the state, as when a connection ends, and confirm the page sees no connection, even
         // before the end of the connection is recorded.
         drop(state);
-        assert!(matches!(
-            status.connection().await,
-            ConnectionState::Disconnected { .. },
-        ));
+        assert!(status.connection().await.current.is_none());
 
         // Record the end of the connection and its error, and confirm the page sees them.
         let disconnected_at = ZonedDateTime::now();
@@ -2019,11 +2015,10 @@ mod tests {
                 reason: "Connection reset".to_string(),
             });
         });
-        let ConnectionState::Disconnected { since, last_error } = status.connection().await else {
-            panic!("The connection should be reported as ended.");
-        };
-        assert_eq!(since, Some(disconnected_at.clone()));
-        let last_error = last_error.unwrap();
+        let report = status.connection().await;
+        assert!(report.current.is_none());
+        assert_eq!(report.disconnected_at, Some(disconnected_at.clone()));
+        let last_error = report.last_error.unwrap();
         assert_eq!(last_error.at, disconnected_at);
         assert_eq!(last_error.reason, "Connection reset");
     }
