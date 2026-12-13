@@ -14,6 +14,7 @@ use log::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    fmt::{self, Display, Formatter},
     io, mem,
     sync::{Arc, Weak},
 };
@@ -164,6 +165,16 @@ struct VolatileOrder {
 enum Side {
     Buy,
     Sell,
+}
+
+// Name the direction as it appears in logs and on the status page.
+impl Display for Side {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        })
+    }
 }
 
 // Supply the same defaults when the run subcommand is omitted.
@@ -322,10 +333,7 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
                 .iter()
                 .find(|persistent| persistent.order_ref == order.order_ref)
                 .and_then(|persistent| persistent.perm_id),
-            side: match order.side {
-                Side::Buy => "Buy",
-                Side::Sell => "Sell",
-            },
+            side: order.side.to_string(),
             symbol: order.contract.symbol.as_str().to_string(),
             price: order.price,
             filled_shares: order.filled_shares,
@@ -715,12 +723,9 @@ fn format_open_orders(open_orders: &HashMap<i32, VolatileOrder>) -> String {
     let open_orders = open_orders
         .into_iter()
         .map(|(_, order)| {
-            let side = match order.side {
-                Side::Buy => "buy",
-                Side::Sell => "sell",
-            };
             format!(
-                "{side} {} @ ${:.2} ({} filled, {} remaining)",
+                "{} {} @ ${:.2} ({} filled, {} remaining)",
+                order.side,
                 order.contract.symbol,
                 order.price,
                 order.filled_shares,
@@ -1319,10 +1324,10 @@ mod tests {
     use super::{
         Args, ConnectionStatus, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        calculate_order_limits, clear_stale_quote_prices, data_or_resync, initial_volatile_state,
-        order_missing_at_ibkr, remove_open_order, require_early_session_support,
-        resolve_contract_id, round_down_to_cent, round_up_to_cent, update_account_metric,
-        update_quote,
+        calculate_order_limits, clear_stale_quote_prices, data_or_resync, format_open_orders,
+        initial_volatile_state, order_missing_at_ibkr, remove_open_order,
+        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
+        update_account_metric, update_quote,
     };
     use crate::{state, web::ConnectionSource};
     use clap::Parser;
@@ -1702,6 +1707,35 @@ mod tests {
         assert_eq!(state.volatile.init_margin_req, Some(234.5_f64));
     }
 
+    #[test]
+    fn format_open_orders_by_order_id() {
+        // Describe a buy and a sell, inserted out of order.
+        let mut open_orders = HashMap::new();
+        for (order_id, side, price) in [(9_i32, Side::Sell, 10.5_f64), (3_i32, Side::Buy, 9.25_f64)]
+        {
+            open_orders.insert(
+                order_id,
+                VolatileOrder {
+                    order_ref: format!("stockholm:{order_id}"),
+                    contract: Contract::stock("AAPL").build(),
+                    price,
+                    side,
+                    filled_shares: 1.0,
+                    remaining_shares: 2.0,
+                },
+            );
+        }
+
+        // Confirm each order is described in order ID order with its side in lowercase.
+        assert_eq!(
+            format_open_orders(&open_orders),
+            concat!(
+                "[buy AAPL @ $9.25 (1 filled, 2 remaining), ",
+                "sell AAPL @ $10.50 (1 filled, 2 remaining)]",
+            ),
+        );
+    }
+
     #[tokio::test]
     async fn connection_status_follows_state_lifetime() {
         // Track two orders, inserted out of order, in a connection's state, with a permanent ID
@@ -1753,14 +1787,14 @@ mod tests {
                     (
                         order.order_id,
                         order.perm_id,
-                        order.side,
+                        order.side.as_str(),
                         order.symbol.as_str(),
                     )
                 })
                 .collect::<Vec<_>>(),
             [
-                (3_i32, None, "Buy", "AAPL"),
-                (9_i32, Some(90_i64), "Sell", "AAPL"),
+                (3_i32, None, "buy", "AAPL"),
+                (9_i32, Some(90_i64), "sell", "AAPL"),
             ],
         );
 

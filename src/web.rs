@@ -28,7 +28,7 @@ pub struct OpenOrder {
     pub perm_id: Option<i64>,
 
     // Whether the order buys or sells shares.
-    pub side: &'static str,
+    pub side: String,
 
     // The symbol of the traded contract.
     pub symbol: String,
@@ -262,7 +262,7 @@ mod tests {
             open_orders: vec![OpenOrder {
                 order_id: 7_i32,
                 perm_id: Some(42_i64),
-                side: "Buy",
+                side: "buy".to_string(),
                 symbol: "A<B>".to_string(),
                 price: 123.4,
                 filled_shares: 1.0,
@@ -307,7 +307,7 @@ mod tests {
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (32m 3s ago)</dd>"));
         assert!(html.contains("<td>7</td>"));
         assert!(html.contains("<td>42</td>"));
-        assert!(html.contains("<td>Buy</td>"));
+        assert!(html.contains("<td>buy</td>"));
         assert!(html.contains("<td>A&lt;B&gt;</td>"));
         assert!(html.contains("<td>123.40</td>"));
         assert!(html.contains("<td>stockholm:&quot;x&quot;&amp;&#39;y&#39;</td>"));
