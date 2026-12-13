@@ -506,7 +506,7 @@ mod tests {
     use jiff::ZonedDateTime;
     use std::{
         collections::BTreeMap,
-        io::{Read, Write},
+        io::{self, Read, Write},
         net::{self, SocketAddr, TcpStream},
         sync::{Arc, Weak},
     };
@@ -601,17 +601,23 @@ mod tests {
         (status, state, history)
     }
 
-    // Send a bare HTTP request to the address and return the raw response.
-    fn request(address: SocketAddr, path: &str) -> String {
-        let mut stream = TcpStream::connect(address).unwrap();
+    // Send a bare HTTP request to the address and return the raw response, giving up on a response
+    // that doesn't finish within a few seconds.
+    fn try_request(address: SocketAddr, path: &str) -> io::Result<String> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         write!(
             stream,
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .unwrap();
+        )?;
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    // Send a bare HTTP request to the address and return the raw response.
+    fn request(address: SocketAddr, path: &str) -> String {
+        try_request(address, path).unwrap()
     }
 
     #[test]
@@ -977,18 +983,27 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // Free the port, then wait for a later attempt to bind it.
+        // Free the port, then fetch the page until a later attempt to bind the port serves it. Once
+        // freed, the port can briefly be taken by something else, such as another test's server or
+        // a connection to itself, so only this server's page counts.
         drop(blocker);
-        while tokio::net::TcpStream::connect(address).await.is_err() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let response = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let response = tokio::task::spawn_blocking(move || try_request(address, "/"))
+                    .await
+                    .unwrap();
+                if let Ok(response) = response
+                    && response.contains("<dd>Not connected yet</dd>")
+                {
+                    return response;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
 
         // Confirm the page is served.
-        let response = tokio::task::spawn_blocking(move || request(address, "/"))
-            .await
-            .unwrap();
-
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.contains("<dd>Not connected yet</dd>"));
     }
 }
