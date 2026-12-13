@@ -175,6 +175,12 @@ pub struct OpenOrder {
     // The number of shares still awaiting execution
     pub remaining_shares: f64,
 
+    // When Stockholm created or first observed the order, if it has a record of it
+    pub created_at: Option<Timestamp>,
+
+    // When Stockholm most recently tried to cancel the order, if it has
+    pub last_cancelled_at: Option<Timestamp>,
+
     // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
 }
@@ -189,14 +195,26 @@ struct Status<S> {
     // When the process started
     started_at: ZonedDateTime,
 
+    // Whether orders and cancellations are only logged rather than sent
+    dry_run: bool,
+
     // Where to get the report on the connection
     source: S,
 }
 
 // Serve the status page, retrying instead of failing so trading is unaffected and the page comes up
 // once the address can be bound, e.g., after a network interface appears at boot.
-pub async fn serve<S: ConnectionSource>(address: String, started_at: ZonedDateTime, source: S) {
-    let status = Arc::new(Status { started_at, source });
+pub async fn serve<S: ConnectionSource>(
+    address: String,
+    started_at: ZonedDateTime,
+    dry_run: bool,
+    source: S,
+) {
+    let status = Arc::new(Status {
+        started_at,
+        dry_run,
+        source,
+    });
     serve_with_retries(&address, status, BIND_RETRY_DELAY).await;
 }
 
@@ -240,13 +258,19 @@ async fn status_page<S: ConnectionSource>(State(status): State<Arc<Status<S>>>) 
     let connection = status.source.connection().await;
     Html(render(
         &status.started_at,
+        status.dry_run,
         &connection,
         &ZonedDateTime::now(),
     ))
 }
 
 // Build the HTML for the status page.
-fn render(started_at: &ZonedDateTime, report: &ConnectionReport, now: &ZonedDateTime) -> String {
+fn render(
+    started_at: &ZonedDateTime,
+    dry_run: bool,
+    report: &ConnectionReport,
+    now: &ZonedDateTime,
+) -> String {
     let details = report
         .current
         .as_ref()
@@ -265,12 +289,22 @@ fn render(started_at: &ZonedDateTime, report: &ConnectionReport, now: &ZonedDate
   <body>
     <h1>Stockholm</h1>
     <dl>
+      <dt>Version</dt>
+      <dd>{}</dd>
+      <dt>Mode</dt>
+      <dd>{}</dd>
       <dt>Started</dt>
       <dd>{}</dd>
 {}    </dl>
 {details}  </body>
 </html>
 ",
+        env!("CARGO_PKG_VERSION"),
+        if dry_run {
+            "Dry run: orders and cancellations are only logged"
+        } else {
+            "Live"
+        },
         format_past_time(started_at, now),
         render_summary(report, now),
     )
@@ -338,9 +372,9 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
         None => "<p>Unknown until the initial snapshot completes.</p>".to_string(),
     };
 
-    // List each contract's quotes, with the time of each side.
+    // List each contract's quotes, with the time of each side and the spread when both are known.
     let quotes = render_table(
-        &["Symbol", "Bid", "Bid time", "Ask", "Ask time"],
+        &["Symbol", "Bid", "Bid time", "Ask", "Ask time", "Spread"],
         connection
             .quotes
             .iter()
@@ -348,6 +382,10 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
                 let mut row = vec![escape(&quotes.symbol)];
                 row.extend(quote_cells(quotes.bid.as_ref(), now));
                 row.extend(quote_cells(quotes.ask.as_ref(), now));
+                row.push(match (&quotes.bid, &quotes.ask) {
+                    (Some(bid), Some(ask)) => format!("{:.2}", ask.price - bid.price),
+                    _ => String::new(),
+                });
                 row
             })
             .collect(),
@@ -363,6 +401,8 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
             "Limit price",
             "Filled",
             "Remaining",
+            "Created",
+            "Last cancellation attempt",
             "Reference",
         ],
         connection
@@ -379,6 +419,14 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
                     format!("{:.2}", order.price),
                     order.filled_shares.to_string(),
                     order.remaining_shares.to_string(),
+                    order.created_at.map_or_else(
+                        || "Unknown".to_string(),
+                        |created_at| format_past_timestamp(created_at, now),
+                    ),
+                    order.last_cancelled_at.map_or_else(
+                        || "Never".to_string(),
+                        |cancelled_at| format_past_timestamp(cancelled_at, now),
+                    ),
                     escape(&order.order_ref),
                 ]
             })
@@ -418,10 +466,7 @@ fn quote_cells(quote: Option<&Quote>, now: &ZonedDateTime) -> [String; 2] {
     match quote {
         Some(quote) => [
             format!("{:.2}", quote.price),
-            format_past_time(
-                &quote.timestamp.to_zoned_datetime(now.time_zone().clone()),
-                now,
-            ),
+            format_past_timestamp(quote.timestamp, now),
         ],
         None => ["None".to_string(), String::new()],
     }
@@ -455,6 +500,11 @@ fn render_table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
 fn format_past_time(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
     let elapsed = SignedDuration::from_secs(now.duration_since(time).as_secs());
     format!("{} ({elapsed:#} ago)", time.strftime(TIMESTAMP_FORMAT))
+}
+
+// Format an instant in the page's time zone, with how long ago it was.
+fn format_past_timestamp(timestamp: Timestamp, now: &ZonedDateTime) -> String {
+    format_past_time(&timestamp.to_zoned_datetime(now.time_zone().clone()), now)
 }
 
 // Escape text for use in HTML.
@@ -524,6 +574,8 @@ mod tests {
                 price: 123.4,
                 filled_shares: 1.0,
                 remaining_shares: 2.0,
+                created_at: Some("2026-12-12T15:20:00Z".parse().unwrap()),
+                last_cancelled_at: None,
                 order_ref: "stockholm:\"x\"&'y'".to_string(),
             }],
         }
@@ -550,6 +602,7 @@ mod tests {
     fn example_status(report: ConnectionReport) -> Arc<Status<FixedSource>> {
         Arc::new(Status {
             started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
+            dry_run: false,
             source: FixedSource(report),
         })
     }
@@ -572,11 +625,14 @@ mod tests {
         // Render the page an hour and a bit after the process started.
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
             &connected(example_connection()),
             &time("2026-12-12T10:32:03-05:00[-05:00]"),
         );
 
-        // Confirm the times and their ages.
+        // Confirm the version, the mode, and the times with their ages.
+        assert!(html.contains(concat!("<dd>", env!("CARGO_PKG_VERSION"), "</dd>")));
+        assert!(html.contains("<dd>Live</dd>"));
         assert!(html.contains("<dd>2026-12-12 09:30:00 -05:00 (1h 2m 3s ago)</dd>"));
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (32m 3s ago)</dd>"));
 
@@ -591,6 +647,7 @@ mod tests {
             "          <td>99.50</td>\n",
             "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>\n",
             "          <td>None</td>\n",
+            "          <td></td>\n",
             "          <td></td>",
         )));
 
@@ -600,7 +657,52 @@ mod tests {
         assert!(html.contains("<td>buy</td>"));
         assert!(html.contains("<td>A&lt;B&gt;</td>"));
         assert!(html.contains("<td>123.40</td>"));
+        assert!(html.contains(concat!(
+            "<td>2026-12-12 10:20:00 -05:00 (12m 3s ago)</td>\n",
+            "          <td>Never</td>",
+        )));
         assert!(html.contains("<td>stockholm:&quot;x&quot;&amp;&#39;y&#39;</td>"));
+    }
+
+    #[test]
+    fn render_dry_run() {
+        // Confirm the page says when orders and cancellations are only logged.
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let html = render(&now, true, &never_connected(), &now);
+
+        assert!(html.contains("<dd>Dry run: orders and cancellations are only logged</dd>"));
+    }
+
+    #[test]
+    fn render_spread() {
+        // Confirm a two-sided quote shows its spread.
+        let mut connection = example_connection();
+        connection.quotes[0].ask = Some(Quote {
+            price: 99.75,
+            timestamp: "2026-12-12T15:31:30Z".parse().unwrap(),
+        });
+        let now = time("2026-12-12T10:32:00-05:00[-05:00]");
+        let html = render(&now, false, &connected(connection), &now);
+
+        assert!(html.contains(concat!(
+            "<td>2026-12-12 10:31:30 -05:00 (30s ago)</td>\n",
+            "          <td>0.25</td>",
+        )));
+    }
+
+    #[test]
+    fn render_order_times() {
+        // Confirm an order's cancellation attempt is shown, and a missing creation time is unknown.
+        let mut connection = example_connection();
+        connection.open_orders[0].created_at = None;
+        connection.open_orders[0].last_cancelled_at = Some("2026-12-12T14:59:00Z".parse().unwrap());
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let html = render(&now, false, &connected(connection), &now);
+
+        assert!(html.contains(concat!(
+            "<td>Unknown</td>\n",
+            "          <td>2026-12-12 09:59:00 -05:00 (1m ago)</td>",
+        )));
     }
 
     #[test]
@@ -609,7 +711,7 @@ mod tests {
         let mut connection = example_connection();
         connection.open_orders[0].perm_id = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, &connected(connection), &now);
+        let html = render(&now, false, &connected(connection), &now);
 
         assert!(html.contains("<td>Not assigned</td>"));
     }
@@ -622,7 +724,7 @@ mod tests {
         connection.quotes.clear();
         connection.open_orders.clear();
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, &connected(connection), &now);
+        let html = render(&now, false, &connected(connection), &now);
 
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
         assert_eq!(html.matches("<p>None</p>").count(), 3_usize);
@@ -637,7 +739,7 @@ mod tests {
         connection.init_margin_req = None;
         connection.positions = None;
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, &connected(connection), &now);
+        let html = render(&now, false, &connected(connection), &now);
 
         assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
@@ -648,6 +750,7 @@ mod tests {
         // Render the page some time after a connection ended and a later attempt failed.
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
             &ConnectionReport {
                 current: None,
                 disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
@@ -684,6 +787,7 @@ mod tests {
         };
         let html = render(
             &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
             &report,
             &time("2026-12-12T10:00:00-05:00[-05:00]"),
         );
@@ -703,7 +807,7 @@ mod tests {
     fn render_never_connected() {
         // Confirm the page says there hasn't been a connection yet, without an error to report.
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, &never_connected(), &now);
+        let html = render(&now, false, &never_connected(), &now);
 
         assert!(html.contains("<dd>Not connected yet</dd>"));
         assert!(!html.contains("Last error"));

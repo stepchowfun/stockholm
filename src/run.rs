@@ -241,6 +241,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
+        args.dry_run,
         connection_slot_receiver,
     ));
 
@@ -408,25 +409,31 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         })
         .collect();
 
-    // List the open orders by order ID, with permanent IDs from the persistent state.
+    // List the open orders by order ID, with permanent IDs and times from the persistent state.
     let open_orders = state
         .volatile
         .open_orders
         .iter()
-        .map(|(order_id, order)| web::OpenOrder {
-            order_id: *order_id,
-            perm_id: state
+        .map(|(order_id, order)| {
+            let persistent = state
                 .persistent
                 .open_orders
                 .iter()
-                .find(|persistent| persistent.order_ref == order.order_ref)
-                .and_then(|persistent| persistent.perm_id),
-            side: order.side.to_string(),
-            symbol: order.contract.symbol.as_str().to_string(),
-            price: order.price,
-            filled_shares: order.filled_shares,
-            remaining_shares: order.remaining_shares,
-            order_ref: order.order_ref.clone(),
+                .find(|persistent| persistent.order_ref == order.order_ref);
+            web::OpenOrder {
+                order_id: *order_id,
+                perm_id: persistent.and_then(|persistent| persistent.perm_id),
+                side: order.side.to_string(),
+                symbol: order.contract.symbol.as_str().to_string(),
+                price: order.price,
+                filled_shares: order.filled_shares,
+                remaining_shares: order.remaining_shares,
+                created_at: persistent.and_then(|persistent| timestamp_view(persistent.created_at)),
+                last_cancelled_at: persistent
+                    .and_then(|persistent| persistent.last_cancelled_at)
+                    .and_then(timestamp_view),
+                order_ref: order.order_ref.clone(),
+            }
         })
         .collect();
     web::Connection {
@@ -439,14 +446,20 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
     }
 }
 
-// Describe one side of a quote for the status page. Quote timestamps come from the broker's clock,
-// well within the range of times the page can show, so one that can't be converted is corrupt and
-// is treated like a missing quote.
+// Describe one side of a quote for the status page. A quote whose timestamp can't be converted is
+// treated like a missing quote.
 fn quote_view(quote: &Quote) -> Option<web::Quote> {
     Some(web::Quote {
         price: quote.price,
-        timestamp: Timestamp::from_nanosecond(quote.timestamp.unix_timestamp_nanos()).ok()?,
+        timestamp: timestamp_view(quote.timestamp)?,
     })
+}
+
+// Convert a time for the status page. Times come from the broker's clock or this machine's, well
+// within the range of times the page can show, so one that can't be converted is corrupt and is
+// treated like a missing time.
+fn timestamp_view(time: OffsetDateTime) -> Option<Timestamp> {
+    Timestamp::from_nanosecond(time.unix_timestamp_nanos()).ok()
 }
 
 // Reject gateways too old for orders that include the EARLY session.
@@ -1922,7 +1935,8 @@ mod tests {
 
     #[test]
     fn connection_view_lists_open_orders() {
-        // Track two orders, inserted out of order, only one of which has a permanent ID.
+        // Track two orders, inserted out of order, only one of which has a permanent ID and a
+        // cancellation attempt.
         let mut state = example_runtime_state();
         for (order_id, side, perm_id) in
             [(9_i32, Side::Sell, Some(90_i64)), (3_i32, Side::Buy, None)]
@@ -1931,7 +1945,8 @@ mod tests {
                 order_ref: format!("stockholm:{order_id}"),
                 perm_id,
                 created_at: OffsetDateTime::UNIX_EPOCH,
-                last_cancelled_at: None,
+                last_cancelled_at: perm_id
+                    .map(|_| OffsetDateTime::UNIX_EPOCH + Duration::minutes(1)),
             });
             state.volatile.open_orders.insert(
                 order_id,
@@ -1946,7 +1961,8 @@ mod tests {
             );
         }
 
-        // Confirm the orders are sorted by order ID, with permanent IDs from the persistent state.
+        // Confirm the orders are sorted by order ID, with permanent IDs and times from the
+        // persistent state.
         assert_eq!(
             connection_view(&state)
                 .open_orders
@@ -1957,12 +1973,28 @@ mod tests {
                         order.perm_id,
                         order.side.clone(),
                         order.symbol.clone(),
+                        order.created_at,
+                        order.last_cancelled_at,
                     )
                 })
                 .collect::<Vec<_>>(),
             [
-                (3_i32, None, "buy".to_string(), "AAPL".to_string()),
-                (9_i32, Some(90_i64), "sell".to_string(), "AAPL".to_string()),
+                (
+                    3_i32,
+                    None,
+                    "buy".to_string(),
+                    "AAPL".to_string(),
+                    Some(Timestamp::UNIX_EPOCH),
+                    None,
+                ),
+                (
+                    9_i32,
+                    Some(90_i64),
+                    "sell".to_string(),
+                    "AAPL".to_string(),
+                    Some(Timestamp::UNIX_EPOCH),
+                    Some(Timestamp::from_second(60_i64).unwrap()),
+                ),
             ],
         );
     }
