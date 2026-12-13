@@ -4,6 +4,7 @@ mod market_data;
 mod run;
 mod state;
 mod train;
+mod web;
 
 use clap::{ArgAction, Parser, Subcommand as ClapSubcommand};
 use env_logger::{Builder, fmt::style::Effects};
@@ -14,6 +15,9 @@ use std::{env, error::Error, io::Write, str::FromStr};
 // These defaults select the instrument and operational log verbosity.
 const DEFAULT_SYMBOL: &str = "AAPL";
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Debug;
+
+// This format is used for timestamps shown to operators.
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S %:z";
 
 // Set up timestamped, leveled logging for operational output.
 fn set_up_logging() {
@@ -33,7 +37,7 @@ fn set_up_logging() {
             writeln!(
                 buf,
                 "{style}[{} {}]{style:#} {}",
-                ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z"),
+                ZonedDateTime::now().strftime(TIMESTAMP_FORMAT),
                 record.level(),
                 record.args(),
             )
