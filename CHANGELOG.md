@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.73] - 2026-12-13
+
+### Added
+
+- Add the `screen` subcommand, which lists the US stocks on major exchanges that rose and fell the most since the previous close (five of each by default), among those priced at $10 or more with at least 1,000,000 shares traded today. Use `--count`, `--min-price`, and `--min-volume` to change those. It uses Interactive Brokers' market scanner, then snapshots each stock's market data to show its last price, previous close, change, and volume. The same screen is available to the trading bot as a function.
+
 ## [0.2.72] - 2026-12-13
 
 ### Changed
