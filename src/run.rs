@@ -89,33 +89,33 @@ pub struct Args {
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
 // ordered by ID, which the status log and status page rely on to list entries in a stable order.
 struct VolatileState {
-    // Details for open orders, keyed by their connection-specific order identifier.
+    // Details for open orders, keyed by their connection-specific order identifier
     open_orders: BTreeMap<i32, VolatileOrder>,
 
-    // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
-    // Afterward, contracts absent from the map hold no position.
+    // Current positions keyed by contract ID, or `None` until the initial snapshot completes;
+    // afterward, contracts absent from the map hold no position
     positions: Option<BTreeMap<i32, Holding>>,
 
-    // The most recently reported account equity including loan value.
+    // The most recently reported account equity including loan value
     equity_with_loan_value: Option<f64>,
 
-    // The most recently reported initial margin requirement.
+    // The most recently reported initial margin requirement
     init_margin_req: Option<f64>,
 
-    // The most recent valid bid for each contract, keyed by contract ID.
+    // The most recent valid bid for each contract, keyed by contract ID
     bids: BTreeMap<i32, Quote>,
 
-    // The most recent valid ask for each contract, keyed by contract ID.
+    // The most recent valid ask for each contract, keyed by contract ID
     asks: BTreeMap<i32, Quote>,
 }
 
 // This price is one side of a quote, paired with its source timestamp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Quote {
-    // The quoted price.
+    // The quoted price
     price: f64,
 
-    // The source timestamp of the quote.
+    // The source timestamp of the quote
     timestamp: OffsetDateTime,
 }
 
@@ -130,15 +130,15 @@ struct Holding {
 
 // This runtime state keeps durable and connection-local data behind one lock.
 struct RuntimeState {
-    // The state serialized to disk and retained across connections.
+    // The state serialized to disk and retained across connections
     persistent: state::State,
 
-    // The state rebuilt from Interactive Brokers for each connection.
+    // The state rebuilt from Interactive Brokers for each connection
     volatile: VolatileState,
 
-    // Whether orders and cancellations are only logged and state changes stay in memory. This is a
-    // setting fixed for the whole run rather than state; it lives here so every function that
-    // saves state can see it.
+    // This says whether orders and cancellations are only logged and state changes stay in memory.
+    // It's a setting fixed for the whole run rather than state; it lives here so every function
+    // that saves state can see it.
     dry_run: bool,
 
     // When the run loop iteration that created this state started
@@ -164,22 +164,22 @@ struct ConnectionSlot {
 
 // These connection-local details describe one open Stockholm order.
 struct VolatileOrder {
-    // The stable Stockholm-generated reference attached to the order.
+    // The stable Stockholm-generated reference attached to the order
     order_ref: String,
 
-    // The contract associated with this order.
+    // The contract associated with this order
     contract: Contract,
 
-    // The order's limit price.
+    // The order's limit price
     price: f64,
 
-    // Whether the order buys or sells shares.
+    // Whether the order buys or sells shares
     side: Side,
 
-    // The number of shares filled so far.
+    // The number of shares filled so far
     filled_shares: f64,
 
-    // The number of shares still awaiting execution.
+    // The number of shares still awaiting execution
     remaining_shares: f64,
 }
 
