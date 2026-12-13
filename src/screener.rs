@@ -48,7 +48,7 @@ const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 const DEFAULT_MAX_IV_RANK: f64 = 40.0_f64;
-const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 1_000;
+const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 10_000;
 
 // These arguments say how many movers to find in each direction and which stocks qualify.
 #[derive(ClapArgs, Clone, Debug, PartialEq)]
@@ -366,7 +366,7 @@ mod tests {
         assert!((cli.args.min_price - 10.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_volume, 1_000_000);
         assert!((cli.args.max_iv_rank - 40.0_f64).abs() < f64::EPSILON);
-        assert_eq!(cli.args.min_average_option_volume, 1_000);
+        assert_eq!(cli.args.min_average_option_volume, 10_000);
     }
 
     #[test]
