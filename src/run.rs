@@ -380,9 +380,8 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
     // List the positions by contract ID, once the initial snapshot completes.
     let positions = state.volatile.positions.as_ref().map(|positions| {
         positions
-            .iter()
-            .map(|(contract_id, holding)| web::Position {
-                contract_id: *contract_id,
+            .values()
+            .map(|holding| web::Position {
                 symbol: holding.contract.symbol.as_str().to_string(),
                 shares: holding.shares,
             })
@@ -399,7 +398,6 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|contract_id| web::ContractQuotes {
-            contract_id,
             symbol: if contract_id == state.trading_contract.contract_id {
                 state.trading_contract.symbol.as_str().to_string()
             } else {
@@ -1890,18 +1888,12 @@ mod tests {
             connection.positions.map(|positions| {
                 positions
                     .iter()
-                    .map(|position| {
-                        (
-                            position.contract_id,
-                            position.symbol.clone(),
-                            position.shares,
-                        )
-                    })
+                    .map(|position| (position.symbol.clone(), position.shares))
                     .collect::<Vec<_>>()
             }),
             Some(vec![
-                (101_i32, "VGT".to_string(), 5.0_f64),
-                (102_i32, "AAPL".to_string(), 7.0_f64),
+                ("VGT".to_string(), 5.0_f64),
+                ("AAPL".to_string(), 7.0_f64),
             ]),
         );
         let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
@@ -1911,7 +1903,6 @@ mod tests {
                 .iter()
                 .map(|quotes| {
                     (
-                        quotes.contract_id,
                         quotes.symbol.as_str(),
                         quotes.bid.as_ref().map(|bid| (bid.price, bid.timestamp)),
                         quotes.ask.as_ref().map(|ask| (ask.price, ask.timestamp)),
@@ -1919,9 +1910,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             [
-                (101_i32, "Unknown", None, Some((10.1_f64, quoted_at))),
+                ("Unknown", None, Some((10.1_f64, quoted_at))),
                 (
-                    102_i32,
                     "AAPL",
                     Some((20.0_f64, quoted_at)),
                     Some((20.1_f64, quoted_at)),

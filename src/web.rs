@@ -121,9 +121,6 @@ pub struct Connection {
 // This position is the number of shares the account holds in one contract.
 #[derive(Clone)]
 pub struct Position {
-    // The contract's identifier
-    pub contract_id: i32,
-
     // The contract's symbol
     pub symbol: String,
 
@@ -134,9 +131,6 @@ pub struct Position {
 // These quotes are the most recent valid bid and ask for one contract.
 #[derive(Clone)]
 pub struct ContractQuotes {
-    // The contract's identifier
-    pub contract_id: i32,
-
     // The contract's symbol
     pub symbol: String,
 
@@ -335,16 +329,10 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
     // from outside the program, such as symbols, is escaped in every table.
     let positions = match &connection.positions {
         Some(positions) => render_table(
-            &["Contract ID", "Symbol", "Shares"],
+            &["Symbol", "Shares"],
             positions
                 .iter()
-                .map(|position| {
-                    vec![
-                        position.contract_id.to_string(),
-                        escape(&position.symbol),
-                        position.shares.to_string(),
-                    ]
-                })
+                .map(|position| vec![escape(&position.symbol), position.shares.to_string()])
                 .collect(),
         ),
         None => "<p>Unknown until the initial snapshot completes.</p>".to_string(),
@@ -352,19 +340,12 @@ fn render_connection(connection: &Connection, now: &ZonedDateTime) -> String {
 
     // List each contract's quotes, with the time of each side.
     let quotes = render_table(
-        &[
-            "Contract ID",
-            "Symbol",
-            "Bid",
-            "Bid time",
-            "Ask",
-            "Ask time",
-        ],
+        &["Symbol", "Bid", "Bid time", "Ask", "Ask time"],
         connection
             .quotes
             .iter()
             .map(|quotes| {
-                let mut row = vec![quotes.contract_id.to_string(), escape(&quotes.symbol)];
+                let mut row = vec![escape(&quotes.symbol)];
                 row.extend(quote_cells(quotes.bid.as_ref(), now));
                 row.extend(quote_cells(quotes.ask.as_ref(), now));
                 row
@@ -450,7 +431,7 @@ fn quote_cells(quote: Option<&Quote>, now: &ZonedDateTime) -> [String; 2] {
 // include in HTML.
 fn render_table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
     if rows.is_empty() {
-        return "<p>None.</p>".to_string();
+        return "<p>None</p>".to_string();
     }
 
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
@@ -524,12 +505,10 @@ mod tests {
             equity_with_loan_value: Some(1234.5),
             init_margin_req: Some(67.891),
             positions: Some(vec![Position {
-                contract_id: 265_598_i32,
                 symbol: "P&Q".to_string(),
                 shares: 12.0,
             }]),
             quotes: vec![ContractQuotes {
-                contract_id: 265_598_i32,
                 symbol: "P&Q".to_string(),
                 bid: Some(Quote {
                     price: 99.5,
@@ -606,14 +585,9 @@ mod tests {
         assert!(html.contains("<dd>67.89</dd>"));
 
         // Confirm the position and the quote, whose time is shown in the page's time zone.
+        assert!(html.contains(concat!("<td>P&amp;Q</td>\n", "          <td>12</td>")));
         assert!(html.contains(concat!(
-            "<td>265598</td>\n",
-            "          <td>P&amp;Q</td>\n",
-            "          <td>12</td>",
-        )));
-        assert!(html.contains(concat!(
-            "<td>265598</td>\n",
-            "          <td>P&amp;Q</td>\n",
+            "<td>P&amp;Q</td>\n",
             "          <td>99.50</td>\n",
             "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>\n",
             "          <td>None</td>\n",
@@ -651,7 +625,7 @@ mod tests {
         let html = render(&now, &connected(connection), &now);
 
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
-        assert_eq!(html.matches("<p>None.</p>").count(), 3_usize);
+        assert_eq!(html.matches("<p>None</p>").count(), 3_usize);
         assert!(!html.contains("<table>"));
     }
 

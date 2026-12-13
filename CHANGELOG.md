@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.66] - 2026-12-13
+
+### Changed
+
+- Remove the contract ID column from the status page's positions and quotes tables, and drop the trailing period from the "None" shown for empty tables.
+
 ## [0.2.65] - 2026-12-12
 
 ### Added
