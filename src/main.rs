@@ -1,4 +1,5 @@
 mod backtest;
+mod connection;
 mod count;
 mod eastern_time;
 mod gateway_watchdog;

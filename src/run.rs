@@ -1,6 +1,4 @@
-use crate::{
-    DEFAULT_SYMBOL, count::count, eastern_time::eastern_time, gateway_watchdog, state, web,
-};
+use crate::{DEFAULT_SYMBOL, connection, eastern_time::eastern_time, state, web};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -12,7 +10,7 @@ use ibapi::{
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
 use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Time};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
@@ -20,23 +18,17 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use tokio::{
-    sync::{RwLock, watch},
-    time::Instant,
-};
+use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 // These constants configure trading defaults, routing, and failure recovery.
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
-const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(10);
-const CONNECT_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_mins(1);
 const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
 const DEFAULT_BUYING_POWER_BUFFER: f64 = 20.0_f64;
 const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
 const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
 const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
-const DEFAULT_GATEWAY_RESTART_AFTER_MINUTES: u64 = 30;
 const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
 const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
 const LIQUIDATION_SELL_ORDER_TTL: SignedDuration = SignedDuration::from_mins(1);
@@ -84,19 +76,9 @@ pub struct Args {
     #[arg(long, default_value = DEFAULT_WEB_ADDRESS)]
     web_address: String,
 
-    /// Shell command that restarts IB Gateway (e.g., `systemctl restart ib-gateway`), run whenever
-    /// the bot hasn't been connected to it for --gateway-restart-after minutes.
-    #[arg(long)]
-    gateway_restart_command: Option<String>,
-
-    /// Minutes without a connection to IB Gateway before running --gateway-restart-command, and
-    /// between runs while the bot remains disconnected.
-    #[arg(
-        long,
-        default_value_t = DEFAULT_GATEWAY_RESTART_AFTER_MINUTES,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    gateway_restart_after: u64,
+    // How to recover when the bot can't connect to IB Gateway
+    #[command(flatten)]
+    connection: connection::Args,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -162,20 +144,13 @@ struct RuntimeState {
 }
 
 // This is what the status page can see of the bot's connection to Interactive Brokers.
-#[derive(Default)]
-struct ConnectionSlot {
+struct StatusSource {
     // This weak reference to the current connection's state stops being readable as soon as its
     // connection ends.
-    state: Weak<RwLock<RuntimeState>>,
+    state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
 
-    // When the most recent connection ended, if any has
-    disconnected_at: Option<ZonedDateTime>,
-
-    // The most recent error that ended a connection or prevented one, if any
-    last_error: Option<web::Failure>,
-
-    // The most recent attempt to restart IB Gateway, if any
-    last_gateway_restart: Option<web::GatewayRestart>,
+    // What happened to earlier connections and attempts to make them
+    history: watch::Receiver<connection::History>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -225,8 +200,7 @@ impl Default for Args {
             initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
             dry_run: false,
             web_address: DEFAULT_WEB_ADDRESS.to_string(),
-            gateway_restart_command: None,
-            gateway_restart_after: DEFAULT_GATEWAY_RESTART_AFTER_MINUTES,
+            connection: connection::Args::default(),
         }
     }
 }
@@ -255,12 +229,16 @@ fn initial_volatile_state() -> VolatileState {
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
-    let (connection_slot, connection_slot_receiver) = watch::channel(ConnectionSlot::default());
+    let (state, state_receiver) = watch::channel(Weak::new());
+    let (history, history_receiver) = watch::channel(connection::History::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
         args.dry_run,
-        connection_slot_receiver,
+        StatusSource {
+            state: state_receiver,
+            history: history_receiver,
+        },
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -268,98 +246,17 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         info!("Dry run: orders and cancellations will be logged but not sent.");
     }
 
-    // Say since when the bot hasn't been connected to the gateway, or `None` while it is, and
-    // restart the gateway if configured to when that goes on for too long.
-    let (disconnected_since, disconnected_since_receiver) = watch::channel(Some(Instant::now()));
-    if let Some(command) = &args.gateway_restart_command {
-        tokio::spawn(watch_gateway(
-            command.clone(),
-            args.gateway_restart_after,
-            disconnected_since_receiver,
-            connection_slot.clone(),
-        ));
-    }
-
-    // Restart the application after a delay whenever a top-level operation completes.
-    loop {
-        // Connect to the configured TWS or IB Gateway instance for this attempt, and run until the
-        // connection ends, recording when it did for the status page and the gateway watchdog.
-        let iteration_started_at = ZonedDateTime::now();
-        let error = match tokio::time::timeout(CONNECT_TIMEOUT, Client::connect(address, client_id))
-            .await
-        {
-            Ok(Ok(client)) => {
-                disconnected_since.send_replace(None);
-                let result =
-                    run_with_connection(&client, args, iteration_started_at, &connection_slot)
-                        .await;
-                disconnected_since.send_replace(Some(Instant::now()));
-                connection_slot
-                    .send_modify(|slot| slot.disconnected_at = Some(ZonedDateTime::now()));
-                result.err().map(|error| error.to_string())
-            }
-            Ok(Err(error)) => Some(format!(
-                "Connection to Interactive Brokers Gateway failed: {error}",
-            )),
-            Err(_) => Some(format!(
-                "Connection to Interactive Brokers Gateway timed out after {} seconds",
-                CONNECT_TIMEOUT.as_secs(),
-            )),
-        };
-
-        // Log the error that ended or prevented the connection, and show it on the status page.
-        if let Some(reason) = error {
-            error!("{reason}");
-            connection_slot.send_modify(|slot| {
-                slot.last_error = Some(web::Failure {
-                    at: ZonedDateTime::now(),
-                    reason,
-                });
-            });
-        }
-
-        tokio::time::sleep(RETRY_DELAY).await;
-    }
-}
-
-// Restart IB Gateway with the given command whenever the bot goes `restart_after_minutes` without a
-// connection to it, logging each attempt and showing the latest on the status page.
-async fn watch_gateway(
-    command: String,
-    restart_after_minutes: u64,
-    disconnected_since: watch::Receiver<Option<Instant>>,
-    connection_slot: watch::Sender<ConnectionSlot>,
-) {
-    let (command, connection_slot) = (&command, &connection_slot);
-    gateway_watchdog::run(
-        tokio::time::Duration::from_mins(restart_after_minutes),
-        disconnected_since,
-        move || async move {
-            // Run the command, and log how it went.
-            warn!(
-                "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \
-                `{command}`.",
-                count(
-                    usize::try_from(restart_after_minutes).unwrap_or(usize::MAX),
-                    "minute",
-                ),
-            );
-            let result = gateway_watchdog::run_restart_command(command).await;
-            match &result {
-                Ok(()) => info!("Restarted Interactive Brokers Gateway."),
-                Err(error) => error!("Unable to restart Interactive Brokers Gateway: {error}"),
-            }
-
-            // Show the attempt on the status page.
-            connection_slot.send_modify(|slot| {
-                slot.last_gateway_restart = Some(web::GatewayRestart {
-                    at: ZonedDateTime::now(),
-                    error: result.err(),
-                });
-            });
+    // Trade on every connection to Interactive Brokers for the life of the process.
+    connection::run(
+        address,
+        client_id,
+        &args.connection,
+        history,
+        async |client, iteration_started_at| {
+            run_with_connection(client, args, iteration_started_at, &state).await
         },
     )
-    .await;
+    .await
 }
 
 // Run the control and streaming futures together on one connection.
@@ -367,7 +264,7 @@ async fn run_with_connection(
     client: &Client,
     args: &Args,
     iteration_started_at: ZonedDateTime,
-    connection_slot: &watch::Sender<ConnectionSlot>,
+    state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
 ) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
@@ -403,7 +300,7 @@ async fn run_with_connection(
         iteration_started_at,
         trading_contract: contract.clone(),
     }));
-    connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&runtime_state));
+    state.send_replace(Arc::downgrade(&runtime_state));
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
@@ -429,18 +326,15 @@ async fn run_with_connection(
 }
 
 // Report on the connection for the status page.
-impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
+impl web::ConnectionSource for StatusSource {
     async fn connection(&self) -> web::ConnectionReport {
-        // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
-        let (state, disconnected_at, last_error, last_gateway_restart) = {
-            let slot = self.borrow();
-            (
-                slot.state.upgrade(),
-                slot.disconnected_at.clone(),
-                slot.last_error.clone(),
-                slot.last_gateway_restart.clone(),
-            )
-        };
+        // Copy what's needed out of the channels, releasing them before waiting for the state.
+        let state = self.state.borrow().upgrade();
+        let connection::History {
+            disconnected_at,
+            last_error,
+            last_gateway_restart,
+        } = self.history.borrow().clone();
 
         // Describe the connection if it's still alive.
         let current = match state {
@@ -1514,7 +1408,7 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, ConnectionSlot, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
+        Args, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, StatusSource, VolatileOrder,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
         calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
         format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
@@ -1522,7 +1416,7 @@ mod tests {
         update_account_metric, update_quote,
     };
     use crate::{
-        state,
+        connection, state,
         web::{self, ConnectionSource},
     };
     use clap::Parser;
@@ -1533,7 +1427,10 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use jiff::{SignedDuration, Timestamp, ZonedDateTime};
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Weak},
+    };
     use tokio::sync::{RwLock, watch};
 
     // This parser exposes the run arguments for focused tests.
@@ -1553,8 +1450,6 @@ mod tests {
         assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.dry_run);
         assert_eq!(cli.args.web_address, "127.0.0.1:8000");
-        assert!(cli.args.gateway_restart_command.is_none());
-        assert_eq!(cli.args.gateway_restart_after, 30);
     }
 
     #[test]
@@ -1563,27 +1458,6 @@ mod tests {
         let cli = TestCli::try_parse_from(["run", "--dry-run"]).unwrap();
 
         assert!(cli.args.dry_run);
-    }
-
-    #[test]
-    fn gateway_restart_flags() {
-        // Confirm the run command accepts a restart command and interval, but not a zero interval.
-        let cli = TestCli::try_parse_from([
-            "run",
-            "--gateway-restart-command",
-            "systemctl restart ib-gateway",
-            "--gateway-restart-after",
-            "45",
-        ])
-        .unwrap();
-        let zero = TestCli::try_parse_from(["run", "--gateway-restart-after", "0"]);
-
-        assert_eq!(
-            cli.args.gateway_restart_command.as_deref(),
-            Some("systemctl restart ib-gateway"),
-        );
-        assert_eq!(cli.args.gateway_restart_after, 45);
-        assert!(zero.is_err());
     }
 
     #[test]
@@ -2098,9 +1972,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_slot_follows_state_lifetime() {
+    async fn status_source_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
-        let (connection_slot, status) = watch::channel(ConnectionSlot::default());
+        let (state_sender, state_receiver) = watch::channel(Weak::new());
+        let (history, history_receiver) = watch::channel(connection::History::default());
+        let status = StatusSource {
+            state: state_receiver,
+            history: history_receiver,
+        };
         let report = status.connection().await;
         assert!(report.current.is_none());
         assert!(report.disconnected_at.is_none());
@@ -2109,7 +1988,7 @@ mod tests {
 
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
-        connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&state));
+        state_sender.send_replace(Arc::downgrade(&state));
         assert!(status.connection().await.current.is_some());
 
         // Drop the state, as when a connection ends, and confirm the page sees no connection, even
@@ -2119,9 +1998,9 @@ mod tests {
 
         // Record the end of the connection and its error, and confirm the page sees them.
         let disconnected_at = ZonedDateTime::now();
-        connection_slot.send_modify(|slot| {
-            slot.disconnected_at = Some(disconnected_at.clone());
-            slot.last_error = Some(web::Failure {
+        history.send_modify(|history| {
+            history.disconnected_at = Some(disconnected_at.clone());
+            history.last_error = Some(web::Failure {
                 at: disconnected_at.clone(),
                 reason: "Connection reset".to_string(),
             });
@@ -2134,8 +2013,8 @@ mod tests {
         assert_eq!(last_error.reason, "Connection reset");
 
         // Record a failed gateway restart, and confirm the page sees it.
-        connection_slot.send_modify(|slot| {
-            slot.last_gateway_restart = Some(web::GatewayRestart {
+        history.send_modify(|history| {
+            history.last_gateway_restart = Some(web::GatewayRestart {
                 at: disconnected_at.clone(),
                 error: Some("exit status: 1".to_string()),
             });
