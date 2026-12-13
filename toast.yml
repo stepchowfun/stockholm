@@ -124,11 +124,11 @@ tasks:
       printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml
       cargo-online build
       cargo-online build --release
-      cargo-online clippy --all-features --all-targets --workspace
       cargo-online build --release --target x86_64-unknown-linux-gnu
       cargo-online build --release --target x86_64-unknown-linux-musl
       cargo-online build --release --target aarch64-unknown-linux-gnu
       cargo-online build --release --target aarch64-unknown-linux-musl
+      cargo-online clippy --all-features --all-targets --workspace
       mv Cargo.toml.og Cargo.toml
 
       # Delete the build artifacts for the placeholder package while keeping the dependencies.
