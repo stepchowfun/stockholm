@@ -8,6 +8,70 @@ use tokio::{net::TcpListener, time::Duration};
 // This delay separates attempts to bind the status page address.
 const BIND_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+// This stylesheet is inlined into the status page so it needs nothing else to load. It follows the
+// browser's light or dark preference.
+const STYLE: &str = "\
+      :root {
+        color-scheme: light dark;
+        --muted: #59636e;
+        --border: #d1d9e0;
+        --stripe: #f6f8fa;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --muted: #9198a1;
+          --border: #3d444d;
+          --stripe: #151b23;
+        }
+      }
+      body {
+        margin: 2rem auto;
+        padding: 0 1rem;
+        max-width: 64rem;
+        font: 15px/1.5 system-ui, -apple-system, \"Segoe UI\", sans-serif;
+      }
+      h1 {
+        margin: 0 0 1rem;
+        font-size: 1.5rem;
+      }
+      h2 {
+        margin: 2rem 0 0.5rem;
+        font-size: 1.1rem;
+      }
+      dl {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 0.25rem 1.5rem;
+        margin: 0;
+      }
+      dt,
+      th,
+      p {
+        color: var(--muted);
+      }
+      dd,
+      p {
+        margin: 0;
+      }
+      table {
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        padding: 0.3rem 1rem 0.3rem 0;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+        font-weight: normal;
+      }
+      th {
+        font-size: 0.85rem;
+      }
+      tbody tr:nth-child(even) {
+        background: var(--stripe);
+      }
+";
+
 // This report describes the bot's connection to Interactive Brokers.
 #[derive(Clone)]
 pub struct ConnectionReport {
@@ -199,7 +263,10 @@ fn render(started_at: &ZonedDateTime, report: &ConnectionReport, now: &ZonedDate
 <html lang=\"en\">
   <head>
     <meta charset=\"utf-8\">
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
     <title>Stockholm</title>
+    <style>
+{STYLE}    </style>
   </head>
   <body>
     <h1>Stockholm</h1>
