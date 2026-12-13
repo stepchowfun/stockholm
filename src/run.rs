@@ -1,4 +1,6 @@
-use crate::{DEFAULT_SYMBOL, eastern_time::eastern_time, gateway_watchdog, state, web};
+use crate::{
+    DEFAULT_SYMBOL, count::count, eastern_time::eastern_time, gateway_watchdog, state, web,
+};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -335,8 +337,9 @@ async fn watch_gateway(
         move || async move {
             // Run the command, and log how it went.
             warn!(
-                "Not connected to Interactive Brokers Gateway for at least {restart_after_minutes} \
-                minutes. Restarting it with `{command}`.",
+                "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \
+                `{command}`.",
+                count(restart_after_minutes, "minute"),
             );
             let result = gateway_watchdog::run_restart_command(command).await;
             match &result {

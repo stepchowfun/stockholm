@@ -1,4 +1,5 @@
 mod backtest;
+mod count;
 mod eastern_time;
 mod gateway_watchdog;
 mod infer;
