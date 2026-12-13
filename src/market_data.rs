@@ -31,10 +31,10 @@ const UNRELIABLE_DATA_END_TIME: Time = match Time::from_hms(4, 15, 0) {
 // This minute aggregate describes the trading in one ticker during one minute.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bar {
-    // The start of the minute as a Unix timestamp in seconds.
+    // The start of the minute as a Unix timestamp in seconds
     pub timestamp: i64,
 
-    // The first, highest, lowest, and last trade prices during the minute.
+    // The first, highest, lowest, and last trade prices during the minute
     pub open: f64,
     pub high: f64,
     pub low: f64,

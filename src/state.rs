@@ -11,30 +11,30 @@ use time::OffsetDateTime;
 #[cfg(unix)]
 use std::fs::File;
 
-// An open order managed by Stockholm.
+// This open order is managed by Stockholm.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenOrder {
-    // The stable Stockholm-generated reference attached to the order.
+    // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
 
-    // The permanent order identifier, once assigned by Interactive Brokers.
+    // The permanent order identifier, once assigned by Interactive Brokers
     pub perm_id: Option<i64>,
 
-    // The moment the order was created or first observed, persisted as a Unix timestamp.
+    // The moment the order was created or first observed, persisted as a Unix timestamp
     #[serde(with = "time::serde::timestamp")]
     pub created_at: OffsetDateTime,
 
-    // The most recent cancellation attempt, persisted as a Unix timestamp when present.
+    // The most recent cancellation attempt, persisted as a Unix timestamp when present
     #[serde(default, with = "time::serde::timestamp::option")]
     pub last_cancelled_at: Option<OffsetDateTime>,
 }
 
-// The program state persisted by the run subcommand.
+// This program state is persisted by the run subcommand.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
-    // The open orders currently managed by Stockholm.
+    // The open orders currently managed by Stockholm
     pub open_orders: Vec<OpenOrder>,
 }
 
