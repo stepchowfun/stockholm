@@ -12,7 +12,7 @@ use ibapi::{
 use jiff::{Timestamp, ZonedDateTime};
 use log::{debug, error, info, warn};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
     fmt::{self, Display, Formatter},
     io, mem,
@@ -89,11 +89,11 @@ pub struct Args {
 // This connection-local state tracks values that do not need to survive a restart.
 struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier.
-    open_orders: HashMap<i32, VolatileOrder>,
+    open_orders: BTreeMap<i32, VolatileOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
     // Afterward, contracts absent from the map hold no position.
-    positions: Option<HashMap<i32, Holding>>,
+    positions: Option<BTreeMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value.
     equity_with_loan_value: Option<f64>,
@@ -102,10 +102,10 @@ struct VolatileState {
     init_margin_req: Option<f64>,
 
     // The most recent valid bid for each contract, keyed by contract ID.
-    bids: HashMap<i32, Quote>,
+    bids: BTreeMap<i32, Quote>,
 
     // The most recent valid ask for each contract, keyed by contract ID.
-    asks: HashMap<i32, Quote>,
+    asks: BTreeMap<i32, Quote>,
 }
 
 // This price is one side of a quote, paired with its source timestamp.
@@ -160,9 +160,6 @@ struct ConnectionSlot {
     // The most recent error that ended a connection or prevented one, if any.
     last_error: Option<web::Failure>,
 }
-
-// This handle lets the status page read the connection's slot.
-struct ConnectionStatus(watch::Receiver<ConnectionSlot>);
 
 // These connection-local details describe one open Stockholm order.
 struct VolatileOrder {
@@ -227,12 +224,12 @@ fn save_state(state: &RuntimeState) -> io::Result<()> {
 // Construct empty connection-local state before broker snapshots arrive.
 fn initial_volatile_state() -> VolatileState {
     VolatileState {
-        open_orders: HashMap::new(),
+        open_orders: BTreeMap::new(),
         positions: None,
         equity_with_loan_value: None,
         init_margin_req: None,
-        bids: HashMap::new(),
-        asks: HashMap::new(),
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
     }
 }
 
@@ -243,7 +240,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
-        ConnectionStatus(connection_slot_receiver),
+        connection_slot_receiver,
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -352,11 +349,11 @@ async fn run_with_connection(
 }
 
 // Read the connection's state for the status page.
-impl web::ConnectionSource for ConnectionStatus {
+impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
     async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
         let (state, disconnected_at, last_error) = {
-            let slot = self.0.borrow();
+            let slot = self.borrow();
             (
                 slot.state.upgrade(),
                 slot.disconnected_at.clone(),
@@ -381,16 +378,14 @@ impl web::ConnectionSource for ConnectionStatus {
 fn connection_view(state: &RuntimeState) -> web::Connection {
     // List the positions by contract ID, once the initial snapshot completes.
     let positions = state.volatile.positions.as_ref().map(|positions| {
-        let mut positions = positions
+        positions
             .iter()
             .map(|(contract_id, holding)| web::Position {
                 contract_id: *contract_id,
                 symbol: holding.contract.symbol.as_str().to_string(),
                 shares: holding.shares,
             })
-            .collect::<Vec<_>>();
-        positions.sort_by_key(|position| position.contract_id);
-        positions
+            .collect()
     });
 
     // Pair up the bids and asks by contract ID. They're only streamed for the trading contract.
@@ -415,7 +410,7 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
         .collect();
 
     // List the open orders by order ID, with permanent IDs from the persistent state.
-    let mut open_orders = state
+    let open_orders = state
         .volatile
         .open_orders
         .iter()
@@ -434,8 +429,7 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
             remaining_shares: order.remaining_shares,
             order_ref: order.order_ref.clone(),
         })
-        .collect::<Vec<_>>();
-    open_orders.sort_by_key(|order| order.order_id);
+        .collect();
     web::Connection {
         iteration_started_at: state.iteration_started_at.clone(),
         equity_with_loan_value: state.volatile.equity_with_loan_value,
@@ -624,7 +618,7 @@ async fn stream_positions(
 
     // Collect the initial snapshot locally and publish it once complete, then apply later updates
     // directly.
-    let mut snapshot = HashMap::new();
+    let mut snapshot = BTreeMap::new();
     while let Some(item) = updates.next().await {
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
@@ -827,15 +821,12 @@ async fn run_control_step(
 }
 
 // Format open orders consistently for the control-loop status log.
-fn format_open_orders(open_orders: &HashMap<i32, VolatileOrder>) -> String {
-    // Sort by broker order ID so repeated status lines remain easy to compare.
-    let mut open_orders = open_orders.iter().collect::<Vec<_>>();
-    open_orders.sort_unstable_by_key(|(order_id, _)| *order_id);
-
-    // Include the execution progress needed to understand reserved cash and shares.
+fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
+    // Include the execution progress needed to understand reserved cash and shares, in order ID
+    // order so repeated status lines remain easy to compare.
     let open_orders = open_orders
-        .into_iter()
-        .map(|(_, order)| {
+        .values()
+        .map(|order| {
             format!(
                 "{} {} @ ${:.2} ({} filled, {} remaining)",
                 order.side,
@@ -1320,7 +1311,7 @@ fn parse_percent(value: &str) -> Result<f64, String> {
 }
 
 // Total the notional still reserved by active buy orders.
-fn calculate_open_buy_order_value(open_orders: &HashMap<i32, VolatileOrder>) -> f64 {
+fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) -> f64 {
     // Reserve only the unfilled notional of orders that increase the long position.
     open_orders
         .values()
@@ -1331,7 +1322,7 @@ fn calculate_open_buy_order_value(open_orders: &HashMap<i32, VolatileOrder>) -> 
 
 // Total the shares still reserved by active sell orders.
 fn calculate_open_sell_shares(
-    open_orders: &HashMap<i32, VolatileOrder>,
+    open_orders: &BTreeMap<i32, VolatileOrder>,
     contract: &Contract,
 ) -> f64 {
     // Reserve only unfilled sells for the contract whose position we track.
@@ -1365,7 +1356,7 @@ fn calculate_order_limits(
 
 // Record one side of a contract's quote, or forget it when IBKR reports no valid price.
 fn update_quote(
-    quotes: &mut HashMap<i32, Quote>,
+    quotes: &mut BTreeMap<i32, Quote>,
     contract_id: i32,
     price: f64,
     timestamp: OffsetDateTime,
@@ -1435,13 +1426,12 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, ConnectionSlot, ConnectionStatus, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side,
-        VolatileOrder, calculate_buying_power, calculate_open_buy_order_value,
-        calculate_open_sell_shares, calculate_order_limits, clear_stale_quote_prices,
-        connection_view, data_or_resync, format_open_orders, initial_volatile_state,
-        order_missing_at_ibkr, remove_open_order, require_early_session_support,
-        resolve_contract_id, round_down_to_cent, round_up_to_cent, update_account_metric,
-        update_quote,
+        Args, ConnectionSlot, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
+        calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
+        calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
+        format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
+        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
+        update_account_metric, update_quote,
     };
     use crate::{
         state,
@@ -1455,7 +1445,7 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use jiff::{Timestamp, ZonedDateTime};
-    use std::{collections::HashMap, sync::Arc};
+    use std::{collections::BTreeMap, sync::Arc};
     use time::{Duration, OffsetDateTime};
     use tokio::sync::{RwLock, watch};
 
@@ -1694,7 +1684,7 @@ mod tests {
             exchange: "ARCA".into(),
             ..aapl.clone()
         };
-        let open_orders = HashMap::from([
+        let open_orders = BTreeMap::from([
             (
                 1_i32,
                 VolatileOrder {
@@ -1750,7 +1740,7 @@ mod tests {
     fn track_quotes_per_contract() {
         // Record valid prices for two contracts without either affecting the other.
         let now = OffsetDateTime::UNIX_EPOCH;
-        let mut quotes = HashMap::new();
+        let mut quotes = BTreeMap::new();
         update_quote(&mut quotes, 101_i32, 10.0_f64, now);
         update_quote(&mut quotes, 102_i32, 20.0_f64, now);
         assert_eq!(
@@ -1826,7 +1816,7 @@ mod tests {
     #[test]
     fn format_open_orders_by_order_id() {
         // Describe a buy and a sell, inserted out of order.
-        let mut open_orders = HashMap::new();
+        let mut open_orders = BTreeMap::new();
         for (order_id, side, price) in [(9_i32, Side::Sell, 10.5_f64), (3_i32, Side::Buy, 9.25_f64)]
         {
             open_orders.insert(
@@ -1876,7 +1866,7 @@ mod tests {
             contract: Contract::stock(symbol).build(),
             shares,
         };
-        state.volatile.positions = Some(HashMap::from([
+        state.volatile.positions = Some(BTreeMap::from([
             (102_i32, holding("AAPL", 7.0_f64)),
             (101_i32, holding("VGT", 5.0_f64)),
         ]));
@@ -1884,9 +1874,9 @@ mod tests {
             price,
             timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
         };
-        state.volatile.bids = HashMap::from([(102_i32, quote(20.0_f64))]);
+        state.volatile.bids = BTreeMap::from([(102_i32, quote(20.0_f64))]);
         state.volatile.asks =
-            HashMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
+            BTreeMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
         let connection = connection_view(&state);
 
         // Confirm the iteration's start time and the account metrics carry over.
@@ -1989,8 +1979,7 @@ mod tests {
     #[tokio::test]
     async fn connection_status_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
-        let (connection_slot, receiver) = watch::channel(ConnectionSlot::default());
-        let status = ConnectionStatus(receiver);
+        let (connection_slot, status) = watch::channel(ConnectionSlot::default());
         let report = status.connection().await;
         assert!(report.current.is_none());
         assert!(report.disconnected_at.is_none());
