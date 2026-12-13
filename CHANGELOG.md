@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add `--max-iv-rank` to the `screen` subcommand, which limits the screen to stocks whose 13-week implied volatility rank, from 0 to 100, is below the given value (40 by default). Stocks without listed options have no rank, so they no longer qualify.
+- Add `--min-average-option-volume` to the `screen` subcommand, which limits the screen to stocks whose options trade at least the given number of contracts a day on average (1,000 by default).
 
 ## [0.2.73] - 2026-12-13
 
