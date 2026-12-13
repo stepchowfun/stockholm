@@ -20,28 +20,21 @@ pub async fn serve(address: String, status: Status) {
     serve_with_retries(&address, Arc::new(status), BIND_RETRY_DELAY).await;
 }
 
-// Bind and serve in a loop, logging only the first failure of each run of failed attempts.
+// Bind and serve in a loop, logging every failure so a missing status page is obvious in the logs.
 async fn serve_with_retries(address: &str, status: Arc<Status>, retry_delay: Duration) {
-    let mut failing = false;
     loop {
         match TcpListener::bind(address).await {
             Ok(listener) => {
                 info!("Serving the status page at http://{address}.");
-                failing = false;
                 if let Err(error) = serve_on(listener, status.clone()).await {
                     error!("The status page at {address} stopped. Details: {error}");
                 }
             }
-            Err(error) => {
-                if !failing {
-                    error!(
-                        "Unable to serve the status page at {address}. Retrying every {} seconds. \
-                         Details: {error}",
-                        retry_delay.as_secs(),
-                    );
-                    failing = true;
-                }
-            }
+            Err(error) => error!(
+                "Unable to serve the status page at {address}. Retrying in {} seconds. Details: \
+                 {error}",
+                retry_delay.as_secs(),
+            ),
         }
         tokio::time::sleep(retry_delay).await;
     }
