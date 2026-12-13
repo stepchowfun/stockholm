@@ -202,8 +202,8 @@ fn scanner_subscription(scan_code: &str, args: &Args) -> ScannerSubscription {
     subscription
 }
 
-// Wait for a scan's first batch of results. A scan that no stock passes is reported with a notice
-// rather than with an empty batch.
+// Wait for a scan's first batch of results. Each batch is the whole list, and a scan that no stock
+// passes sends an empty one after a notice saying so.
 async fn first_batch(
     results: &mut Subscription<Vec<ScannerData>>,
     scan_code: &str,
@@ -211,9 +211,6 @@ async fn first_batch(
     while let Some(item) = results.next().await {
         match item? {
             SubscriptionItem::Data(rows) => return Ok(rows),
-            SubscriptionItem::Notice(notice) if notice.message.contains("no items retrieved") => {
-                return Ok(Vec::new());
-            }
             SubscriptionItem::Notice(notice) => {
                 debug!("Notice from the {scan_code} scan: {notice}");
             }
