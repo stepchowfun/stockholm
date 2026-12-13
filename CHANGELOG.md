@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Move the code that restarts IB Gateway, including logging each attempt and showing it on the status page, out of the connection module and into the gateway watchdog module, which now owns the whole job. Behavior and the command-line interface are unchanged.
+- Move the code that restarts IB Gateway, including logging each attempt and showing it on the status page, out of the connection module and into the gateway watchdog module, which now owns the whole job. The connection history shown on the status page is renamed to make clear what it records. Behavior and the command-line interface are unchanged.
 
 ## [0.2.71] - 2026-12-13
 

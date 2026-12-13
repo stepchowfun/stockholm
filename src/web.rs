@@ -79,13 +79,13 @@ pub struct ConnectionReport {
     pub current: Option<Connection>,
 
     // What happened to the bot's connections and attempts to make them
-    pub history: History,
+    pub history: ConnectionHistory,
 }
 
 // This is what the status page can see of the bot's past and present connections to Interactive
 // Brokers.
 #[derive(Clone, Default)]
-pub struct History {
+pub struct ConnectionHistory {
     // When the most recent connection was made, if any has been
     pub connected_at: Option<ZonedDateTime>,
 
@@ -553,8 +553,9 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Connection, ConnectionReport, ConnectionSource, ContractQuotes, Failure, GatewayRestart,
-        History, OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
+        Connection, ConnectionHistory, ConnectionReport, ConnectionSource, ContractQuotes, Failure,
+        GatewayRestart, OpenOrder, Position, Quote, Status, escape, render, serve_on,
+        serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -618,9 +619,9 @@ mod tests {
     fn connected(connection: Connection) -> ConnectionReport {
         ConnectionReport {
             current: Some(connection),
-            history: History {
+            history: ConnectionHistory {
                 connected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
-                ..History::default()
+                ..ConnectionHistory::default()
             },
         }
     }
@@ -629,7 +630,7 @@ mod tests {
     fn never_connected() -> ConnectionReport {
         ConnectionReport {
             current: None,
-            history: History::default(),
+            history: ConnectionHistory::default(),
         }
     }
 
@@ -788,7 +789,7 @@ mod tests {
             false,
             &ConnectionReport {
                 current: None,
-                history: History {
+                history: ConnectionHistory {
                     connected_at: Some(time("2026-12-12T09:45:00-05:00[-05:00]")),
                     disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
                     last_error: Some(Failure {
@@ -865,12 +866,12 @@ mod tests {
                 false,
                 &ConnectionReport {
                     current: None,
-                    history: History {
+                    history: ConnectionHistory {
                         last_gateway_restart: Some(GatewayRestart {
                             at: time("2026-12-12T09:30:00-05:00[-05:00]"),
                             error: error.map(str::to_string),
                         }),
-                        ..History::default()
+                        ..ConnectionHistory::default()
                     },
                 },
                 &now,

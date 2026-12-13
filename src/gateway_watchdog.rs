@@ -18,7 +18,7 @@ pub async fn run(
     command: String,
     restart_after_minutes: u64,
     disconnected_since: watch::Receiver<Option<Instant>>,
-    history: watch::Sender<web::History>,
+    history: watch::Sender<web::ConnectionHistory>,
 ) {
     schedule(
         Duration::from_mins(restart_after_minutes),
@@ -68,7 +68,11 @@ async fn schedule<F: Future<Output = ()>>(
 
 // Restart IB Gateway with `command` after `restart_after_minutes` without a connection, logging how
 // it went and showing the attempt on the status page.
-async fn restart(command: &str, restart_after_minutes: u64, history: &watch::Sender<web::History>) {
+async fn restart(
+    command: &str,
+    restart_after_minutes: u64,
+    history: &watch::Sender<web::ConnectionHistory>,
+) {
     // Run the command, and log how it went.
     warn!(
         "Not connected to Interactive Brokers Gateway for at least {}. Restarting it with \

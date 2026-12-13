@@ -52,7 +52,7 @@ pub async fn run(
     address: &str,
     client_id: i32,
     args: &Args,
-    history: watch::Sender<web::History>,
+    history: watch::Sender<web::ConnectionHistory>,
     mut session: impl AsyncFnMut(&Client) -> Result<(), Box<dyn Error>>,
 ) -> ! {
     // Say since when the bot hasn't been connected to the gateway, or `None` while it is, and

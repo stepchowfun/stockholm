@@ -149,7 +149,7 @@ struct StatusSource {
     state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
 
     // What happened to earlier connections and attempts to make them
-    history: watch::Receiver<web::History>,
+    connection_history: watch::Receiver<web::ConnectionHistory>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -229,14 +229,15 @@ fn initial_volatile_state() -> VolatileState {
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
     let (state, state_receiver) = watch::channel(Weak::new());
-    let (history, history_receiver) = watch::channel(web::History::default());
+    let (connection_history, connection_history_receiver) =
+        watch::channel(web::ConnectionHistory::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
         args.dry_run,
         StatusSource {
             state: state_receiver,
-            history: history_receiver,
+            connection_history: connection_history_receiver,
         },
     ));
 
@@ -250,7 +251,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         address,
         client_id,
         &args.connection,
-        history,
+        connection_history,
         async |client| run_with_connection(client, args, &state).await,
     )
     .await
@@ -325,14 +326,17 @@ impl web::ConnectionSource for StatusSource {
     async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the channels, releasing them before waiting for the state.
         let state = self.state.borrow().upgrade();
-        let history = self.history.borrow().clone();
+        let connection_history = self.connection_history.borrow().clone();
 
         // Describe the connection if it's still alive.
         let current = match state {
             Some(state) => Some(connection_view(&*state.read().await)),
             None => None,
         };
-        web::ConnectionReport { current, history }
+        web::ConnectionReport {
+            current,
+            history: connection_history,
+        }
     }
 }
 
@@ -1879,10 +1883,11 @@ mod tests {
     async fn status_source_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
         let (state_sender, state_receiver) = watch::channel(Weak::new());
-        let (history, history_receiver) = watch::channel(web::History::default());
+        let (connection_history, connection_history_receiver) =
+            watch::channel(web::ConnectionHistory::default());
         let status = StatusSource {
             state: state_receiver,
-            history: history_receiver,
+            connection_history: connection_history_receiver,
         };
         let report = status.connection().await;
         assert!(report.current.is_none());
@@ -1902,9 +1907,9 @@ mod tests {
 
         // Record the end of the connection and its error, and confirm the page sees them.
         let disconnected_at = ZonedDateTime::now();
-        history.send_modify(|history| {
-            history.disconnected_at = Some(disconnected_at.clone());
-            history.last_error = Some(web::Failure {
+        connection_history.send_modify(|connection_history| {
+            connection_history.disconnected_at = Some(disconnected_at.clone());
+            connection_history.last_error = Some(web::Failure {
                 at: disconnected_at.clone(),
                 reason: "Connection reset".to_string(),
             });
@@ -1920,8 +1925,8 @@ mod tests {
         assert_eq!(last_error.reason, "Connection reset");
 
         // Record a failed gateway restart, and confirm the page sees it.
-        history.send_modify(|history| {
-            history.last_gateway_restart = Some(web::GatewayRestart {
+        connection_history.send_modify(|connection_history| {
+            connection_history.last_gateway_restart = Some(web::GatewayRestart {
                 at: disconnected_at.clone(),
                 error: Some("exit status: 1".to_string()),
             });
