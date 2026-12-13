@@ -67,7 +67,7 @@ stockholm run --symbol AAPL
 
 Add `--dry-run` to log the orders and cancellations the bot would send without sending them. A dry run doesn't write the state file either, so it can run next to a live instance that uses a different `--client-id`.
 
-While it runs, the bot serves a status page showing when it started. It listens on `127.0.0.1:8000` by default, so it's only reachable from the same machine. Use `--web-address` to pick another address, e.g., for a dry run next to a live instance. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
+While it runs, the bot serves a status page showing when it started. It listens on `127.0.0.1:8000` by default, so it's only reachable from the same machine. Use `--web-address` to pick another address, e.g., for a dry run next to a live instance. If the address can't be bound, e.g., because its network interface isn't up yet, Stockholm keeps trading and retries every 5 seconds. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
 
 ```sh
 ssh -L 8000:localhost:8000 user@server

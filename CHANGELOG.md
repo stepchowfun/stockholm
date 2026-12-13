@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.64] - 2026-12-12
+
+### Changed
+
+- Keep trying to bind the status page's address every 5 seconds instead of giving up after the first failure, so the page comes up once the address is available, e.g., when a network interface appears after Stockholm starts.
+
 ## [0.2.63] - 2026-12-12
 
 ### Added
