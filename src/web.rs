@@ -83,6 +83,9 @@ pub struct ConnectionReport {
 
     // The most recent error that ended a connection or prevented one, if any
     pub last_error: Option<Failure>,
+
+    // The most recent attempt to restart IB Gateway, if any
+    pub last_gateway_restart: Option<GatewayRestart>,
 }
 
 // This error ended a connection or prevented one.
@@ -93,6 +96,16 @@ pub struct Failure {
 
     // What went wrong
     pub reason: String,
+}
+
+// This attempt to restart IB Gateway happened after the bot went too long without a connection.
+#[derive(Clone)]
+pub struct GatewayRestart {
+    // When the restart command finished
+    pub at: ZonedDateTime,
+
+    // What went wrong, or `None` if the command succeeded
+    pub error: Option<String>,
 }
 
 // These details describe the bot's current connection to Interactive Brokers.
@@ -311,7 +324,7 @@ fn render(
 }
 
 // Build the summary entries about the connection: whether there is one, when the last one ended,
-// and the last error.
+// the last error, and the last gateway restart.
 fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = String::new();
@@ -352,6 +365,19 @@ fn render_summary(report: &ConnectionReport, now: &ZonedDateTime) -> String {
             "      <dt>Last error</dt>\n      <dd>{}: {}</dd>\n",
             format_past_time(&failure.at, now),
             escape(&failure.reason),
+        );
+    }
+
+    // Say when the gateway was last restarted and whether that worked, escaping any error's text.
+    if let Some(restart) = &report.last_gateway_restart {
+        let _ = write!(
+            html,
+            "      <dt>Last gateway restart</dt>\n      <dd>{}: {}</dd>\n",
+            format_past_time(&restart.at, now),
+            restart.error.as_ref().map_or_else(
+                || "Succeeded".to_string(),
+                |error| format!("Failed: {}", escape(error)),
+            ),
         );
     }
     html
@@ -519,8 +545,8 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Connection, ConnectionReport, ConnectionSource, ContractQuotes, Failure, OpenOrder,
-        Position, Quote, Status, escape, render, serve_on, serve_with_retries,
+        Connection, ConnectionReport, ConnectionSource, ContractQuotes, Failure, GatewayRestart,
+        OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -595,6 +621,7 @@ mod tests {
             current: None,
             disconnected_at: None,
             last_error: None,
+            last_gateway_restart: None,
         }
     }
 
@@ -758,6 +785,7 @@ mod tests {
                     at: time("2026-12-12T10:05:00-05:00[-05:00]"),
                     reason: "Can't <connect>".to_string(),
                 }),
+                last_gateway_restart: None,
             },
             &time("2026-12-12T10:06:30-05:00[-05:00]"),
         );
@@ -812,6 +840,39 @@ mod tests {
         assert!(html.contains("<dd>Not connected yet</dd>"));
         assert!(!html.contains("Last error"));
         assert!(!html.contains("Previous connection ended"));
+        assert!(!html.contains("Last gateway restart"));
+    }
+
+    #[test]
+    fn render_gateway_restarts() {
+        // Render the page after a successful restart, then after a failed one.
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let render_restart = |error: Option<&str>| {
+            render(
+                &time("2026-12-12T09:00:00-05:00[-05:00]"),
+                false,
+                &ConnectionReport {
+                    last_gateway_restart: Some(GatewayRestart {
+                        at: time("2026-12-12T09:30:00-05:00[-05:00]"),
+                        error: error.map(str::to_string),
+                    }),
+                    ..never_connected()
+                },
+                &now,
+            )
+        };
+
+        // Confirm the page says when each restart happened and how it went, escaping the error.
+        let succeeded = render_restart(None);
+        let failed = render_restart(Some("Unit <ib-gateway> not found"));
+        assert!(succeeded.contains(concat!(
+            "<dt>Last gateway restart</dt>\n",
+            "      <dd>2026-12-12 09:30:00 -05:00 (30m ago): Succeeded</dd>",
+        )));
+        assert!(failed.contains(concat!(
+            "<dd>2026-12-12 09:30:00 -05:00 (30m ago): ",
+            "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
+        )));
     }
 
     #[test]

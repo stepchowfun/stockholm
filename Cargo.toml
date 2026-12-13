@@ -1,6 +1,6 @@
 [package]
 name = "stockholm"
-version = "0.2.67"
+version = "0.2.68"
 edition = "2024"
 description = "A laboratory for algorithmic trading."
 documentation = "https://github.com/stepchowfun/stockholm"
@@ -22,9 +22,12 @@ log = "0.4.35"
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 yaml_serde = "0.10.7"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]
 clippy.all = { level = "deny", priority = -1 }

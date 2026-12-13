@@ -73,6 +73,8 @@ While it runs, the bot serves a status page showing when it started and, while c
 ssh -L 8000:localhost:8000 user@server
 ```
 
+IB Gateway can get stuck logged out, e.g., after too many two-factor authentication prompts go unanswered. To recover from that, pass `--gateway-restart-command` with a shell command that restarts the gateway, such as `systemctl restart ib-gateway`. Stockholm runs it with `sh -c` whenever it hasn't been connected to the gateway for `--gateway-restart-after` minutes (30 by default), counting from when it was last connected or from the last restart, whichever is later. The status page shows the last restart and whether the command succeeded.
+
 ```sh
 stockholm run --symbol AAPL --dry-run
 ```
@@ -123,7 +125,7 @@ You can run that command with `--force` to update an existing installation.
 
 ### Configuring your operating system to run Stockholm as a daemon
 
-Stockholm depends on IB Gateway, so the repository provides sample service definitions for running both programs as daemons. Adjust the paths, arguments, and other settings in these files as needed before installing them.
+Stockholm depends on IB Gateway, so the repository provides sample service definitions for running both programs as daemons. Adjust the paths, arguments, and other settings in these files as needed before installing them. The Stockholm service definitions pass `--gateway-restart-command` with a command that restarts the gateway's service, which works because both services run as root.
 
 We've found that IB Gateway requires a system with 2 GiB of memory. On a 1 GiB machine without swap, we observed that the kernel would occasionally kill the gateway. Stockholm itself requires a much smaller amount of memory (< 20 MiB).
 
