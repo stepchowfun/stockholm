@@ -1,4 +1,10 @@
-use crate::{DEFAULT_SYMBOL, connection, eastern_time::eastern_time, state, web};
+use crate::{
+    DEFAULT_SYMBOL, connection,
+    market_hours::is_liquidating,
+    state,
+    value_parsers::{parse_percent, parse_positive_percent},
+    web,
+};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -9,7 +15,7 @@ use ibapi::{
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
-use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Time};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use log::{debug, info, warn};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -40,10 +46,6 @@ const SMART_EXCHANGE: &str = "SMART";
 // Orders that include the EARLY session need this server version, matching ibapi's
 // `server_versions::EARLY_SESSION`.
 const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
-
-// These Eastern times bound the daily liquidation window.
-pub const LIQUIDATION_START_TIME: Time = Time::constant(15, 45, 0, 0);
-pub const LIQUIDATION_END_TIME: Time = Time::constant(20, 5, 0, 0);
 
 // These arguments configure the trading bot.
 #[derive(ClapArgs)]
@@ -724,7 +726,7 @@ async fn run_control_step(
     initial_margin_requirement: f64,
 ) -> Result<(), Box<dyn Error>> {
     // Select order lifetimes and trading behavior from the current Eastern time.
-    let liquidating = is_liquidating();
+    let liquidating = is_liquidating(Timestamp::now());
     cancel_expired_orders(client, runtime_state, contract, liquidating).await?;
 
     // Snapshot resources and quotes without retaining the state lock across submissions.
@@ -787,7 +789,7 @@ async fn run_control_step(
     {
         let shares = (buying_power / limit).floor();
         if shares >= 1.0_f64 {
-            place_limit_buy(client, contract, shares, limit, runtime_state).await?;
+            place_limit_order(client, contract, Side::Buy, shares, limit, runtime_state).await?;
         }
     }
 
@@ -796,7 +798,15 @@ async fn run_control_step(
         && limit > 0.0_f64
         && sellable_shares > 0.0_f64
     {
-        place_limit_sell(client, contract, sellable_shares, limit, runtime_state).await?;
+        place_limit_order(
+            client,
+            contract,
+            Side::Sell,
+            sellable_shares,
+            limit,
+            runtime_state,
+        )
+        .await?;
     }
 
     Ok(())
@@ -876,17 +886,11 @@ async fn cancel_expired_orders(
     Ok(())
 }
 
-// Determine whether the Eastern clock is inside the daily liquidation window.
-fn is_liquidating() -> bool {
-    let eastern_time = eastern_time(Timestamp::now()).time();
-
-    eastern_time >= LIQUIDATION_START_TIME && eastern_time < LIQUIDATION_END_TIME
-}
-
-// Place a limit order to buy the requested number of shares.
-async fn place_limit_buy(
+// Place a limit order to buy or sell the requested number of shares.
+async fn place_limit_order(
     client: &Client,
     contract: &Contract,
+    side: Side,
     shares: f64,
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
@@ -894,19 +898,21 @@ async fn place_limit_buy(
     // Build an order eligible for every trading session, with a stable Stockholm-generated
     // correlation reference.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
-    let mut order = client
-        .order(contract)
-        .buy(shares)
-        .limit(limit)
-        .outside_rth()
-        .order_ref(&order_ref)
-        .build()?;
+    let builder = client.order(contract);
+    let mut order = match side {
+        Side::Buy => builder.buy(shares),
+        Side::Sell => builder.sell(shares),
+    }
+    .limit(limit)
+    .outside_rth()
+    .order_ref(&order_ref)
+    .build()?;
     order.include_early = true;
 
     // Log the order instead of recording and submitting it during a dry run.
     if runtime_state.read().await.dry_run {
         info!(
-            "Dry run: would submit limit buy ({order_ref}): {shares} {} @ ${limit:.2}",
+            "Dry run: would submit limit {side} ({order_ref}): {shares} {} @ ${limit:.2}",
             contract.symbol,
         );
         return Ok(());
@@ -928,7 +934,7 @@ async fn place_limit_buy(
                 order_ref: order_ref.clone(),
                 contract: contract.clone(),
                 price: limit,
-                side: Side::Buy,
+                side,
                 filled_shares: 0.0_f64,
                 remaining_shares: shares,
             },
@@ -939,70 +945,7 @@ async fn place_limit_buy(
     // Submit the order only after its state has been safely persisted.
     client.submit_order(order_id, contract, &order).await?;
     info!(
-        "Submitted limit buy {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
-        contract.symbol,
-    );
-
-    Ok(())
-}
-
-// Place a limit order to sell the requested number of shares.
-async fn place_limit_sell(
-    client: &Client,
-    contract: &Contract,
-    shares: f64,
-    limit: f64,
-    runtime_state: &RwLock<RuntimeState>,
-) -> Result<(), Box<dyn Error>> {
-    // Build an order eligible for every trading session, with a stable Stockholm-generated
-    // correlation reference.
-    let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
-    let mut order = client
-        .order(contract)
-        .sell(shares)
-        .limit(limit)
-        .outside_rth()
-        .order_ref(&order_ref)
-        .build()?;
-    order.include_early = true;
-
-    // Log the order instead of recording and submitting it during a dry run.
-    if runtime_state.read().await.dry_run {
-        info!(
-            "Dry run: would submit limit sell ({order_ref}): {shares} {} @ ${limit:.2}",
-            contract.symbol,
-        );
-        return Ok(());
-    }
-
-    // Record both representations and persist the pending order before submitting it.
-    let order_id = client.next_order_id();
-    {
-        let mut state = runtime_state.write().await;
-        state.persistent.open_orders.push(state::OpenOrder {
-            order_ref: order_ref.clone(),
-            perm_id: None,
-            created_at: Timestamp::now(),
-            last_cancelled_at: None,
-        });
-        state.volatile.open_orders.insert(
-            order_id,
-            VolatileOrder {
-                order_ref: order_ref.clone(),
-                contract: contract.clone(),
-                price: limit,
-                side: Side::Sell,
-                filled_shares: 0.0_f64,
-                remaining_shares: shares,
-            },
-        );
-        save_state(&state)?;
-    }
-
-    // Submit the order only after its state has been safely persisted.
-    client.submit_order(order_id, contract, &order).await?;
-    info!(
-        "Submitted limit sell {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
+        "Submitted limit {side} {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
         contract.symbol,
     );
 
@@ -1272,24 +1215,6 @@ fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i6
     }
 
     state.persistent.open_orders.len() != previous_len
-}
-
-// Parse a finite percentage that is strictly positive and at most one hundred.
-fn parse_positive_percent(value: &str) -> Result<f64, String> {
-    // Reject invalid percentages before they reach the trading control loop.
-    match value.parse::<f64>() {
-        Ok(value) if value > 0.0_f64 && value <= 100.0_f64 => Ok(value),
-        _ => Err("The percentage must be a finite number in the range (0, 100].".to_string()),
-    }
-}
-
-// Parse a finite percentage in the inclusive range from zero to one hundred.
-fn parse_percent(value: &str) -> Result<f64, String> {
-    // Reject invalid percentages before they reach the trading control loop.
-    match value.parse::<f64>() {
-        Ok(value) if (0.0_f64..=100.0_f64).contains(&value) => Ok(value),
-        _ => Err("The percentage must be a finite number in the range [0, 100].".to_string()),
-    }
 }
 
 // Total the notional still reserved by active buy orders.

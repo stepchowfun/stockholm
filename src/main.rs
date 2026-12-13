@@ -1,13 +1,15 @@
 mod backtest;
 mod connection;
 mod count;
-mod eastern_time;
 mod gateway_watchdog;
 mod infer;
 mod market_data;
+mod market_hours;
+mod model;
 mod run;
 mod state;
 mod train;
+mod value_parsers;
 mod web;
 
 use clap::{ArgAction, Parser, Subcommand as ClapSubcommand};

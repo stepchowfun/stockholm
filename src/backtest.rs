@@ -1,12 +1,12 @@
 use crate::{
     DEFAULT_SYMBOL,
-    eastern_time::eastern_time,
     infer::{OutcomeProbabilities, Predictor},
     market_data::{BAR_SECONDS, Bar as MarketBar, load_bars},
-    run::{LIQUIDATION_END_TIME, LIQUIDATION_START_TIME},
-    train::{
-        INPUTS, MARKET_CLOSE_TIME, MARKET_OPEN_TIME, MAXIMUM_DECREASE, TARGET_INCREASE, model_price,
+    market_hours::{
+        LIQUIDATION_END_TIME, LIQUIDATION_START_TIME, is_liquidating, is_regular_session,
     },
+    model::{INPUTS, MAXIMUM_DECREASE, TARGET_INCREASE, model_price},
+    value_parsers::{parse_f64_where, parse_nonnegative_f64, parse_percent, parse_positive_f64},
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use jiff::Timestamp;
@@ -308,7 +308,7 @@ fn simulate_model_day(
 
         // Feed only regular-market opening prices to the model, carrying the previous close through
         // minutes without trades to match its training data.
-        if !is_model_market_hours(bar.timestamp)? {
+        if !is_regular_session(Timestamp::from_second(bar.timestamp)?) {
             continue;
         }
         if let Some((previous_timestamp, previous_close)) = previous_model_bar {
@@ -474,12 +474,6 @@ fn reconcile_model_sell_orders(
 // Scale an upper-outcome probability into the requested fraction of maximum shares.
 fn model_order_scale(probabilities: OutcomeProbabilities, order_density: f64) -> f64 {
     ((f64::from(probabilities.upper) - 0.5_f64) * 2.0_f64 * order_density).clamp(0.0, 1.0)
-}
-
-// Identify bars whose opening prices belong to the model's regular-market input series.
-fn is_model_market_hours(timestamp: i64) -> Result<bool, Box<dyn Error>> {
-    let eastern_time = eastern_time(Timestamp::from_second(timestamp)?).time();
-    Ok(eastern_time >= MARKET_OPEN_TIME && eastern_time < MARKET_CLOSE_TIME)
 }
 
 // Evaluate nearby parameter combinations and return the winners by return and Sharpe ratio.
@@ -992,13 +986,6 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
     Ok(Day { filename, bars })
 }
 
-// Identify bars inside the shared Eastern-time liquidation window.
-fn is_liquidating(timestamp: Timestamp) -> bool {
-    let eastern_time = eastern_time(timestamp).time();
-
-    eastern_time >= LIQUIDATION_START_TIME && eastern_time < LIQUIDATION_END_TIME
-}
-
 // Calculate the final value produced by buying at the first open and marking to the final close.
 fn buy_and_hold(days: &[Day], initial_cash: f64) -> Result<f64, Box<dyn Error>> {
     let first_open = days
@@ -1015,48 +1002,13 @@ fn buy_and_hold(days: &[Day], initial_cash: f64) -> Result<f64, Box<dyn Error>> 
     Ok(initial_cash / first_open * last_close)
 }
 
-// Parse a finite positive floating-point command-line argument.
-fn parse_positive_f64(value: &str) -> Result<f64, String> {
-    // Reject values that cannot represent usable starting capital.
-    let value = value.parse::<f64>().map_err(|error| error.to_string())?;
-    if !value.is_finite() || value <= 0.0_f64 {
-        return Err("value must be finite and greater than zero".to_string());
-    }
-
-    Ok(value)
-}
-
-// Parse a finite nonnegative floating-point command-line argument.
-fn parse_nonnegative_f64(value: &str) -> Result<f64, String> {
-    // Permit a zero markup while rejecting negative and nonfinite percentages.
-    let value = value.parse::<f64>().map_err(|error| error.to_string())?;
-    if !value.is_finite() || value < 0.0_f64 {
-        return Err("value must be finite and nonnegative".to_string());
-    }
-
-    Ok(value)
-}
-
 // Parse a discount percentage that always produces a positive limit price.
 fn parse_discount_percent(value: &str) -> Result<f64, String> {
-    // Reject discounts at or above one hundred percent to keep buy limits valid.
-    let value = parse_nonnegative_f64(value)?;
-    if value >= 100.0_f64 {
-        return Err("value must be less than 100".to_string());
-    }
-
-    Ok(value)
-}
-
-// Parse a percentage that may span the entire inclusive range from zero to one hundred.
-fn parse_percent(value: &str) -> Result<f64, String> {
-    // Reject percentages outside the range needed to represent a portfolio fraction.
-    let value = parse_nonnegative_f64(value)?;
-    if value > 100.0_f64 {
-        return Err("value must be at most 100".to_string());
-    }
-
-    Ok(value)
+    parse_f64_where(
+        value,
+        |parsed| (0.0_f64..100.0_f64).contains(&parsed),
+        "in the range [0, 100)",
+    )
 }
 
 #[cfg(test)]

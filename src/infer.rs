@@ -1,7 +1,7 @@
 use crate::{
     DEFAULT_SYMBOL,
     market_data::load_bars,
-    train::{BATCH_SIZE, INPUTS, ModelConfig, OUTCOME_COUNT, log_returns, price_series},
+    model::{BATCH_SIZE, INPUTS, Model, ModelConfig, OUTCOME_COUNT, log_returns, price_series},
 };
 use burn::{prelude::*, tensor::activation::softmax};
 use clap::Args as ClapArgs;
@@ -17,7 +17,7 @@ pub struct OutcomeProbabilities {
 
 // This predictor retains one loaded model for repeated inference calls.
 pub struct Predictor {
-    model: crate::train::Model,
+    model: Model,
     config: ModelConfig,
     device: Device,
 }
