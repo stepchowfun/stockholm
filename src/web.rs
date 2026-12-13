@@ -76,9 +76,7 @@ mod tests {
     // Build a status with a fixed start time.
     fn example_status() -> Status {
         Status {
-            started_at: "2026-12-12T09:30:00-05:00[-05:00]"
-                .parse()
-                .unwrap(),
+            started_at: "2026-12-12T09:30:00-05:00[-05:00]".parse().unwrap(),
         }
     }
 
