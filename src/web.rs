@@ -131,7 +131,7 @@ struct Status<S> {
     // When the process started.
     started_at: ZonedDateTime,
 
-    // Where to read the current connection's details.
+    // Where to get the report on the connection.
     source: S,
 }
 
@@ -177,7 +177,7 @@ async fn serve_on<S: ConnectionSource>(
     axum::serve(listener, router).await
 }
 
-// Respond with the status page, reading the connection's details as of this request.
+// Respond with the status page, reporting on the connection as of this request.
 async fn status_page<S: ConnectionSource>(State(status): State<Arc<Status<S>>>) -> Html<String> {
     let connection = status.source.connection().await;
     Html(render(
@@ -434,10 +434,10 @@ mod tests {
     };
     use tokio::{net::TcpListener, time::Duration};
 
-    // This source always reports the same connection details.
+    // This source always gives the same report.
     struct FixedSource(ConnectionReport);
 
-    // Report the fixed connection details.
+    // Give the fixed report.
     impl ConnectionSource for FixedSource {
         fn connection(&self) -> impl Future<Output = ConnectionReport> + Send {
             future::ready(self.0.clone())

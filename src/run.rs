@@ -86,7 +86,8 @@ pub struct Args {
     web_address: String,
 }
 
-// This connection-local state tracks values that do not need to survive a restart.
+// This connection-local state tracks values that do not need to survive a restart. Its maps are
+// ordered by ID, which the status log and status page rely on to list entries in a stable order.
 struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier.
     open_orders: BTreeMap<i32, VolatileOrder>,
@@ -348,7 +349,7 @@ async fn run_with_connection(
     Ok(())
 }
 
-// Read the connection's state for the status page.
+// Report on the connection for the status page.
 impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
     async fn connection(&self) -> web::ConnectionReport {
         // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
@@ -1977,7 +1978,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_status_follows_state_lifetime() {
+    async fn connection_slot_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
         let (connection_slot, status) = watch::channel(ConnectionSlot::default());
         let report = status.connection().await;
