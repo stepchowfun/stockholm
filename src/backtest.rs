@@ -1,5 +1,6 @@
 use crate::{
     DEFAULT_SYMBOL,
+    eastern_time::eastern_time,
     infer::{OutcomeProbabilities, Predictor},
     market_data::{BAR_SECONDS, Bar as MarketBar, load_bars},
     run::{LIQUIDATION_END_TIME, LIQUIDATION_START_TIME},
@@ -8,11 +9,10 @@ use crate::{
     },
 };
 use clap::{Args as ClapArgs, ValueEnum};
+use jiff::Timestamp;
 use log::info;
 use rayon::prelude::*;
 use std::{error::Error, path::PathBuf, sync::Mutex};
-use time::OffsetDateTime;
-use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // This convention annualizes statistics calculated from one return per trading day.
 const TRADING_DAYS_PER_YEAR: f64 = 252.0_f64;
@@ -478,9 +478,7 @@ fn model_order_scale(probabilities: OutcomeProbabilities, order_density: f64) ->
 
 // Identify bars whose opening prices belong to the model's regular-market input series.
 fn is_model_market_hours(timestamp: i64) -> Result<bool, Box<dyn Error>> {
-    let eastern_time = OffsetDateTime::from_unix_timestamp(timestamp)?
-        .to_timezone(NEW_YORK)
-        .time();
+    let eastern_time = eastern_time(Timestamp::from_second(timestamp)?).time();
     Ok(eastern_time >= MARKET_OPEN_TIME && eastern_time < MARKET_CLOSE_TIME)
 }
 
@@ -986,7 +984,7 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
                 low: bar.low,
                 high: bar.high,
                 close: bar.close,
-                liquidate: is_liquidating(OffsetDateTime::from_unix_timestamp(bar.timestamp)?),
+                liquidate: is_liquidating(Timestamp::from_second(bar.timestamp)?),
             })
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -995,8 +993,8 @@ fn day(filename: String, bars: &[MarketBar]) -> Result<Day, Box<dyn Error>> {
 }
 
 // Identify bars inside the shared Eastern-time liquidation window.
-fn is_liquidating(timestamp: OffsetDateTime) -> bool {
-    let eastern_time = timestamp.to_timezone(NEW_YORK).time();
+fn is_liquidating(timestamp: Timestamp) -> bool {
+    let eastern_time = eastern_time(timestamp).time();
 
     eastern_time >= LIQUIDATION_START_TIME && eastern_time < LIQUIDATION_END_TIME
 }

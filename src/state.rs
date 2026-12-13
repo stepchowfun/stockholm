@@ -1,3 +1,4 @@
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -6,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use time::OffsetDateTime;
 
 #[cfg(unix)]
 use std::fs::File;
@@ -22,12 +22,12 @@ pub struct OpenOrder {
     pub perm_id: Option<i64>,
 
     // The moment the order was created or first observed, persisted as a Unix timestamp
-    #[serde(with = "time::serde::timestamp")]
-    pub created_at: OffsetDateTime,
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+    pub created_at: Timestamp,
 
     // The most recent cancellation attempt, persisted as a Unix timestamp when present
-    #[serde(default, with = "time::serde::timestamp::option")]
-    pub last_cancelled_at: Option<OffsetDateTime>,
+    #[serde(default, with = "jiff::fmt::serde::timestamp::second::optional")]
+    pub last_cancelled_at: Option<Timestamp>,
 }
 
 // This program state is persisted by the run subcommand.
@@ -121,7 +121,8 @@ pub fn save(state: &State) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{OpenOrder, State};
+    use jiff::Timestamp;
 
     #[test]
     fn load_orders_without_cancellation_timestamps() {
@@ -133,5 +134,32 @@ mod tests {
 
         assert_eq!(state.open_orders.len(), 1);
         assert_eq!(state.open_orders[0].last_cancelled_at, None);
+    }
+
+    #[test]
+    fn persist_timestamps_as_unix_seconds() {
+        // Write both timestamps as whole seconds since the Unix epoch, as earlier versions did.
+        let state = State {
+            open_orders: vec![OpenOrder {
+                order_ref: "stockholm:test".to_string(),
+                perm_id: Some(42_i64),
+                created_at: Timestamp::from_second(1_800_000_000_i64).unwrap(),
+                last_cancelled_at: Some(Timestamp::from_second(1_800_000_060_i64).unwrap()),
+            }],
+        };
+        let yaml = yaml_serde::to_string(&state).unwrap();
+        assert!(yaml.contains("created_at: 1800000000\n"));
+        assert!(yaml.contains("last_cancelled_at: 1800000060\n"));
+
+        // Read the same timestamps back.
+        let loaded: State = yaml_serde::from_str(&yaml).unwrap();
+        assert_eq!(
+            loaded.open_orders[0].created_at,
+            state.open_orders[0].created_at,
+        );
+        assert_eq!(
+            loaded.open_orders[0].last_cancelled_at,
+            state.open_orders[0].last_cancelled_at,
+        );
     }
 }

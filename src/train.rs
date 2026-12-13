@@ -1,5 +1,6 @@
 use crate::{
     DEFAULT_SYMBOL,
+    eastern_time::eastern_time,
     market_data::{BAR_SECONDS, Bar, load_bars},
 };
 use burn::{
@@ -16,7 +17,10 @@ use burn::{
     prelude::*,
 };
 use clap::Args as ClapArgs;
-use jiff::ZonedDateTime;
+use jiff::{
+    Timestamp, ZonedDateTime,
+    civil::{Date, Time},
+};
 use std::{
     error::Error,
     fs, io,
@@ -24,8 +28,6 @@ use std::{
     sync::Arc,
 };
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
-use time::{Date, OffsetDateTime, Time};
-use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // Fix the price history supplied to the model and the future crossing horizon.
 pub const INPUTS: usize = 128;
@@ -57,14 +59,8 @@ enum PriceOutcome {
 }
 
 // These Eastern times bound the regular market session used by the model.
-pub const MARKET_OPEN_TIME: Time = match Time::from_hms(9, 30, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The market open time must be valid."),
-};
-pub const MARKET_CLOSE_TIME: Time = match Time::from_hms(16, 0, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The market close time must be valid."),
-};
+pub const MARKET_OPEN_TIME: Time = Time::constant(9, 30, 0, 0);
+pub const MARKET_CLOSE_TIME: Time = Time::constant(16, 0, 0, 0);
 
 // These arguments configure a time-series training run.
 #[derive(ClapArgs)]
@@ -682,8 +678,7 @@ pub fn price_series(bars: &[Bar]) -> Result<Vec<Vec<TimestampedPrice>>, Box<dyn 
     let mut previous = None::<(Date, &Bar)>;
     for bar in bars {
         // Feed the model only regular-session prices.
-        let eastern_time =
-            OffsetDateTime::from_unix_timestamp(bar.timestamp)?.to_timezone(NEW_YORK);
+        let eastern_time = eastern_time(Timestamp::from_second(bar.timestamp)?);
         if eastern_time.time() < MARKET_OPEN_TIME || eastern_time.time() >= MARKET_CLOSE_TIME {
             continue;
         }
