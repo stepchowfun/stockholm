@@ -1,5 +1,7 @@
+use crate::eastern_time::eastern_time;
 use csv::{ByteRecord, Position};
 use flate2::read::MultiGzDecoder;
+use jiff::{Timestamp, civil::Time};
 use rayon::prelude::*;
 use std::{
     error::Error,
@@ -9,8 +11,6 @@ use std::{
     path::Path,
     str::{self, FromStr},
 };
-use time::{OffsetDateTime, Time};
-use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 
 // Each Massive minute aggregate covers this many seconds.
 pub const BAR_SECONDS: i64 = 60;
@@ -19,14 +19,8 @@ pub const BAR_SECONDS: i64 = 60;
 const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000;
 
 // These Eastern times bound the unreliable early-morning trade-reporting window.
-const UNRELIABLE_DATA_START_TIME: Time = match Time::from_hms(4, 0, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The unreliable data start time must be valid."),
-};
-const UNRELIABLE_DATA_END_TIME: Time = match Time::from_hms(4, 15, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The unreliable data end time must be valid."),
-};
+const UNRELIABLE_DATA_START_TIME: Time = Time::constant(4, 0, 0, 0);
+const UNRELIABLE_DATA_END_TIME: Time = Time::constant(4, 15, 0, 0);
 
 // This minute aggregate describes the trading in one ticker during one minute.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,7 +102,7 @@ fn parse_bars(reader: impl Read, symbol: &str) -> Result<Vec<Bar>, Box<dyn Error
         // Discard unreliable early trade reports before validating their prices.
         let window_start: i64 = parse_field(&record, timestamp_index, "window_start", line)?;
         let timestamp = window_start.div_euclid(NANOSECONDS_PER_SECOND);
-        if is_unreliable_early_data(OffsetDateTime::from_unix_timestamp(timestamp)?) {
+        if is_unreliable_early_data(Timestamp::from_second(timestamp)?) {
             continue;
         }
 
@@ -156,8 +150,8 @@ where
 }
 
 // Identify trade reports that cannot be treated as contemporaneous fill opportunities.
-fn is_unreliable_early_data(timestamp: OffsetDateTime) -> bool {
-    let eastern_time = timestamp.to_timezone(NEW_YORK).time();
+fn is_unreliable_early_data(timestamp: Timestamp) -> bool {
+    let eastern_time = eastern_time(timestamp).time();
 
     eastern_time >= UNRELIABLE_DATA_START_TIME && eastern_time < UNRELIABLE_DATA_END_TIME
 }
@@ -166,9 +160,9 @@ fn is_unreliable_early_data(timestamp: OffsetDateTime) -> bool {
 mod tests {
     use super::{Bar, is_unreliable_early_data, load_bars, parse_bars};
     use flate2::{Compression, write::GzEncoder};
+    use jiff::Timestamp;
     use std::io::Write;
     use tempfile::Builder;
-    use time::OffsetDateTime;
 
     // This header matches Massive's minute-aggregates files.
     const HEADER: &str = "ticker,volume,open,close,high,low,window_start,transactions\n";
@@ -209,16 +203,16 @@ mod tests {
         // Apply the same inclusive start and exclusive end in daylight and standard time.
         for start in [1_784_016_000_i64, 1_767_949_200_i64] {
             assert!(!is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start - 1).unwrap(),
+                Timestamp::from_second(start - 1).unwrap(),
             ));
             assert!(is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start).unwrap(),
+                Timestamp::from_second(start).unwrap(),
             ));
             assert!(is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start + 899).unwrap(),
+                Timestamp::from_second(start + 899).unwrap(),
             ));
             assert!(!is_unreliable_early_data(
-                OffsetDateTime::from_unix_timestamp(start + 900).unwrap(),
+                Timestamp::from_second(start + 900).unwrap(),
             ));
         }
     }

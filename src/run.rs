@@ -1,4 +1,4 @@
-use crate::{DEFAULT_SYMBOL, state, web};
+use crate::{DEFAULT_SYMBOL, eastern_time::eastern_time, state, web};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -9,7 +9,7 @@ use ibapi::{
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Time};
 use log::{debug, error, info, warn};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -18,8 +18,6 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use time::{Duration, OffsetDateTime, Time};
-use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
 use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
@@ -32,11 +30,11 @@ const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
 const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
 const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
-const BUY_ORDER_TTL: Duration = Duration::seconds(5);
-const SELL_ORDER_TTL: Duration = Duration::seconds(120);
-const LIQUIDATION_SELL_ORDER_TTL: Duration = Duration::minutes(1);
-const QUOTE_MAX_AGE: Duration = Duration::seconds(30);
-const CANCEL_RETRY_DELAY: Duration = Duration::seconds(10);
+const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
+const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
+const LIQUIDATION_SELL_ORDER_TTL: SignedDuration = SignedDuration::from_mins(1);
+const QUOTE_MAX_AGE: SignedDuration = SignedDuration::from_secs(30);
+const CANCEL_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 const SMART_EXCHANGE: &str = "SMART";
 
@@ -45,14 +43,8 @@ const SMART_EXCHANGE: &str = "SMART";
 const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
 
 // These Eastern times bound the daily liquidation window.
-pub const LIQUIDATION_START_TIME: Time = match Time::from_hms(15, 45, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The liquidation start time must be valid."),
-};
-pub const LIQUIDATION_END_TIME: Time = match Time::from_hms(20, 5, 0) {
-    Ok(time) => time,
-    Err(_) => panic!("The liquidation end time must be valid."),
-};
+pub const LIQUIDATION_START_TIME: Time = Time::constant(15, 45, 0, 0);
+pub const LIQUIDATION_END_TIME: Time = Time::constant(20, 5, 0, 0);
 
 // These arguments configure the trading bot.
 #[derive(ClapArgs)]
@@ -116,7 +108,7 @@ struct Quote {
     price: f64,
 
     // The source timestamp of the quote
-    timestamp: OffsetDateTime,
+    timestamp: Timestamp,
 }
 
 // This holding is the account's position in one contract.
@@ -404,8 +396,8 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
             } else {
                 "Unknown".to_string()
             },
-            bid: state.volatile.bids.get(&contract_id).and_then(quote_view),
-            ask: state.volatile.asks.get(&contract_id).and_then(quote_view),
+            bid: state.volatile.bids.get(&contract_id).map(quote_view),
+            ask: state.volatile.asks.get(&contract_id).map(quote_view),
         })
         .collect();
 
@@ -428,10 +420,8 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
                 price: order.price,
                 filled_shares: order.filled_shares,
                 remaining_shares: order.remaining_shares,
-                created_at: persistent.and_then(|persistent| timestamp_view(persistent.created_at)),
-                last_cancelled_at: persistent
-                    .and_then(|persistent| persistent.last_cancelled_at)
-                    .and_then(timestamp_view),
+                created_at: persistent.map(|persistent| persistent.created_at),
+                last_cancelled_at: persistent.and_then(|persistent| persistent.last_cancelled_at),
                 order_ref: order.order_ref.clone(),
             }
         })
@@ -446,20 +436,12 @@ fn connection_view(state: &RuntimeState) -> web::Connection {
     }
 }
 
-// Describe one side of a quote for the status page. A quote whose timestamp can't be converted is
-// treated like a missing quote.
-fn quote_view(quote: &Quote) -> Option<web::Quote> {
-    Some(web::Quote {
+// Describe one side of a quote for the status page.
+fn quote_view(quote: &Quote) -> web::Quote {
+    web::Quote {
         price: quote.price,
-        timestamp: timestamp_view(quote.timestamp)?,
-    })
-}
-
-// Convert a time for the status page. Times come from the broker's clock or this machine's, well
-// within the range of times the page can show, so one that can't be converted is corrupt and is
-// treated like a missing time.
-fn timestamp_view(time: OffsetDateTime) -> Option<Timestamp> {
-    Timestamp::from_nanosecond(time.unix_timestamp_nanos()).ok()
+        timestamp: quote.timestamp,
+    }
 }
 
 // Reject gateways too old for orders that include the EARLY session.
@@ -669,7 +651,7 @@ async fn clear_stale_quotes(runtime_state: &RwLock<RuntimeState>) -> Result<(), 
         // Reuse the control cadence so stale prices disappear promptly after crossing the limit.
         tokio::time::sleep(RUN_DELAY).await;
         let mut state = runtime_state.write().await;
-        clear_stale_quote_prices(&mut state.volatile, OffsetDateTime::now_utc());
+        clear_stale_quote_prices(&mut state.volatile, Timestamp::now());
     }
 }
 
@@ -705,6 +687,12 @@ async fn stream_tick_by_tick(
                 continue;
             }
         };
+
+        // Convert the broker's timestamp, skipping a quote whose time is out of range.
+        let Ok(timestamp) = Timestamp::from_nanosecond(quote.time.unix_timestamp_nanos()) else {
+            warn!("Skipping a tick-by-tick quote with an invalid time: {quote:?}");
+            continue;
+        };
         {
             let mut state = runtime_state.write().await;
             let state = &mut state.volatile;
@@ -712,13 +700,13 @@ async fn stream_tick_by_tick(
                 &mut state.bids,
                 contract.contract_id,
                 quote.price_bid,
-                quote.time,
+                timestamp,
             );
             update_quote(
                 &mut state.asks,
                 contract.contract_id,
                 quote.price_ask,
-                quote.time,
+                timestamp,
             );
         }
         debug!(
@@ -882,7 +870,7 @@ async fn cancel_expired_orders(
             };
             let liquidation_order = liquidating && *contract_id == contract.contract_id;
             if cancellation_due(order, *side, liquidation_order) {
-                order.last_cancelled_at = Some(OffsetDateTime::now_utc());
+                order.last_cancelled_at = Some(Timestamp::now());
                 attempts.push((*order_id, order.order_ref.clone()));
             }
         }
@@ -908,7 +896,7 @@ async fn cancel_expired_orders(
 
 // Determine whether the Eastern clock is inside the daily liquidation window.
 fn is_liquidating() -> bool {
-    let eastern_time = OffsetDateTime::now_utc().to_timezone(NEW_YORK).time();
+    let eastern_time = eastern_time(Timestamp::now()).time();
 
     eastern_time >= LIQUIDATION_START_TIME && eastern_time < LIQUIDATION_END_TIME
 }
@@ -949,7 +937,7 @@ async fn place_limit_buy(
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: order_ref.clone(),
             perm_id: None,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: Timestamp::now(),
             last_cancelled_at: None,
         });
         state.volatile.open_orders.insert(
@@ -1012,7 +1000,7 @@ async fn place_limit_sell(
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: order_ref.clone(),
             perm_id: None,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: Timestamp::now(),
             last_cancelled_at: None,
         });
         state.volatile.open_orders.insert(
@@ -1201,7 +1189,7 @@ async fn update_open_order(
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: data.order.order_ref.clone(),
             perm_id,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: Timestamp::now(),
             last_cancelled_at: None,
         });
         true
@@ -1371,7 +1359,7 @@ fn update_quote(
     quotes: &mut BTreeMap<i32, Quote>,
     contract_id: i32,
     price: f64,
-    timestamp: OffsetDateTime,
+    timestamp: Timestamp,
 ) {
     if price > 0.0_f64 {
         quotes.insert(contract_id, Quote { price, timestamp });
@@ -1381,7 +1369,7 @@ fn update_quote(
 }
 
 // Clear each quote side independently once its source timestamp exceeds the age limit.
-fn clear_stale_quote_prices(state: &mut VolatileState, now: OffsetDateTime) {
+fn clear_stale_quote_prices(state: &mut VolatileState, now: Timestamp) {
     let cutoff = now - QUOTE_MAX_AGE;
     state.bids.retain(|_, quote| quote.timestamp >= cutoff);
     state.asks.retain(|_, quote| quote.timestamp >= cutoff);
@@ -1392,7 +1380,7 @@ fn cancellation_due(order: &state::OpenOrder, side: Side, liquidating: bool) -> 
     // Apply the liquidation lifetime or the normal side-specific lifetime.
     let time_to_live = if liquidating {
         match side {
-            Side::Buy => Duration::ZERO,
+            Side::Buy => SignedDuration::ZERO,
             Side::Sell => LIQUIDATION_SELL_ORDER_TTL,
         }
     } else {
@@ -1403,9 +1391,9 @@ fn cancellation_due(order: &state::OpenOrder, side: Side, liquidating: bool) -> 
     };
 
     // Space repeated cancellation requests even after the order has expired.
-    OffsetDateTime::now_utc() >= order.created_at + time_to_live
+    Timestamp::now() >= order.created_at + time_to_live
         && order.last_cancelled_at.is_none_or(|last_cancelled_at| {
-            OffsetDateTime::now_utc() >= last_cancelled_at + CANCEL_RETRY_DELAY
+            Timestamp::now() >= last_cancelled_at + CANCEL_RETRY_DELAY
         })
 }
 
@@ -1456,9 +1444,8 @@ mod tests {
         notices::Notice,
         prelude::{Gap, SubscriptionItem},
     };
-    use jiff::{Timestamp, ZonedDateTime};
+    use jiff::{SignedDuration, Timestamp, ZonedDateTime};
     use std::{collections::BTreeMap, sync::Arc};
-    use time::{Duration, OffsetDateTime};
     use tokio::sync::{RwLock, watch};
 
     // This parser exposes the run arguments for focused tests.
@@ -1630,7 +1617,7 @@ mod tests {
             state.persistent.open_orders.push(state::OpenOrder {
                 order_ref: order_ref.to_string(),
                 perm_id,
-                created_at: OffsetDateTime::UNIX_EPOCH,
+                created_at: Timestamp::UNIX_EPOCH,
                 last_cancelled_at: None,
             });
         }
@@ -1751,7 +1738,7 @@ mod tests {
     #[test]
     fn track_quotes_per_contract() {
         // Record valid prices for two contracts without either affecting the other.
-        let now = OffsetDateTime::UNIX_EPOCH;
+        let now = Timestamp::UNIX_EPOCH;
         let mut quotes = BTreeMap::new();
         update_quote(&mut quotes, 101_i32, 10.0_f64, now);
         update_quote(&mut quotes, 102_i32, 20.0_f64, now);
@@ -1772,8 +1759,8 @@ mod tests {
     #[test]
     fn clear_only_stale_quotes() {
         // Give each contract a bid and ask on opposite sides of the age limit.
-        let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
-        let expired = now - QUOTE_MAX_AGE - Duration::seconds(1);
+        let now = Timestamp::UNIX_EPOCH + SignedDuration::from_hours(1);
+        let expired = now - QUOTE_MAX_AGE - SignedDuration::from_secs(1);
         let mut state = initial_volatile_state();
         update_quote(&mut state.bids, 101_i32, 10.0_f64, expired);
         update_quote(&mut state.asks, 101_i32, 10.1_f64, now);
@@ -1884,7 +1871,7 @@ mod tests {
         ]));
         let quote = |price| Quote {
             price,
-            timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
+            timestamp: Timestamp::from_second(1_800_000_000_i64).unwrap(),
         };
         state.volatile.bids = BTreeMap::from([(102_i32, quote(20.0_f64))]);
         state.volatile.asks =
@@ -1944,9 +1931,9 @@ mod tests {
             state.persistent.open_orders.push(state::OpenOrder {
                 order_ref: format!("stockholm:{order_id}"),
                 perm_id,
-                created_at: OffsetDateTime::UNIX_EPOCH,
+                created_at: Timestamp::UNIX_EPOCH,
                 last_cancelled_at: perm_id
-                    .map(|_| OffsetDateTime::UNIX_EPOCH + Duration::minutes(1)),
+                    .map(|_| Timestamp::UNIX_EPOCH + SignedDuration::from_mins(1)),
             });
             state.volatile.open_orders.insert(
                 order_id,

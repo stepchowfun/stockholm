@@ -1,6 +1,6 @@
 [package]
 name = "stockholm"
-version = "0.2.66"
+version = "0.2.67"
 edition = "2024"
 description = "A laboratory for algorithmic trading."
 documentation = "https://github.com/stepchowfun/stockholm"
@@ -17,13 +17,11 @@ dirs = "7.0.0"
 env_logger = "0.11.13"
 flate2 = "1.1.11"
 ibapi = "6.2.0"
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+jiff = { version = "1.1.1", default-features = false, features = ["serde", "static", "std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 log = "0.4.35"
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
-time = { version = "0.3.55", features = ["serde"] }
-time-tz = "4.1.1"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 yaml_serde = "0.10.7"

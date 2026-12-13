@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.67] - 2026-12-13
+
+### Changed
+
+- Use one date and time library throughout instead of two. Market hours, order lifetimes, quote ages, and saved order times now use the same library as the logs and the status page, and the New York time zone is compiled into the program. Saved state keeps the same format.
+
 ## [0.2.66] - 2026-12-13
 
 ### Added

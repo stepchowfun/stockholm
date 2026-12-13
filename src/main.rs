@@ -1,4 +1,5 @@
 mod backtest;
+mod eastern_time;
 mod infer;
 mod market_data;
 mod run;
