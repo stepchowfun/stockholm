@@ -9,16 +9,18 @@ use ibapi::{
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
-use jiff::ZonedDateTime;
+use jiff::{Timestamp, ZonedDateTime};
 use log::{debug, error, info, warn};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
+    fmt::{self, Display, Formatter},
     io, mem,
+    sync::{Arc, Weak},
 };
 use time::{Duration, OffsetDateTime, Time};
 use time_tz::{ToTimezone, timezones::db::america::NEW_YORK};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 // These constants configure trading defaults, routing, and failure recovery.
@@ -84,14 +86,15 @@ pub struct Args {
     web_address: String,
 }
 
-// This connection-local state tracks values that do not need to survive a restart.
+// This connection-local state tracks values that do not need to survive a restart. Its maps are
+// ordered by ID, which the status log and status page rely on to list entries in a stable order.
 struct VolatileState {
     // Details for open orders, keyed by their connection-specific order identifier.
-    open_orders: HashMap<i32, VolatileOrder>,
+    open_orders: BTreeMap<i32, VolatileOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes.
     // Afterward, contracts absent from the map hold no position.
-    position_shares: Option<HashMap<i32, f64>>,
+    positions: Option<BTreeMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value.
     equity_with_loan_value: Option<f64>,
@@ -100,10 +103,10 @@ struct VolatileState {
     init_margin_req: Option<f64>,
 
     // The most recent valid bid for each contract, keyed by contract ID.
-    bids: HashMap<i32, Quote>,
+    bids: BTreeMap<i32, Quote>,
 
     // The most recent valid ask for each contract, keyed by contract ID.
-    asks: HashMap<i32, Quote>,
+    asks: BTreeMap<i32, Quote>,
 }
 
 // This price is one side of a quote, paired with its source timestamp.
@@ -114,6 +117,15 @@ struct Quote {
 
     // The source timestamp of the quote.
     timestamp: OffsetDateTime,
+}
+
+// This holding is the account's position in one contract.
+struct Holding {
+    // The contract held
+    contract: Contract,
+
+    // The number of shares held
+    shares: f64,
 }
 
 // This runtime state keeps durable and connection-local data behind one lock.
@@ -128,6 +140,26 @@ struct RuntimeState {
     // setting fixed for the whole run rather than state; it lives here so every function that
     // saves state can see it.
     dry_run: bool,
+
+    // When the run loop iteration that created this state started
+    iteration_started_at: ZonedDateTime,
+
+    // The contract this connection quotes and trades
+    trading_contract: Contract,
+}
+
+// This is what the status page can see of the bot's connection to Interactive Brokers.
+#[derive(Default)]
+struct ConnectionSlot {
+    // This weak reference to the current connection's state stops being readable as soon as its
+    // connection ends.
+    state: Weak<RwLock<RuntimeState>>,
+
+    // When the most recent connection ended, if any has
+    disconnected_at: Option<ZonedDateTime>,
+
+    // The most recent error that ended a connection or prevented one, if any
+    last_error: Option<web::Failure>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -158,6 +190,16 @@ enum Side {
     Sell,
 }
 
+// Name the direction as it appears in logs and on the status page.
+impl Display for Side {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        })
+    }
+}
+
 // Supply the same defaults when the run subcommand is omitted.
 impl Default for Args {
     fn default() -> Self {
@@ -183,23 +225,23 @@ fn save_state(state: &RuntimeState) -> io::Result<()> {
 // Construct empty connection-local state before broker snapshots arrive.
 fn initial_volatile_state() -> VolatileState {
     VolatileState {
-        open_orders: HashMap::new(),
-        position_shares: None,
+        open_orders: BTreeMap::new(),
+        positions: None,
         equity_with_loan_value: None,
         init_margin_req: None,
-        bids: HashMap::new(),
-        asks: HashMap::new(),
+        bids: BTreeMap::new(),
+        asks: BTreeMap::new(),
     }
 }
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Serve the status page for the life of the process, independently of broker connections.
+    let (connection_slot, connection_slot_receiver) = watch::channel(ConnectionSlot::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
-        web::Status {
-            started_at: ZonedDateTime::now(),
-        },
+        ZonedDateTime::now(),
+        connection_slot_receiver,
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -209,14 +251,32 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
     // Restart the application after a delay whenever a top-level operation completes.
     loop {
-        // Connect to the configured TWS or IB Gateway instance for this attempt.
-        match Client::connect(address, client_id).await {
+        // Connect to the configured TWS or IB Gateway instance for this attempt, and run until the
+        // connection ends, recording when it did for the status page.
+        let iteration_started_at = ZonedDateTime::now();
+        let error = match Client::connect(address, client_id).await {
             Ok(client) => {
-                if let Err(error) = run_with_connection(&client, args).await {
-                    error!("{error}");
-                }
+                let result =
+                    run_with_connection(&client, args, iteration_started_at, &connection_slot)
+                        .await;
+                connection_slot
+                    .send_modify(|slot| slot.disconnected_at = Some(ZonedDateTime::now()));
+                result.err().map(|error| error.to_string())
             }
-            Err(error) => error!("Connection to Interactive Brokers Gateway failed: {error}"),
+            Err(error) => Some(format!(
+                "Connection to Interactive Brokers Gateway failed: {error}",
+            )),
+        };
+
+        // Log the error that ended or prevented the connection, and show it on the status page.
+        if let Some(reason) = error {
+            error!("{reason}");
+            connection_slot.send_modify(|slot| {
+                slot.last_error = Some(web::Failure {
+                    at: ZonedDateTime::now(),
+                    reason,
+                });
+            });
         }
 
         tokio::time::sleep(RETRY_DELAY).await;
@@ -224,7 +284,12 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 }
 
 // Run the control and streaming futures together on one connection.
-async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn Error>> {
+async fn run_with_connection(
+    client: &Client,
+    args: &Args,
+    iteration_started_at: ZonedDateTime,
+    connection_slot: &watch::Sender<ConnectionSlot>,
+) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
@@ -245,8 +310,9 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         contract.contract_id,
     );
 
-    // Load persisted state and pair it with empty state for this connection's broker details.
-    let runtime_state = RwLock::new(RuntimeState {
+    // Load persisted state and pair it with empty state for this connection's broker details. The
+    // status page can read it until it's dropped when this connection ends.
+    let runtime_state = Arc::new(RwLock::new(RuntimeState {
         persistent: state::load().unwrap_or_else(|error| {
             warn!(
                 "Unable to load state from disk. Proceeding with initial state. Details: {error}",
@@ -255,7 +321,10 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
         }),
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
-    });
+        iteration_started_at,
+        trading_contract: contract.clone(),
+    }));
+    connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&runtime_state));
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
@@ -278,6 +347,108 @@ async fn run_with_connection(client: &Client, args: &Args) -> Result<(), Box<dyn
     )?;
 
     Ok(())
+}
+
+// Report on the connection for the status page.
+impl web::ConnectionSource for watch::Receiver<ConnectionSlot> {
+    async fn connection(&self) -> web::ConnectionReport {
+        // Copy what's needed out of the slot, releasing it before waiting for the state's lock.
+        let (state, disconnected_at, last_error) = {
+            let slot = self.borrow();
+            (
+                slot.state.upgrade(),
+                slot.disconnected_at.clone(),
+                slot.last_error.clone(),
+            )
+        };
+
+        // Describe the connection if it's still alive.
+        let current = match state {
+            Some(state) => Some(connection_view(&*state.read().await)),
+            None => None,
+        };
+        web::ConnectionReport {
+            current,
+            disconnected_at,
+            last_error,
+        }
+    }
+}
+
+// Describe a connection's state for the status page.
+fn connection_view(state: &RuntimeState) -> web::Connection {
+    // List the positions by contract ID, once the initial snapshot completes.
+    let positions = state.volatile.positions.as_ref().map(|positions| {
+        positions
+            .iter()
+            .map(|(contract_id, holding)| web::Position {
+                contract_id: *contract_id,
+                symbol: holding.contract.symbol.as_str().to_string(),
+                shares: holding.shares,
+            })
+            .collect()
+    });
+
+    // Pair up the bids and asks by contract ID. They're only streamed for the trading contract.
+    let quotes = state
+        .volatile
+        .bids
+        .keys()
+        .chain(state.volatile.asks.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|contract_id| web::ContractQuotes {
+            contract_id,
+            symbol: if contract_id == state.trading_contract.contract_id {
+                state.trading_contract.symbol.as_str().to_string()
+            } else {
+                "Unknown".to_string()
+            },
+            bid: state.volatile.bids.get(&contract_id).and_then(quote_view),
+            ask: state.volatile.asks.get(&contract_id).and_then(quote_view),
+        })
+        .collect();
+
+    // List the open orders by order ID, with permanent IDs from the persistent state.
+    let open_orders = state
+        .volatile
+        .open_orders
+        .iter()
+        .map(|(order_id, order)| web::OpenOrder {
+            order_id: *order_id,
+            perm_id: state
+                .persistent
+                .open_orders
+                .iter()
+                .find(|persistent| persistent.order_ref == order.order_ref)
+                .and_then(|persistent| persistent.perm_id),
+            side: order.side.to_string(),
+            symbol: order.contract.symbol.as_str().to_string(),
+            price: order.price,
+            filled_shares: order.filled_shares,
+            remaining_shares: order.remaining_shares,
+            order_ref: order.order_ref.clone(),
+        })
+        .collect();
+    web::Connection {
+        iteration_started_at: state.iteration_started_at.clone(),
+        equity_with_loan_value: state.volatile.equity_with_loan_value,
+        init_margin_req: state.volatile.init_margin_req,
+        positions,
+        quotes,
+        open_orders,
+    }
+}
+
+// Describe one side of a quote for the status page. Quote timestamps come from the broker's clock,
+// well within the range of times the page can show, so one that can't be converted is corrupt and
+// is treated like a missing quote.
+fn quote_view(quote: &Quote) -> Option<web::Quote> {
+    Some(web::Quote {
+        price: quote.price,
+        timestamp: Timestamp::from_nanosecond(quote.timestamp.unix_timestamp_nanos()).ok()?,
+    })
 }
 
 // Reject gateways too old for orders that include the EARLY session.
@@ -448,7 +619,7 @@ async fn stream_positions(
 
     // Collect the initial snapshot locally and publish it once complete, then apply later updates
     // directly.
-    let mut snapshot = HashMap::new();
+    let mut snapshot = BTreeMap::new();
     while let Some(item) = updates.next().await {
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
@@ -458,15 +629,21 @@ async fn stream_positions(
             PositionUpdate::Position(position) => {
                 state
                     .volatile
-                    .position_shares
+                    .positions
                     .as_mut()
                     .unwrap_or(&mut snapshot)
-                    .insert(position.contract.contract_id, position.position);
+                    .insert(
+                        position.contract.contract_id,
+                        Holding {
+                            contract: position.contract,
+                            shares: position.position,
+                        },
+                    );
             }
             PositionUpdate::End => {
                 state
                     .volatile
-                    .position_shares
+                    .positions
                     .get_or_insert_with(|| mem::take(&mut snapshot));
             }
         }
@@ -588,11 +765,10 @@ async fn run_control_step(
                     )
                 });
         let reserved_sell_shares = calculate_open_sell_shares(&state.open_orders, contract);
-        let sellable_shares = state.position_shares.as_ref().map(|positions| {
+        let sellable_shares = state.positions.as_ref().map(|positions| {
             let shares = positions
                 .get(&contract.contract_id)
-                .copied()
-                .unwrap_or(0.0_f64);
+                .map_or(0.0_f64, |holding| holding.shares);
             (shares - reserved_sell_shares).max(0.0_f64).floor()
         });
         let bid_price = state
@@ -646,21 +822,15 @@ async fn run_control_step(
 }
 
 // Format open orders consistently for the control-loop status log.
-fn format_open_orders(open_orders: &HashMap<i32, VolatileOrder>) -> String {
-    // Sort by broker order ID so repeated status lines remain easy to compare.
-    let mut open_orders = open_orders.iter().collect::<Vec<_>>();
-    open_orders.sort_unstable_by_key(|(order_id, _)| *order_id);
-
-    // Include the execution progress needed to understand reserved cash and shares.
+fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
+    // Include the execution progress needed to understand reserved cash and shares, in order ID
+    // order so repeated status lines remain easy to compare.
     let open_orders = open_orders
-        .into_iter()
-        .map(|(_, order)| {
-            let side = match order.side {
-                Side::Buy => "buy",
-                Side::Sell => "sell",
-            };
+        .values()
+        .map(|order| {
             format!(
-                "{side} {} @ ${:.2} ({} filled, {} remaining)",
+                "{} {} @ ${:.2} ({} filled, {} remaining)",
+                order.side,
                 order.contract.symbol,
                 order.price,
                 order.filled_shares,
@@ -1142,7 +1312,7 @@ fn parse_percent(value: &str) -> Result<f64, String> {
 }
 
 // Total the notional still reserved by active buy orders.
-fn calculate_open_buy_order_value(open_orders: &HashMap<i32, VolatileOrder>) -> f64 {
+fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) -> f64 {
     // Reserve only the unfilled notional of orders that increase the long position.
     open_orders
         .values()
@@ -1153,7 +1323,7 @@ fn calculate_open_buy_order_value(open_orders: &HashMap<i32, VolatileOrder>) -> 
 
 // Total the shares still reserved by active sell orders.
 fn calculate_open_sell_shares(
-    open_orders: &HashMap<i32, VolatileOrder>,
+    open_orders: &BTreeMap<i32, VolatileOrder>,
     contract: &Contract,
 ) -> f64 {
     // Reserve only unfilled sells for the contract whose position we track.
@@ -1187,7 +1357,7 @@ fn calculate_order_limits(
 
 // Record one side of a contract's quote, or forget it when IBKR reports no valid price.
 fn update_quote(
-    quotes: &mut HashMap<i32, Quote>,
+    quotes: &mut BTreeMap<i32, Quote>,
     contract_id: i32,
     price: f64,
     timestamp: OffsetDateTime,
@@ -1257,13 +1427,17 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder, calculate_buying_power,
-        calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        clear_stale_quote_prices, data_or_resync, initial_volatile_state, order_missing_at_ibkr,
-        remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
-        round_up_to_cent, update_account_metric, update_quote,
+        Args, ConnectionSlot, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
+        calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
+        calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
+        format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
+        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
+        update_account_metric, update_quote,
     };
-    use crate::state;
+    use crate::{
+        state,
+        web::{self, ConnectionSource},
+    };
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
@@ -1271,9 +1445,10 @@ mod tests {
         notices::Notice,
         prelude::{Gap, SubscriptionItem},
     };
-    use std::collections::HashMap;
+    use jiff::{Timestamp, ZonedDateTime};
+    use std::{collections::BTreeMap, sync::Arc};
     use time::{Duration, OffsetDateTime};
-    use tokio::sync::RwLock;
+    use tokio::sync::{RwLock, watch};
 
     // This parser exposes the run arguments for focused tests.
     #[derive(Parser)]
@@ -1437,6 +1612,8 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
+            iteration_started_at: ZonedDateTime::now(),
+            trading_contract: Contract::stock("AAPL").build(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
             state.persistent.open_orders.push(state::OpenOrder {
@@ -1508,7 +1685,7 @@ mod tests {
             exchange: "ARCA".into(),
             ..aapl.clone()
         };
-        let open_orders = HashMap::from([
+        let open_orders = BTreeMap::from([
             (
                 1_i32,
                 VolatileOrder {
@@ -1564,7 +1741,7 @@ mod tests {
     fn track_quotes_per_contract() {
         // Record valid prices for two contracts without either affecting the other.
         let now = OffsetDateTime::UNIX_EPOCH;
-        let mut quotes = HashMap::new();
+        let mut quotes = BTreeMap::new();
         update_quote(&mut quotes, 101_i32, 10.0_f64, now);
         update_quote(&mut quotes, 102_i32, 20.0_f64, now);
         assert_eq!(
@@ -1616,6 +1793,8 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
+            iteration_started_at: ZonedDateTime::now(),
+            trading_contract: Contract::stock("AAPL").build(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
             .await
@@ -1633,5 +1812,204 @@ mod tests {
         let state = state.read().await;
         assert_eq!(state.volatile.equity_with_loan_value, Some(1234.5_f64));
         assert_eq!(state.volatile.init_margin_req, Some(234.5_f64));
+    }
+
+    #[test]
+    fn format_open_orders_by_order_id() {
+        // Describe a buy and a sell, inserted out of order.
+        let mut open_orders = BTreeMap::new();
+        for (order_id, side, price) in [(9_i32, Side::Sell, 10.5_f64), (3_i32, Side::Buy, 9.25_f64)]
+        {
+            open_orders.insert(
+                order_id,
+                VolatileOrder {
+                    order_ref: format!("stockholm:{order_id}"),
+                    contract: Contract::stock("AAPL").build(),
+                    price,
+                    side,
+                    filled_shares: 1.0,
+                    remaining_shares: 2.0,
+                },
+            );
+        }
+
+        // Confirm each order is described in order ID order with its side in lowercase.
+        assert_eq!(
+            format_open_orders(&open_orders),
+            concat!(
+                "[buy AAPL @ $9.25 (1 filled, 2 remaining), ",
+                "sell AAPL @ $10.50 (1 filled, 2 remaining)]",
+            ),
+        );
+    }
+
+    // Build a connection's state with nothing reported yet, trading AAPL as contract 102.
+    fn example_runtime_state() -> RuntimeState {
+        let mut trading_contract = Contract::stock("AAPL").build();
+        trading_contract.contract_id = 102_i32;
+        RuntimeState {
+            persistent: state::initial(),
+            volatile: initial_volatile_state(),
+            dry_run: false,
+            iteration_started_at: "2026-12-12T10:00:00-05:00[-05:00]".parse().unwrap(),
+            trading_contract,
+        }
+    }
+
+    #[test]
+    fn connection_view_lists_account_details() {
+        // Track account metrics, and positions and quotes for two contracts, inserted out of order.
+        // Only one of the contracts is the trading contract, and only it has a bid.
+        let mut state = example_runtime_state();
+        state.volatile.equity_with_loan_value = Some(1000.0_f64);
+        state.volatile.init_margin_req = Some(250.0_f64);
+        let holding = |symbol, shares| Holding {
+            contract: Contract::stock(symbol).build(),
+            shares,
+        };
+        state.volatile.positions = Some(BTreeMap::from([
+            (102_i32, holding("AAPL", 7.0_f64)),
+            (101_i32, holding("VGT", 5.0_f64)),
+        ]));
+        let quote = |price| Quote {
+            price,
+            timestamp: OffsetDateTime::from_unix_timestamp(1_800_000_000_i64).unwrap(),
+        };
+        state.volatile.bids = BTreeMap::from([(102_i32, quote(20.0_f64))]);
+        state.volatile.asks =
+            BTreeMap::from([(102_i32, quote(20.1_f64)), (101_i32, quote(10.1_f64))]);
+        let connection = connection_view(&state);
+
+        // Confirm the iteration's start time and the account metrics carry over.
+        assert_eq!(connection.iteration_started_at, state.iteration_started_at);
+        assert_eq!(connection.equity_with_loan_value, Some(1000.0_f64));
+        assert_eq!(connection.init_margin_req, Some(250.0_f64));
+
+        // Confirm the positions and paired quotes are sorted by contract ID, with their symbols.
+        assert_eq!(
+            connection.positions.map(|positions| {
+                positions
+                    .iter()
+                    .map(|position| {
+                        (
+                            position.contract_id,
+                            position.symbol.clone(),
+                            position.shares,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec![
+                (101_i32, "VGT".to_string(), 5.0_f64),
+                (102_i32, "AAPL".to_string(), 7.0_f64),
+            ]),
+        );
+        let quoted_at = Timestamp::from_second(1_800_000_000_i64).unwrap();
+        assert_eq!(
+            connection
+                .quotes
+                .iter()
+                .map(|quotes| {
+                    (
+                        quotes.contract_id,
+                        quotes.symbol.as_str(),
+                        quotes.bid.as_ref().map(|bid| (bid.price, bid.timestamp)),
+                        quotes.ask.as_ref().map(|ask| (ask.price, ask.timestamp)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (101_i32, "Unknown", None, Some((10.1_f64, quoted_at))),
+                (
+                    102_i32,
+                    "AAPL",
+                    Some((20.0_f64, quoted_at)),
+                    Some((20.1_f64, quoted_at)),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn connection_view_lists_open_orders() {
+        // Track two orders, inserted out of order, only one of which has a permanent ID.
+        let mut state = example_runtime_state();
+        for (order_id, side, perm_id) in
+            [(9_i32, Side::Sell, Some(90_i64)), (3_i32, Side::Buy, None)]
+        {
+            state.persistent.open_orders.push(state::OpenOrder {
+                order_ref: format!("stockholm:{order_id}"),
+                perm_id,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                last_cancelled_at: None,
+            });
+            state.volatile.open_orders.insert(
+                order_id,
+                VolatileOrder {
+                    order_ref: format!("stockholm:{order_id}"),
+                    contract: Contract::stock("AAPL").build(),
+                    price: 10.0,
+                    side,
+                    filled_shares: 0.0,
+                    remaining_shares: 1.0,
+                },
+            );
+        }
+
+        // Confirm the orders are sorted by order ID, with permanent IDs from the persistent state.
+        assert_eq!(
+            connection_view(&state)
+                .open_orders
+                .iter()
+                .map(|order| {
+                    (
+                        order.order_id,
+                        order.perm_id,
+                        order.side.clone(),
+                        order.symbol.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (3_i32, None, "buy".to_string(), "AAPL".to_string()),
+                (9_i32, Some(90_i64), "sell".to_string(), "AAPL".to_string()),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_slot_follows_state_lifetime() {
+        // Confirm there's no connection before any state is registered.
+        let (connection_slot, status) = watch::channel(ConnectionSlot::default());
+        let report = status.connection().await;
+        assert!(report.current.is_none());
+        assert!(report.disconnected_at.is_none());
+        assert!(report.last_error.is_none());
+
+        // Register a connection's state and confirm the page sees it.
+        let state = Arc::new(RwLock::new(example_runtime_state()));
+        connection_slot.send_modify(|slot| slot.state = Arc::downgrade(&state));
+        assert!(status.connection().await.current.is_some());
+
+        // Drop the state, as when a connection ends, and confirm the page sees no connection, even
+        // before the end of the connection is recorded.
+        drop(state);
+        assert!(status.connection().await.current.is_none());
+
+        // Record the end of the connection and its error, and confirm the page sees them.
+        let disconnected_at = ZonedDateTime::now();
+        connection_slot.send_modify(|slot| {
+            slot.disconnected_at = Some(disconnected_at.clone());
+            slot.last_error = Some(web::Failure {
+                at: disconnected_at.clone(),
+                reason: "Connection reset".to_string(),
+            });
+        });
+        let report = status.connection().await;
+        assert!(report.current.is_none());
+        assert_eq!(report.disconnected_at, Some(disconnected_at.clone()));
+        let last_error = report.last_error.unwrap();
+        assert_eq!(last_error.at, disconnected_at);
+        assert_eq!(last_error.reason, "Connection reset");
     }
 }
