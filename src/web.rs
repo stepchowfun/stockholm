@@ -218,22 +218,6 @@ struct Status {
     report: Box<dyn Fn() -> Pin<Box<dyn Future<Output = ConnectionReport> + Send>> + Send + Sync>,
 }
 
-// Gather what every request needs, boxing the report closure so nothing else has to be generic
-// over it.
-impl Status {
-    fn new<F: Future<Output = ConnectionReport> + Send + 'static>(
-        started_at: ZonedDateTime,
-        dry_run: bool,
-        report: impl Fn() -> F + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            started_at,
-            dry_run,
-            report: Box::new(move || Box::pin(report())),
-        }
-    }
-}
-
 // Serve the status page, retrying instead of failing so trading is unaffected and the page comes up
 // once the address can be bound, e.g., after a network interface appears at boot. Each request
 // calls `report` for the latest on the connection.
@@ -243,7 +227,12 @@ pub async fn serve<F: Future<Output = ConnectionReport> + Send + 'static>(
     dry_run: bool,
     report: impl Fn() -> F + Send + Sync + 'static,
 ) {
-    let status = Arc::new(Status::new(started_at, dry_run, report));
+    // Box the report closure so nothing else has to be generic over it.
+    let status = Arc::new(Status {
+        started_at,
+        dry_run,
+        report: Box::new(move || Box::pin(report())),
+    });
     serve_with_retries(&address, status, BIND_RETRY_DELAY).await;
 }
 
@@ -626,11 +615,11 @@ mod tests {
 
     // Build the shared status for a server test, always giving the same report.
     fn example_status(report: ConnectionReport) -> Arc<Status> {
-        Arc::new(Status::new(
-            time("2026-12-12T09:30:00-05:00[-05:00]"),
-            false,
-            move || future::ready(report.clone()),
-        ))
+        Arc::new(Status {
+            started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
+            dry_run: false,
+            report: Box::new(move || Box::pin(future::ready(report.clone()))),
+        })
     }
 
     // Send a bare HTTP request to the address and return the raw response.
