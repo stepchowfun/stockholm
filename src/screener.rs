@@ -1,4 +1,7 @@
-use crate::{SMART_EXCHANGE, connection, value_parsers::parse_nonnegative_f64};
+use crate::{
+    SMART_EXCHANGE, connection,
+    value_parsers::{parse_nonnegative_f64, parse_percent},
+};
 use clap::Args as ClapArgs;
 use futures::future::join_all;
 use ibapi::{
@@ -19,9 +22,13 @@ const MAJOR_US_EXCHANGES: &str = "STK.US.MAJOR";
 const GAINERS_SCAN_CODE: &str = "TOP_PERC_GAIN";
 const LOSERS_SCAN_CODE: &str = "TOP_PERC_LOSE";
 
-// These scanner filters set the minimum share price and the minimum average daily volume in shares.
+// These scanner filters set the minimum share price, the minimum average daily volume in shares,
+// the maximum 13-week implied volatility rank, from 0 to 100, and the minimum average daily option
+// volume in contracts.
 const MIN_PRICE_FILTER: &str = "priceAbove";
 const MIN_AVERAGE_VOLUME_FILTER: &str = "avgVolumeAbove";
+const MAX_IV_RANK_FILTER: &str = "ivRank13wBelow";
+const MIN_AVERAGE_OPTION_VOLUME_FILTER: &str = "avgOptVolumeAbove";
 
 // This scanner filter keeps only common stock, ruling out ETFs, ETNs, ADRs, REITs, and funds.
 const STOCK_TYPE_FILTER: &str = "stkTypes";
@@ -35,10 +42,13 @@ const MAX_SCAN_ROWS: u16 = 50;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-// These defaults list five gainers and five losers, excluding penny stocks and thin trading.
+// These defaults list five gainers and five losers, excluding penny stocks, thin trading, options
+// that are expensive for the stock, and thinly traded options.
 const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
+const DEFAULT_MAX_IV_RANK: f64 = 40.0_f64;
+const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 10_000;
 
 // These arguments say how many movers to find in each direction and which stocks qualify.
 #[derive(ClapArgs, Clone, Debug, PartialEq)]
@@ -58,6 +68,15 @@ pub struct Args {
     /// Minimum average daily volume in shares.
     #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_VOLUME)]
     pub min_average_volume: u64,
+
+    /// Maximum 13-week implied volatility rank, from 0 to 100. Stocks without listed options have
+    /// no rank, so they never qualify.
+    #[arg(long, default_value_t = DEFAULT_MAX_IV_RANK, value_parser = parse_percent)]
+    pub max_iv_rank: f64,
+
+    /// Minimum average daily option volume in contracts.
+    #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_OPTION_VOLUME)]
+    pub min_average_option_volume: u64,
 }
 
 // Supply the command-line defaults to callers that don't parse arguments, such as the trading bot.
@@ -67,6 +86,8 @@ impl Default for Args {
             count: DEFAULT_COUNT,
             min_price: DEFAULT_MIN_PRICE,
             min_average_volume: DEFAULT_MIN_AVERAGE_VOLUME,
+            max_iv_rank: DEFAULT_MAX_IV_RANK,
+            min_average_option_volume: DEFAULT_MIN_AVERAGE_OPTION_VOLUME,
         }
     }
 }
@@ -193,6 +214,14 @@ fn scanner_subscription(scan_code: &str, args: &Args) -> ScannerSubscription {
         TagValue {
             tag: MIN_AVERAGE_VOLUME_FILTER.to_owned(),
             value: args.min_average_volume.to_string(),
+        },
+        TagValue {
+            tag: MAX_IV_RANK_FILTER.to_owned(),
+            value: args.max_iv_rank.to_string(),
+        },
+        TagValue {
+            tag: MIN_AVERAGE_OPTION_VOLUME_FILTER.to_owned(),
+            value: args.min_average_option_volume.to_string(),
         },
         TagValue {
             tag: STOCK_TYPE_FILTER.to_owned(),
@@ -336,11 +365,14 @@ mod tests {
         assert_eq!(cli.args.count, 5);
         assert!((cli.args.min_price - 10.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_volume, 1_000_000);
+        assert!((cli.args.max_iv_rank - 40.0_f64).abs() < f64::EPSILON);
+        assert_eq!(cli.args.min_average_option_volume, 10_000);
     }
 
     #[test]
     fn validate_args() {
-        // Confirm the count must fit in one scan and the price can't be negative.
+        // Confirm the count must fit in one scan, the price and option volume can't be negative,
+        // and the IV rank is from 0 to 100.
         let cli = TestCli::try_parse_from([
             "screen",
             "--count",
@@ -349,14 +381,23 @@ mod tests {
             "0",
             "--min-average-volume",
             "0",
+            "--max-iv-rank",
+            "100",
+            "--min-average-option-volume",
+            "0",
         ])
         .unwrap();
 
         assert_eq!(cli.args.count, 50);
+        assert!((cli.args.max_iv_rank - 100.0_f64).abs() < f64::EPSILON);
+        assert_eq!(cli.args.min_average_option_volume, 0);
         assert!(TestCli::try_parse_from(["screen", "--count", "0"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--count", "51"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-price", "-1"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-average-volume", "-1"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "-1"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "101"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--min-average-option-volume", "-1"]).is_err());
     }
 
     #[test]
@@ -369,6 +410,8 @@ mod tests {
                 count: 7,
                 min_price: 12.5_f64,
                 min_average_volume: 2_000_000,
+                max_iv_rank: 35.5_f64,
+                min_average_option_volume: 2_500,
             },
         );
 
@@ -386,6 +429,14 @@ mod tests {
                 TagValue {
                     tag: "avgVolumeAbove".to_owned(),
                     value: "2000000".to_owned(),
+                },
+                TagValue {
+                    tag: "ivRank13wBelow".to_owned(),
+                    value: "35.5".to_owned(),
+                },
+                TagValue {
+                    tag: "avgOptVolumeAbove".to_owned(),
+                    value: "2500".to_owned(),
                 },
                 TagValue {
                     tag: "stkTypes".to_owned(),
