@@ -142,16 +142,6 @@ struct RuntimeState {
     trading_contract: Contract,
 }
 
-// This is what the status page can see of the bot's connection to Interactive Brokers.
-struct StatusSource {
-    // This weak reference to the current connection's state stops being readable as soon as its
-    // connection ends.
-    state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
-
-    // What happened to earlier connections and attempts to make them
-    connection_history: watch::Receiver<web::ConnectionHistory>,
-}
-
 // These connection-local details describe one open Stockholm order.
 struct VolatileOrder {
     // The stable Stockholm-generated reference attached to the order
@@ -235,10 +225,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         args.web_address.clone(),
         ZonedDateTime::now(),
         args.dry_run,
-        StatusSource {
-            state: state_receiver,
-            connection_history: connection_history_receiver,
-        },
+        move || connection_report(&state_receiver, &connection_history_receiver),
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -321,22 +308,23 @@ async fn run_with_connection(
     Ok(())
 }
 
-// Report on the connection for the status page.
-impl web::ConnectionSource for StatusSource {
-    async fn connection(&self) -> web::ConnectionReport {
-        // Copy what's needed out of the channels, releasing them before waiting for the state.
-        let state = self.state.borrow().upgrade();
-        let connection_history = self.connection_history.borrow().clone();
+// Report on the connection for the status page. The weak reference to the current connection's
+// state stops being readable as soon as its connection ends.
+fn connection_report(
+    state: &watch::Receiver<Weak<RwLock<RuntimeState>>>,
+    connection_history: &watch::Receiver<web::ConnectionHistory>,
+) -> impl Future<Output = web::ConnectionReport> + Send + use<> {
+    // Copy what's needed out of the channels, releasing them before waiting for the state.
+    let state = state.borrow().upgrade();
+    let history = connection_history.borrow().clone();
 
-        // Describe the connection if it's still alive.
+    // Describe the connection if it's still alive.
+    async move {
         let current = match state {
             Some(state) => Some(connection_view(&*state.read().await)),
             None => None,
         };
-        web::ConnectionReport {
-            current,
-            history: connection_history,
-        }
+        web::ConnectionReport { current, history }
     }
 }
 
@@ -1320,17 +1308,14 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, StatusSource, VolatileOrder,
+        Args, Holding, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder,
         calculate_buying_power, calculate_open_buy_order_value, calculate_open_sell_shares,
-        calculate_order_limits, clear_stale_quote_prices, connection_view, data_or_resync,
-        format_open_orders, initial_volatile_state, order_missing_at_ibkr, remove_open_order,
-        require_early_session_support, resolve_contract_id, round_down_to_cent, round_up_to_cent,
-        update_account_metric, update_quote,
+        calculate_order_limits, clear_stale_quote_prices, connection_report, connection_view,
+        data_or_resync, format_open_orders, initial_volatile_state, order_missing_at_ibkr,
+        remove_open_order, require_early_session_support, resolve_contract_id, round_down_to_cent,
+        round_up_to_cent, update_account_metric, update_quote,
     };
-    use crate::{
-        state,
-        web::{self, ConnectionSource},
-    };
+    use crate::{state, web};
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
@@ -1880,16 +1865,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_source_follows_state_lifetime() {
+    async fn connection_report_follows_state_lifetime() {
         // Confirm there's no connection before any state is registered.
         let (state_sender, state_receiver) = watch::channel(Weak::new());
         let (connection_history, connection_history_receiver) =
             watch::channel(web::ConnectionHistory::default());
-        let status = StatusSource {
-            state: state_receiver,
-            connection_history: connection_history_receiver,
-        };
-        let report = status.connection().await;
+        let current_report = || connection_report(&state_receiver, &connection_history_receiver);
+        let report = current_report().await;
         assert!(report.current.is_none());
         assert!(report.history.disconnected_at.is_none());
         assert!(report.history.last_error.is_none());
@@ -1898,12 +1880,12 @@ mod tests {
         // Register a connection's state and confirm the page sees it.
         let state = Arc::new(RwLock::new(example_runtime_state()));
         state_sender.send_replace(Arc::downgrade(&state));
-        assert!(status.connection().await.current.is_some());
+        assert!(current_report().await.current.is_some());
 
         // Drop the state, as when a connection ends, and confirm the page sees no connection, even
         // before the end of the connection is recorded.
         drop(state);
-        assert!(status.connection().await.current.is_none());
+        assert!(current_report().await.current.is_none());
 
         // Record the end of the connection and its error, and confirm the page sees them.
         let disconnected_at = ZonedDateTime::now();
@@ -1914,7 +1896,7 @@ mod tests {
                 reason: "Connection reset".to_string(),
             });
         });
-        let report = status.connection().await;
+        let report = current_report().await;
         assert!(report.current.is_none());
         assert_eq!(
             report.history.disconnected_at,
@@ -1931,12 +1913,7 @@ mod tests {
                 error: Some("exit status: 1".to_string()),
             });
         });
-        let last_gateway_restart = status
-            .connection()
-            .await
-            .history
-            .last_gateway_restart
-            .unwrap();
+        let last_gateway_restart = current_report().await.history.last_gateway_restart.unwrap();
         assert_eq!(last_gateway_restart.at, disconnected_at);
         assert_eq!(
             last_gateway_restart.error.as_deref(),

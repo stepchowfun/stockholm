@@ -2,7 +2,7 @@ use crate::TIMESTAMP_FORMAT;
 use axum::{Router, extract::State, response::Html, routing::get};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use log::{error, info};
-use std::{fmt::Write, io, sync::Arc};
+use std::{fmt::Write, io, pin::Pin, sync::Arc};
 use tokio::{net::TcpListener, time::Duration};
 
 // This delay separates attempts to bind the status page address.
@@ -206,45 +206,49 @@ pub struct OpenOrder {
     pub order_ref: String,
 }
 
-// This source reports on the connection on demand.
-pub trait ConnectionSource: Send + Sync + 'static {
-    fn connection(&self) -> impl Future<Output = ConnectionReport> + Send;
-}
-
 // This information is shared by every status page request.
-struct Status<S> {
+struct Status {
     // When the process started
     started_at: ZonedDateTime,
 
     // Whether orders and cancellations are only logged rather than sent
     dry_run: bool,
 
-    // Where to get the report on the connection
-    source: S,
+    // This reports on the connection as of a request.
+    report: Box<dyn Fn() -> Pin<Box<dyn Future<Output = ConnectionReport> + Send>> + Send + Sync>,
+}
+
+// Gather what every request needs, boxing the report closure so nothing else has to be generic
+// over it.
+impl Status {
+    fn new<F: Future<Output = ConnectionReport> + Send + 'static>(
+        started_at: ZonedDateTime,
+        dry_run: bool,
+        report: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            started_at,
+            dry_run,
+            report: Box::new(move || Box::pin(report())),
+        }
+    }
 }
 
 // Serve the status page, retrying instead of failing so trading is unaffected and the page comes up
-// once the address can be bound, e.g., after a network interface appears at boot.
-pub async fn serve<S: ConnectionSource>(
+// once the address can be bound, e.g., after a network interface appears at boot. Each request
+// calls `report` for the latest on the connection.
+pub async fn serve<F: Future<Output = ConnectionReport> + Send + 'static>(
     address: String,
     started_at: ZonedDateTime,
     dry_run: bool,
-    source: S,
+    report: impl Fn() -> F + Send + Sync + 'static,
 ) {
-    let status = Arc::new(Status {
-        started_at,
-        dry_run,
-        source,
-    });
+    let status = Arc::new(Status::new(started_at, dry_run, report));
     serve_with_retries(&address, status, BIND_RETRY_DELAY).await;
 }
 
 // Bind and serve in a loop, logging every failure so a missing status page is obvious in the logs.
-async fn serve_with_retries<S: ConnectionSource>(
-    address: &str,
-    status: Arc<Status<S>>,
-    retry_delay: Duration,
-) {
+async fn serve_with_retries(address: &str, status: Arc<Status>, retry_delay: Duration) {
     loop {
         match TcpListener::bind(address).await {
             Ok(listener) => {
@@ -264,19 +268,16 @@ async fn serve_with_retries<S: ConnectionSource>(
 }
 
 // Serve the status page on a bound listener.
-async fn serve_on<S: ConnectionSource>(
-    listener: TcpListener,
-    status: Arc<Status<S>>,
-) -> io::Result<()> {
+async fn serve_on(listener: TcpListener, status: Arc<Status>) -> io::Result<()> {
     let router = Router::new()
-        .route("/", get(status_page::<S>))
+        .route("/", get(status_page))
         .with_state(status);
     axum::serve(listener, router).await
 }
 
 // Respond with the status page, reporting on the connection as of this request.
-async fn status_page<S: ConnectionSource>(State(status): State<Arc<Status<S>>>) -> Html<String> {
-    let connection = status.source.connection().await;
+async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
+    let connection = (status.report)().await;
     Html(render(
         &status.started_at,
         status.dry_run,
@@ -553,9 +554,8 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Connection, ConnectionHistory, ConnectionReport, ConnectionSource, ContractQuotes, Failure,
-        GatewayRestart, OpenOrder, Position, Quote, Status, escape, render, serve_on,
-        serve_with_retries,
+        Connection, ConnectionHistory, ConnectionReport, ContractQuotes, Failure, GatewayRestart,
+        OpenOrder, Position, Quote, Status, escape, render, serve_on, serve_with_retries,
     };
     use jiff::ZonedDateTime;
     use std::{
@@ -566,16 +566,6 @@ mod tests {
         thread,
     };
     use tokio::{net::TcpListener, time::Duration};
-
-    // This source always gives the same report.
-    struct FixedSource(ConnectionReport);
-
-    // Give the fixed report.
-    impl ConnectionSource for FixedSource {
-        fn connection(&self) -> impl Future<Output = ConnectionReport> + Send {
-            future::ready(self.0.clone())
-        }
-    }
 
     // Parse a time with a fixed offset, which needs no time zone database.
     fn time(text: &str) -> ZonedDateTime {
@@ -634,13 +624,13 @@ mod tests {
         }
     }
 
-    // Build the shared status for a server test.
-    fn example_status(report: ConnectionReport) -> Arc<Status<FixedSource>> {
-        Arc::new(Status {
-            started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
-            dry_run: false,
-            source: FixedSource(report),
-        })
+    // Build the shared status for a server test, always giving the same report.
+    fn example_status(report: ConnectionReport) -> Arc<Status> {
+        Arc::new(Status::new(
+            time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
+            move || future::ready(report.clone()),
+        ))
     }
 
     // Send a bare HTTP request to the address and return the raw response.
