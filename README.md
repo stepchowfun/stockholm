@@ -32,19 +32,19 @@ Options:
   -h, --help                   Print help
 ```
 
-The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol` (AAPL by default). Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download them with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials and skips weekends, market holidays, and days already downloaded:
+The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol`. Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download files corresponding to a date range with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials:
 
 ```sh
 ./download_data.rb 2026-11-02 2026-12-04
 ```
 
-The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. CI runs every data subcommand on those examples. They contain only AAPL and MSFT and were created with the `--tickers` option:
+The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. They contain only AAPL and MSFT and were created as follows:
 
 ```sh
 ./download_data.rb --tickers AAPL,MSFT --output-directory historical_data/examples 2026-11-30 2026-12-04
 ```
 
-You can evaluate the buy-and-hold, market-maker, market-maker grid-search, and neural-net strategies with the `backtest` subcommand. Run `stockholm backtest --help` for the available strategy parameters.
+You can evaluate various trading strategies with the `backtest` subcommand:
 
 ```sh
 stockholm backtest --strategy buy-and-hold --data-paths historical_data/2026-12-*.csv.gz
@@ -53,43 +53,35 @@ stockholm backtest --strategy market-maker-grid --data-paths historical_data/202
 stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
 ```
 
-Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction. Run either subcommand with `--help` for its data and configuration options.
+Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction:
 
 ```sh
 stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
 stockholm infer --input-path historical_data/2026-12-04.csv.gz
 ```
 
-Use the `run` subcommand to trade a symbol with the live strategy:
+Use the `run` subcommand to trade with the live strategy:
 
 ```sh
-stockholm run --symbol AAPL
+stockholm run
 ```
 
-Add `--dry-run` to log the orders and cancellations the bot would send without sending them. A dry run doesn't write the state file either, so it can run next to a live instance that uses a different `--client-id`.
-
-While it runs, the bot serves a status page showing when it started and, while connected, when its current connection attempt started, the account metrics it tracks, positions, latest quotes, and open orders, along with when the last connection ended and the most recent connection error, as of when the page is loaded. It listens on `127.0.0.1:8000` by default, so it's only reachable from the same machine. Use `--web-address` to pick another address, e.g., for a dry run next to a live instance. If the address can't be bound, e.g., because its network interface isn't up yet, Stockholm keeps trading and retries every 5 seconds. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
+While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
 
 ```sh
 ssh -L 8000:localhost:8000 user@server
 ```
 
-IB Gateway can get stuck logged out, e.g., after too many two-factor authentication prompts go unanswered. To recover from that, pass `--gateway-restart-command` with a shell command that restarts the gateway, such as `systemctl restart ib-gateway`. Stockholm runs it with `sh -c` whenever it hasn't been connected to the gateway for `--gateway-restart-after` minutes (30 by default), counting from when it was last connected or from the last restart, whichever is later. The status page shows the last restart and whether the command succeeded.
+Use the `screen` subcommand to list the biggest movers since the last market close.
 
 ```sh
-stockholm run --symbol AAPL --dry-run
+stockholm screen
 ```
 
-Use the `screen` subcommand to list the US common stocks on major exchanges, excluding ETFs, ADRs, and other funds and securities, that rose and fell the most since the previous close, using Interactive Brokers' market scanner. By default it lists five of each, among stocks priced at $10 or more with an average daily volume of at least 1,000,000 shares, so they're liquid, and with a 13-week implied volatility rank below 40, so their options aren't expensive for them. Stocks without listed options have no rank, so they never qualify. It also requires an average daily option volume of at least 10,000 contracts, so the options are liquid. Use `--count`, `--min-price`, `--min-average-volume`, `--max-iv-rank`, and `--min-average-option-volume` to change those. For each stock, it shows the last price, the previous close, the change, and today's volume, or the last recorded ones while the market is closed. If the trading bot is connected to the same gateway, give the screener a different `--client-id`.
+The `--assess` flag tells the screener to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted. This feature needs an API key in the `OPENAI_API_KEY` environment variable.
 
 ```sh
-stockholm --client-id 101 screen --count 10 --min-price 20
-```
-
-Add `--assess` to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and the sources it relied on. The assessments run at once after the lists are printed and take several minutes (about 8 with the default model and reasoning effort). They need an API key in the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model and how much it reasons. By default it uses `gpt-6.3-astra`, OpenAI's most capable model, at its highest reasoning effort, `max`.
-
-```sh
-OPENAI_API_KEY=... stockholm --client-id 101 screen --assess
+OPENAI_API_KEY=... stockholm screen --assess
 ```
 
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:
@@ -98,7 +90,7 @@ You'll also need to start an Interactive Brokers Gateway that Stockholm can talk
 ./run_ib_gateway.sh
 ```
 
-The script expects the Interactive Brokers username to be in a file called `/etc/ib-gateway/ib-username`, and it looks for the password in `/etc/ib-gateway/ib-password`. The gateway's container runs as user 1000, so it needs to be able to read the password file. To keep the file private, give it to that user, e.g., with `sudo chown 1000:1000 /etc/ib-gateway/ib-password && sudo chmod 400 /etc/ib-gateway/ib-password`.
+The script expects the Interactive Brokers username to be in a file called `/etc/ib-gateway/ib-username`, and it looks for the password in `/etc/ib-gateway/ib-password`. The gateway's container runs as user 1000, so that user needs to be able to read the password file. To keep the file private, give it to that user, e.g., with `sudo chown 1000:1000 /etc/ib-gateway/ib-password && sudo chmod 400 /etc/ib-gateway/ib-password`.
 
 You probably want to run Stockholm and IB Gateway as daemons, e.g., with [launchd](https://www.launchd.info/) or [systemd](https://www.freedesktop.org/wiki/Software/systemd/). See the [Configuring your operating system to run Stockholm as a daemon](#configuring-your-operating-system-to-run-stockholm-as-a-daemon) section below for instructions.
 
