@@ -134,14 +134,14 @@ pub struct VolatileOrder {
     // The order's limit price
     pub price: f64,
 
-    // Whether the order buys or sells shares
+    // Whether the order buys or sells
     pub side: Side,
 
-    // The number of shares filled so far
-    pub filled_shares: f64,
+    // The quantity filled so far
+    pub filled_quantity: f64,
 
-    // The number of shares still awaiting execution
-    pub remaining_shares: f64,
+    // The quantity still awaiting execution
+    pub remaining_quantity: f64,
 }
 
 // This direction distinguishes buy orders from sell orders.
@@ -167,7 +167,7 @@ pub struct Holding {
     pub contract: Contract,
 
     // The quantity held: shares, or contracts for options, and negative for a short position
-    pub shares: f64,
+    pub quantity: f64,
 }
 
 // This contract's quotes are streamed, and its market data is kept up to date.
@@ -534,7 +534,7 @@ async fn stream_positions(
                         position.contract.contract_id,
                         Holding {
                             contract: position.contract,
-                            shares: position.position,
+                            quantity: position.position,
                         },
                     );
             }
@@ -647,7 +647,7 @@ fn quote_contracts(positions: Option<&BTreeMap<i32, Holding>>) -> BTreeMap<i32, 
     positions
         .into_iter()
         .flatten()
-        .filter(|(_, holding)| holding.shares.abs() > 0.0_f64)
+        .filter(|(_, holding)| holding.quantity.abs() > 0.0_f64)
         .map(|(&contract_id, holding)| {
             let mut contract = holding.contract.clone();
             contract.exchange = SMART_EXCHANGE.into();
@@ -744,7 +744,7 @@ fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Opti
 
 // Format open orders consistently for the control-loop status log.
 fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
-    // Include the execution progress needed to understand reserved cash and shares, in order ID
+    // Include the execution progress needed to understand reserved cash and quantities, in order ID
     // order so repeated status lines remain easy to compare.
     let open_orders = open_orders
         .values()
@@ -754,8 +754,8 @@ fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
                 order.side,
                 order.contract.symbol,
                 order.price,
-                order.filled_shares,
-                order.remaining_shares,
+                order.filled_quantity,
+                order.remaining_quantity,
             )
         })
         .collect::<Vec<_>>()
@@ -809,13 +809,13 @@ async fn cancel_expired_orders(
     Ok(())
 }
 
-// Place a limit order to buy or sell the requested number of shares.
+// Place a limit order to buy or sell the requested quantity.
 #[expect(dead_code, reason = "Kept for the options strategy.")]
 async fn place_limit_order(
     client: &Client,
     contract: &Contract,
     side: Side,
-    shares: f64,
+    quantity: f64,
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
@@ -824,8 +824,8 @@ async fn place_limit_order(
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let builder = client.order(contract);
     let mut order = match side {
-        Side::Buy => builder.buy(shares),
-        Side::Sell => builder.sell(shares),
+        Side::Buy => builder.buy(quantity),
+        Side::Sell => builder.sell(quantity),
     }
     .limit(limit)
     .outside_rth()
@@ -836,7 +836,7 @@ async fn place_limit_order(
     // Log the order instead of recording and submitting it during a dry run.
     if runtime_state.read().await.dry_run {
         info!(
-            "Dry run: would submit limit {side} ({order_ref}): {shares} {} @ ${limit:.2}",
+            "Dry run: would submit limit {side} ({order_ref}): {quantity} {} @ ${limit:.2}",
             contract.symbol,
         );
         return Ok(());
@@ -859,8 +859,8 @@ async fn place_limit_order(
                 contract: contract.clone(),
                 price: limit,
                 side,
-                filled_shares: 0.0_f64,
-                remaining_shares: shares,
+                filled_quantity: 0.0_f64,
+                remaining_quantity: quantity,
             },
         );
         save_state(&state)?;
@@ -869,7 +869,7 @@ async fn place_limit_order(
     // Submit the order only after its state has been safely persisted.
     client.submit_order(order_id, contract, &order).await?;
     info!(
-        "Submitted limit {side} {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
+        "Submitted limit {side} {order_id} ({order_ref}): {quantity} {} @ ${limit:.2}",
         contract.symbol,
     );
 
@@ -1014,8 +1014,8 @@ async fn update_open_order(
                 ));
             }
         },
-        filled_shares: data.order.filled_quantity,
-        remaining_shares: data.order.total_quantity - data.order.filled_quantity,
+        filled_quantity: data.order.filled_quantity,
+        remaining_quantity: data.order.total_quantity - data.order.filled_quantity,
     };
 
     // Refresh volatile details and persistent identifiers under one state guard.
@@ -1065,8 +1065,8 @@ async fn update_order_status(
         )
     } else {
         if let Some(order) = state.volatile.open_orders.get_mut(&status.order_id) {
-            order.filled_shares = status.filled;
-            order.remaining_shares = status.remaining;
+            order.filled_quantity = status.filled;
+            order.remaining_quantity = status.remaining;
         }
         false
     };
@@ -1151,16 +1151,16 @@ fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) ->
     open_orders
         .values()
         .filter(|order| order.side == Side::Buy)
-        .map(|order| order.price * order.remaining_shares)
+        .map(|order| order.price * order.remaining_quantity)
         .sum()
 }
 
-// Total the shares still reserved by active sell orders.
+// Total the quantity still reserved by active sell orders.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "Kept for the options strategy.")
 )]
-fn calculate_open_sell_shares(
+fn calculate_open_sell_quantity(
     open_orders: &BTreeMap<i32, VolatileOrder>,
     contract: &Contract,
 ) -> f64 {
@@ -1170,7 +1170,7 @@ fn calculate_open_sell_shares(
         .filter(|order| {
             order.contract.contract_id == contract.contract_id && order.side == Side::Sell
         })
-        .map(|order| order.remaining_shares)
+        .map(|order| order.remaining_quantity)
         .sum()
 }
 
@@ -1227,7 +1227,7 @@ fn round_up_to_cent(price: f64) -> f64 {
 mod tests {
     use super::{
         Args, Holding, RuntimeState, Side, VolatileOrder, calculate_buying_power,
-        calculate_open_buy_order_value, calculate_open_sell_shares, data_or_resync,
+        calculate_open_buy_order_value, calculate_open_sell_quantity, data_or_resync,
         format_open_orders, initial_volatile_state, order_missing_at_ibkr, plan_quote_streams,
         quote_contracts, remove_open_order, require_early_session_support, resolve_contract_id,
         round_down_to_cent, round_up_to_cent, update_account_metric,
@@ -1381,8 +1381,8 @@ mod tests {
                 contract: aapl,
                 price: 10.0,
                 side: Side::Buy,
-                filled_shares: 0.0,
-                remaining_shares: 2.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 2.0,
             },
         );
 
@@ -1444,8 +1444,8 @@ mod tests {
                     contract: aapl.clone(),
                     price: 10.0,
                     side: Side::Buy,
-                    filled_shares: 3.0,
-                    remaining_shares: 2.0,
+                    filled_quantity: 3.0,
+                    remaining_quantity: 2.0,
                 },
             ),
             (
@@ -1455,8 +1455,8 @@ mod tests {
                     contract: aapl_on_arca,
                     price: 20.0,
                     side: Side::Sell,
-                    filled_shares: 0.0,
-                    remaining_shares: 4.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 4.0,
                 },
             ),
         ]);
@@ -1467,8 +1467,8 @@ mod tests {
             ..aapl.clone()
         };
         assert!((calculate_open_buy_order_value(&open_orders) - 20.0_f64).abs() < f64::EPSILON);
-        assert!((calculate_open_sell_shares(&open_orders, &aapl) - 4.0_f64).abs() < f64::EPSILON);
-        assert!(calculate_open_sell_shares(&open_orders, &other_contract).abs() < f64::EPSILON);
+        assert!((calculate_open_sell_quantity(&open_orders, &aapl) - 4.0_f64).abs() < f64::EPSILON);
+        assert!(calculate_open_sell_quantity(&open_orders, &other_contract).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1477,14 +1477,14 @@ mod tests {
         assert!(quote_contracts(None).is_empty());
 
         // Quote long and short positions, but not closed ones, through the smart router.
-        let holding = |symbol: &str, contract_id, shares| {
+        let holding = |symbol: &str, contract_id, quantity| {
             let contract = Contract {
                 contract_id,
                 symbol: symbol.into(),
                 exchange: "".into(),
                 ..Contract::default()
             };
-            (contract_id, Holding { contract, shares })
+            (contract_id, Holding { contract, quantity })
         };
         let positions = BTreeMap::from([
             holding("AAPL", 101_i32, 10.0_f64),
@@ -1577,8 +1577,8 @@ mod tests {
                     contract: Contract::stock("AAPL").build(),
                     price,
                     side,
-                    filled_shares: 1.0,
-                    remaining_shares: 2.0,
+                    filled_quantity: 1.0,
+                    remaining_quantity: 2.0,
                 },
             );
         }

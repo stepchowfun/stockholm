@@ -338,13 +338,13 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     let volatile = &state.volatile;
     let positions = match &volatile.positions {
         Some(positions) => render_table(
-            &["Symbol", "Shares"],
+            &["Symbol", "Quantity"],
             positions
                 .values()
                 .map(|holding| {
                     vec![
                         escape(contract_name(&holding.contract)),
-                        holding.shares.to_string(),
+                        holding.quantity.to_string(),
                     ]
                 })
                 .collect(),
@@ -410,8 +410,8 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
                     order.side.to_string(),
                     escape(contract_name(&order.contract)),
                     format!("{:.2}", order.price),
-                    order.filled_shares.to_string(),
-                    order.remaining_shares.to_string(),
+                    order.filled_quantity.to_string(),
+                    order.remaining_quantity.to_string(),
                     persistent.map_or_else(
                         || "Unknown".to_string(),
                         |persistent| format_past_timestamp(persistent.created_at, now),
@@ -696,7 +696,7 @@ mod tests {
             102_i32,
             Holding {
                 contract: contract.clone(),
-                shares: 12.0,
+                quantity: 12.0,
             },
         )]));
         let mut quote = MarketQuote::default();
@@ -716,8 +716,8 @@ mod tests {
                 contract: Contract::stock("A<B>").build(),
                 price: 123.4,
                 side: Side::Buy,
-                filled_shares: 1.0,
-                remaining_shares: 2.0,
+                filled_quantity: 1.0,
+                remaining_quantity: 2.0,
             },
         )]);
         state
@@ -900,7 +900,7 @@ mod tests {
             101_i32,
             Holding {
                 contract: other_contract.clone(),
-                shares: 5.0,
+                quantity: 5.0,
             },
         );
         let mut quote = MarketQuote::default();
@@ -920,8 +920,8 @@ mod tests {
                 contract: other_contract,
                 price: 10.0,
                 side: Side::Sell,
-                filled_shares: 0.0,
-                remaining_shares: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
             },
         );
         let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
