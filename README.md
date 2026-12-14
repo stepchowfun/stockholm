@@ -29,7 +29,7 @@ Options:
   -h, --help                   Print help
 ```
 
-Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions but doesn't place any orders yet:
+Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions and streams quotes for every position, but doesn't place any orders yet:
 
 ```sh
 stockholm run

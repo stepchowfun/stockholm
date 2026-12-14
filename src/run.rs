@@ -105,7 +105,8 @@ pub struct VolatileState {
     pub open_orders: BTreeMap<i32, VolatileOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes;
-    // afterward, contracts absent from the map hold no position
+    // afterward, contracts absent from the map, or with a quantity of zero after a position
+    // closes, hold no position
     pub positions: Option<BTreeMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value
@@ -165,7 +166,7 @@ pub struct Holding {
     // The contract held
     pub contract: Contract,
 
-    // The number of shares held
+    // The quantity held: shares, or contracts for options, and negative for a short position
     pub shares: f64,
 }
 
@@ -202,7 +203,7 @@ pub fn initial_volatile_state() -> VolatileState {
     }
 }
 
-// Run the main trading loop.
+// Run the trading bot, reconnecting to IB Gateway whenever the connection ends.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
     // before it trades.
@@ -433,7 +434,7 @@ async fn stream_account_summary(
         };
         match update {
             AccountSummaryResult::Summary(summary) => {
-                // Retain valid account metrics for use by the control loop.
+                // Retain valid account metrics for the control steps and the status page.
                 update_account_metric(runtime_state, &summary.tag, &summary.value).await?;
 
                 if summary.currency.is_empty() {
