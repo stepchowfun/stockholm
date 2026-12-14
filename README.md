@@ -72,7 +72,7 @@ While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To v
 ssh -L 8000:localhost:8000 user@server
 ```
 
-Each weekday between 10:30 and 11:00 AM Eastern, the bot also screens the market and assesses each mover, as `stockholm screen --assess` does, retrying every 5 minutes until a screen succeeds. The status page shows the latest results, whether a screen is in progress, and any errors. So the bot needs an API key in the `OPENAI_API_KEY` environment variable.
+The bot also screens the market and assesses each mover, as `stockholm screen --assess` does, once when it starts and each weekday between 10:30 and 11:00 AM Eastern, retrying every 5 minutes until a screen succeeds. The status page shows the latest results, whether a screen is in progress, and any errors. So the bot needs an API key in the `OPENAI_API_KEY` environment variable.
 
 Use the `screen` subcommand to list the biggest movers since the last market close.
 

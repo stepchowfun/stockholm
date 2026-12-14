@@ -6,10 +6,7 @@ use crate::{
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use ibapi::Client;
-use jiff::{
-    Timestamp, ZonedDateTime,
-    civil::{Date, Weekday},
-};
+use jiff::{Timestamp, ZonedDateTime, civil::Weekday};
 use log::{info, warn};
 use std::error::Error;
 use tokio::{
@@ -62,9 +59,6 @@ pub struct ScreenResult {
     // When the screen finished
     pub at: ZonedDateTime,
 
-    // The trading day the screen was for, in Eastern time
-    pub date: Date,
-
     // The stocks that rose the most, starting with the biggest move
     pub gainers: Vec<AssessedMover>,
 
@@ -92,20 +86,20 @@ pub async fn run(
     daily_screen: &watch::Sender<DailyScreen>,
 ) -> Result<(), Box<dyn Error>> {
     loop {
-        // Find out whether today's screen is still to be done.
-        let last_success_date = daily_screen
+        // Find out when the last screen succeeded, if one has.
+        let last_success = daily_screen
             .borrow()
             .last_success
             .as_ref()
-            .map(|result| result.date);
+            .map(|result| result.at.timestamp());
         let now = Timestamp::now();
 
         // Screen the market if it's due, marking it as in progress until it's over, and record the
         // result or why it failed.
-        if screen_due(now, last_success_date) {
+        if screen_due(now, last_success) {
             info!("Running the daily screen.");
             let _in_progress = InProgress::start(daily_screen);
-            match attempt(client, openai, args, eastern_time(now).date()).await {
+            match attempt(client, openai, args).await {
                 Ok(result) => {
                     info!("The daily screen succeeded.");
                     daily_screen.send_modify(|daily_screen| {
@@ -134,15 +128,20 @@ pub async fn run(
     }
 }
 
-// Say whether a screen should start: on a weekday, within the screening window, if no screen has
-// succeeded yet that day.
-fn screen_due(now: Timestamp, last_success_date: Option<Date>) -> bool {
-    let eastern_time = eastern_time(now);
+// Say whether a screen should start: right away if none has succeeded since the bot started, so
+// there are results to look at, and otherwise on a weekday within the screening window, if none has
+// succeeded since the window opened that day. So a screen at startup earlier that day doesn't take
+// the place of the day's screen in the window.
+fn screen_due(now: Timestamp, last_success: Option<Timestamp>) -> bool {
+    let Some(last_success) = last_success else {
+        return true;
+    };
+    let now = eastern_time(now);
 
-    !matches!(eastern_time.weekday(), Weekday::Saturday | Weekday::Sunday)
-        && eastern_time.time() >= DAILY_SCREEN_START_TIME
-        && eastern_time.time() < DAILY_SCREEN_END_TIME
-        && last_success_date != Some(eastern_time.date())
+    !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
+        && now.time() >= DAILY_SCREEN_START_TIME
+        && now.time() < DAILY_SCREEN_END_TIME
+        && eastern_time(last_success) < now.date().to_datetime(DAILY_SCREEN_START_TIME)
 }
 
 // Screen the market and assess every mover. A screen only succeeds if every assessment does, so
@@ -151,7 +150,6 @@ async fn attempt(
     client: &Client,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &screen::Args,
-    date: Date,
 ) -> Result<ScreenResult, String> {
     // Find the movers.
     let screen = screen::screen(client, args)
@@ -168,7 +166,6 @@ async fn attempt(
     match (gainers, losers) {
         (Ok(gainers), Ok(losers)) => Ok(ScreenResult {
             at: ZonedDateTime::now(),
-            date,
             gainers,
             losers,
         }),
@@ -211,7 +208,7 @@ async fn assess_movers(
 #[cfg(test)]
 mod tests {
     use super::{DailyScreen, InProgress, screen_due};
-    use jiff::{Timestamp, civil::date};
+    use jiff::Timestamp;
     use tokio::sync::watch;
 
     // Convert seconds since the Unix epoch to a moment.
@@ -219,36 +216,49 @@ mod tests {
         Timestamp::from_second(second).unwrap()
     }
 
+    // This success came on Friday, 2026-08-07, at 10:45 ET, so a screen is due in the next window.
+    fn friday() -> Timestamp {
+        at(1_786_113_900_i64)
+    }
+
+    #[test]
+    fn due_at_startup() {
+        // Screen right away without a success since the bot started, even outside the window on
+        // a weekend, at 10:45 ET on Saturday, 2026-08-08.
+        assert!(screen_due(at(1_786_200_300_i64), None));
+    }
+
     #[test]
     fn due_within_the_window_on_weekdays() {
         // Include 10:30 ET and exclude 11:00 ET on Monday, 2026-08-10, in daylight saving time.
-        assert!(!screen_due(at(1_786_372_199_i64), None));
-        assert!(screen_due(at(1_786_372_200_i64), None));
-        assert!(screen_due(at(1_786_373_999_i64), None));
-        assert!(!screen_due(at(1_786_374_000_i64), None));
+        assert!(!screen_due(at(1_786_372_199_i64), Some(friday())));
+        assert!(screen_due(at(1_786_372_200_i64), Some(friday())));
+        assert!(screen_due(at(1_786_373_999_i64), Some(friday())));
+        assert!(!screen_due(at(1_786_374_000_i64), Some(friday())));
     }
 
     #[test]
     fn due_in_standard_time() {
         // Include 10:30 ET, which is 15:30 UTC, on Monday, 2026-01-12, in standard time.
-        assert!(!screen_due(at(1_768_231_799_i64), None));
-        assert!(screen_due(at(1_768_231_800_i64), None));
+        let previous_week = Some(at(1_767_627_000_i64));
+        assert!(!screen_due(at(1_768_231_799_i64), previous_week));
+        assert!(screen_due(at(1_768_231_800_i64), previous_week));
     }
 
     #[test]
     fn not_due_on_weekends() {
         // Exclude 10:45 ET on Saturday, 2026-08-08, and Sunday, 2026-08-09.
-        assert!(!screen_due(at(1_786_200_300_i64), None));
-        assert!(!screen_due(at(1_786_286_700_i64), None));
+        assert!(!screen_due(at(1_786_200_300_i64), Some(friday())));
+        assert!(!screen_due(at(1_786_286_700_i64), Some(friday())));
     }
 
     #[test]
-    fn not_due_after_a_success_that_day() {
-        // Exclude 10:45 ET on 2026-08-10 once a screen has succeeded that day, but not after a
-        // success the previous trading day.
+    fn not_due_after_a_success_in_the_window() {
+        // Exclude 10:45 ET on Monday, 2026-08-10, after a success at 10:35 ET, but not after a
+        // success at startup at 9:00 ET, before the window opened.
         let now = at(1_786_373_100_i64);
-        assert!(!screen_due(now, Some(date(2026, 8, 10))));
-        assert!(screen_due(now, Some(date(2026, 8, 7))));
+        assert!(!screen_due(now, Some(at(1_786_372_500_i64))));
+        assert!(screen_due(now, Some(at(1_786_366_800_i64))));
     }
 
     #[test]

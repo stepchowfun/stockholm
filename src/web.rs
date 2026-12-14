@@ -457,13 +457,13 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
 
-    // Say when the last screen succeeded and which day it was for.
+    // Say when the last screen succeeded.
     let _ = write!(
         html,
         "      <dt>Last success</dt>\n      <dd>{}</dd>\n",
         daily_screen.last_success.as_ref().map_or_else(
             || "None yet".to_string(),
-            |result| format!("{} for {}", format_past_time(&result.at, now), result.date),
+            |result| format_past_time(&result.at, now),
         ),
     );
 
@@ -653,7 +653,6 @@ mod tests {
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
     use jiff::ZonedDateTime;
-    use jiff::civil::date;
     use std::{
         collections::BTreeMap,
         io::{self, Read, Write},
@@ -1134,7 +1133,6 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
-                date: date(2026, 12, 14),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
             }),
@@ -1151,7 +1149,7 @@ mod tests {
         );
 
         // Confirm when the screen succeeded and the escaped row with the model's judgment.
-        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (29m ago) for 2026-12-14</dd>"));
+        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (29m ago)</dd>"));
         assert!(html.contains(concat!(
             "<td>A&amp;B</td>\n",
             "          <td>112.00</td>\n",
@@ -1185,7 +1183,6 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
-                date: date(2026, 12, 14),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
             }),
@@ -1210,7 +1207,7 @@ mod tests {
             "      <dd>2026-12-15 10:35:00 -05:00 (5m ago): ",
             "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
         )));
-        assert!(html.contains("for 2026-12-14</dd>"));
+        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (24h 9m ago)</dd>"));
         assert!(html.contains("<td>A&amp;B</td>"));
 
         // Confirm the retry in progress is shown, before the failure.

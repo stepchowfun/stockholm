@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Each weekday between 10:30 and 11:00 AM Eastern, the bot screens the market and assesses every mover, retrying every 5 minutes until a screen succeeds with every assessment. The status page shows the latest results, whether a screen is in progress, and why the last attempt failed, if it did.
+- The bot screens the market and assesses every mover once when it starts and each weekday between 10:30 and 11:00 AM Eastern, retrying every 5 minutes until a screen succeeds with every assessment. The status page shows the latest results, whether a screen is in progress, and why the last attempt failed, if it did.
 
 ### Changed
 
