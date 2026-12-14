@@ -86,7 +86,7 @@ Use the `screen` subcommand to list the US common stocks on major exchanges, exc
 stockholm --client-id 101 screen --count 10 --min-price 20
 ```
 
-Add `--assess` to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and the sources it relied on. The assessments run at once after the lists are printed and take a minute or two. They need an API key in the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model (`gpt-5.2` by default) and how much it reasons.
+Add `--assess` to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and the sources it relied on. The assessments run at once after the lists are printed and take several minutes (about 8 with the default model and reasoning effort). They need an API key in the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model and how much it reasons. By default it uses `gpt-6.3-astra`, OpenAI's most capable model, at its highest reasoning effort, `max`.
 
 ```sh
 OPENAI_API_KEY=... stockholm --client-id 101 screen --assess

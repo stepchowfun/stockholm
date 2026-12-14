@@ -16,11 +16,14 @@ use tokio::time::{self, Duration};
 // The OpenAI API key is read from this environment variable.
 const OPENAI_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
 
-// This model researches each move by default.
-const DEFAULT_MODEL: &str = "gpt-5.2";
+// This model, OpenAI's most capable, researches each move by default at its highest reasoning
+// effort. The screen runs only a few times a day, so the cost is small next to the trades.
+const DEFAULT_MODEL: &str = "gpt-6.3-astra";
+const DEFAULT_REASONING_EFFORT: Effort = Effort::Max;
 
-// This bounds the wait for one assessment, which includes the model's web research.
-const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(5);
+// This bounds the wait for one assessment, which includes the model's web research. At the highest
+// reasoning effort, an assessment took about 8 minutes.
+const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(30);
 
 // This names and describes the structured output for the model.
 const SCHEMA_NAME: &str = "overreaction_assessment";
@@ -79,7 +82,11 @@ pub struct Args {
     pub model: String,
 
     /// How much the model reasons before giving its assessment.
-    #[arg(long = "assessment-reasoning-effort", value_enum, default_value_t = Effort::Medium)]
+    #[arg(
+        long = "assessment-reasoning-effort",
+        value_enum,
+        default_value_t = DEFAULT_REASONING_EFFORT
+    )]
     pub reasoning_effort: Effort,
 }
 
@@ -88,7 +95,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_owned(),
-            reasoning_effort: Effort::Medium,
+            reasoning_effort: DEFAULT_REASONING_EFFORT,
         }
     }
 }
@@ -99,6 +106,8 @@ pub enum Effort {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 // Translate a reasoning level into the API's terms.
@@ -108,6 +117,8 @@ impl From<Effort> for ReasoningEffort {
             Effort::Low => ReasoningEffort::Low,
             Effort::Medium => ReasoningEffort::Medium,
             Effort::High => ReasoningEffort::High,
+            Effort::Xhigh => ReasoningEffort::Xhigh,
+            Effort::Max => ReasoningEffort::Max,
         }
     }
 }
@@ -255,8 +266,8 @@ mod tests {
         let cli = TestCli::try_parse_from(["screen"]).unwrap();
 
         assert_eq!(cli.args, Args::default());
-        assert_eq!(cli.args.model, "gpt-5.2");
-        assert_eq!(cli.args.reasoning_effort, Effort::Medium);
+        assert_eq!(cli.args.model, "gpt-6.3-astra");
+        assert_eq!(cli.args.reasoning_effort, Effort::Max);
     }
 
     #[test]
