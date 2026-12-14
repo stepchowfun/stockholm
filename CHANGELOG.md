@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Assessments now reason at `high` effort by default instead of `max`, since ten assessments at once at `max` exceeded OpenAI's rate limit.
+- Assessments no longer tell the model how many shares traded today, since that depends on the time of day the screen runs.
 
 ## [0.2.75] - 2026-12-13
 

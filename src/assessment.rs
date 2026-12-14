@@ -54,24 +54,8 @@ const SCHEMA: &str = r#"{
   "additionalProperties": false
 }"#;
 
-// These instructions tell the model what to research and how to judge the move.
-const INSTRUCTIONS: &str = "\
-You are a research analyst for a trader who places directional options bets on US stocks that \
-moved sharply since the previous close. You'll be given one such stock and its prices.
-
-Use web search to find the news or events that drove the move, such as earnings, guidance, \
-company announcements, filings, analyst actions, or sector and macroeconomic news. Then judge \
-whether the market overreacted: whether the move is larger than the news justifies, so that a \
-partial reversal is more likely than a continuation. Weigh the size of the move against the \
-substance of the news, how much of the news was already expected, the stock's usual \
-volatility, and how its peers moved.
-
-If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
-news is likely to last.
-
-Give your verdict, an explanation, and the URLs of the sources you relied on. Write the \
-explanation as one paragraph of a few sentences of plain text that names the specific facts you \
-relied on, without Markdown, citations, or links, since the sources are listed separately.";
+// This input asks for the assessment that the instructions describe.
+const REQUEST: &str = "Assess this move.";
 
 // These arguments configure the model that assesses the movers. They're flattened into the screen
 // arguments, so they don't get an argument group of their own, which would clash with that
@@ -173,8 +157,8 @@ pub async fn assess(
     // Let the model search the web as much as it needs, then require an answer in the schema.
     let request = CreateResponseArgs::default()
         .model(args.model.clone())
-        .instructions(INSTRUCTIONS)
-        .input(prompt(mover, Timestamp::now()))
+        .instructions(instructions(mover, Timestamp::now()))
+        .input(REQUEST)
         .tools(vec![Tool::WebSearch(WebSearchTool::default())])
         .reasoning(
             ReasoningArgs::default()
@@ -210,35 +194,45 @@ pub async fn assess(
     Ok(parse_assessment(&text)?)
 }
 
-// Describe a mover and its prices for the model, saying so when a figure is unknown.
-fn prompt(mover: &Mover, now: Timestamp) -> String {
+// Tell the model what to research and how to judge the move, describing the mover and its prices
+// and saying so when a figure is unknown.
+fn instructions(mover: &Mover, now: Timestamp) -> String {
+    // Fill in the figures for the template.
     let quote = mover.quote.as_ref();
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
+    let symbol = &mover.contract.symbol;
+    let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
+    let previous_close = price(quote.and_then(|quote| quote.close));
+    let last_price = price(quote.and_then(|quote| quote.last));
+    let change = figure(
+        mover
+            .change_percent()
+            .map(|change| format!("{change:+.2}%")),
+    );
 
     format!(
-        concat!(
-            "Stock: {}\n",
-            "Current time: {} Eastern\n",
-            "Previous close: {}\n",
-            "Last price: {}\n",
-            "Change since the previous close: {}\n",
-            "Shares traded today: {}\n",
-        ),
-        mover.contract.symbol,
-        eastern_time(now).strftime("%Y-%m-%d %H:%M"),
-        price(quote.and_then(|quote| quote.close)),
-        price(quote.and_then(|quote| quote.last)),
-        figure(
-            mover
-                .change_percent()
-                .map(|change| format!("{change:+.2}%")),
-        ),
-        figure(
-            quote
-                .and_then(|quote| quote.volume)
-                .map(|volume| format!("{volume:.0}")),
-        ),
+        "\
+You are a research analyst for a trader who places directional options bets on US stocks that \
+moved sharply since the previous close. It's {time} Eastern, and {symbol} is one such stock:
+
+Previous close: {previous_close}
+Last price: {last_price}
+Change since the previous close: {change}
+
+Use web search to find the news or events that drove the move in {symbol}, such as earnings, \
+guidance, company announcements, filings, analyst actions, or sector and macroeconomic news. Then \
+judge whether the market overreacted: whether the move is larger than the news justifies, so that \
+a partial reversal is more likely than a continuation. Weigh the size of the move against the \
+substance of the news, how much of the news was already expected, the stock's usual volatility, \
+and how its peers moved.
+
+If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
+news is likely to last.
+
+Give your verdict, an explanation, and the URLs of the sources you relied on. Write the \
+explanation as one paragraph of a few sentences of plain text that names the specific facts you \
+relied on, without Markdown, citations, or links, since the sources are listed separately.",
     )
 }
 
@@ -249,7 +243,7 @@ fn parse_assessment(text: &str) -> serde_json::Result<Assessment> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Assessment, Effort, SCHEMA, Verdict, parse_assessment, prompt};
+    use super::{Args, Assessment, Effort, SCHEMA, Verdict, instructions, parse_assessment};
     use crate::screener::Mover;
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
@@ -294,28 +288,26 @@ mod tests {
 
     #[test]
     fn describe_the_move() {
-        // Confirm the prompt gives the prices in Eastern time and the change since the close.
+        // Confirm the instructions give the time in Eastern time, the prices, and the change since
+        // the close, and name the stock in the research request.
         let mut quote = Quote::default();
         quote.last = Some(112.0_f64);
         quote.close = Some(100.0_f64);
-        quote.volume = Some(1_234_567.0_f64);
         let mover = Mover {
             contract: Contract::stock("NVDA").build(),
             quote: Some(quote),
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
-        assert_eq!(
-            prompt(&mover, now),
-            concat!(
-                "Stock: NVDA\n",
-                "Current time: 2026-12-14 10:15 Eastern\n",
-                "Previous close: $100.00\n",
-                "Last price: $112.00\n",
-                "Change since the previous close: +12.00%\n",
-                "Shares traded today: 1234567\n",
-            ),
-        );
+        let text = instructions(&mover, now);
+
+        assert!(text.contains("It's 2026-12-14 10:15 Eastern, and NVDA is one such stock:"));
+        assert!(text.contains(concat!(
+            "Previous close: $100.00\n",
+            "Last price: $112.00\n",
+            "Change since the previous close: +12.00%\n\n",
+        )));
+        assert!(text.contains("drove the move in NVDA"));
     }
 
     #[test]
@@ -327,17 +319,14 @@ mod tests {
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 
-        assert_eq!(
-            prompt(&mover, now),
-            concat!(
-                "Stock: AAPL\n",
-                "Current time: 2026-07-01 10:00 Eastern\n",
-                "Previous close: unknown\n",
-                "Last price: unknown\n",
-                "Change since the previous close: unknown\n",
-                "Shares traded today: unknown\n",
-            ),
-        );
+        let text = instructions(&mover, now);
+
+        assert!(text.contains("It's 2026-07-01 10:00 Eastern, and AAPL is one such stock:"));
+        assert!(text.contains(concat!(
+            "Previous close: unknown\n",
+            "Last price: unknown\n",
+            "Change since the previous close: unknown\n\n",
+        )));
     }
 
     #[test]
