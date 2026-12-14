@@ -1,5 +1,6 @@
 use crate::{
     TIMESTAMP_FORMAT,
+    daily_screen::{AssessedMover, DailyScreen},
     run::{Quote, RuntimeState},
 };
 use axum::{Router, extract::State, response::Html, routing::get};
@@ -49,6 +50,17 @@ const STYLE: &str = "\
       h2 {
         margin: 2rem 0 0.5rem;
         font-size: 1.1rem;
+      }
+      h3 {
+        margin: 1.5rem 0 0.5rem;
+        font-size: 1rem;
+      }
+      details {
+        margin: 0.5rem 0;
+      }
+      details p {
+        margin: 0.5rem 0;
+        color: inherit;
       }
       dl {
         display: grid;
@@ -135,6 +147,9 @@ struct Status {
 
     // What happened to the bot's connections and attempts to make them
     history: watch::Receiver<ConnectionHistory>,
+
+    // The results of the daily screens, which outlive any one connection
+    daily_screen: watch::Receiver<DailyScreen>,
 }
 
 // Serve the status page, retrying instead of failing so trading is unaffected and the page comes up
@@ -145,12 +160,14 @@ pub async fn serve(
     dry_run: bool,
     state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
     history: watch::Receiver<ConnectionHistory>,
+    daily_screen: watch::Receiver<DailyScreen>,
 ) {
     let status = Arc::new(Status {
         started_at,
         dry_run,
         state,
         history,
+        daily_screen,
     });
 
     // Bind and serve in a loop, logging every failure so a missing status page is obvious in the
@@ -186,6 +203,7 @@ async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
     // Copy what's needed out of the channels, releasing them before waiting for the state.
     let state = status.state.borrow().upgrade();
     let history = status.history.borrow().clone();
+    let daily_screen = status.daily_screen.borrow().clone();
 
     // Render the page, reading the current connection's state if it's still alive.
     let state = match &state {
@@ -197,19 +215,23 @@ async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
         status.dry_run,
         state.as_deref(),
         &history,
+        &daily_screen,
         &ZonedDateTime::now(),
     ))
 }
 
-// Build the HTML for the status page, given the current connection's state, if there is one.
+// Build the HTML for the status page, given the current connection's state, if there is one, and
+// the daily screens, which are shown whether or not there's a connection.
 fn render(
     started_at: &ZonedDateTime,
     dry_run: bool,
     state: Option<&RuntimeState>,
     history: &ConnectionHistory,
+    daily_screen: &DailyScreen,
     now: &ZonedDateTime,
 ) -> String {
     let details = state.map_or_else(String::new, |state| render_connection_details(state, now));
+    let daily_screen = render_daily_screen(daily_screen, now);
     format!(
         "\
 <!DOCTYPE html>
@@ -231,7 +253,7 @@ fn render(
       <dt>Started</dt>
       <dd>{}</dd>
 {}    </dl>
-{details}  </body>
+{details}{daily_screen}  </body>
 </html>
 ",
         env!("CARGO_PKG_VERSION"),
@@ -428,6 +450,130 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     )
 }
 
+// Build the HTML for the daily screens: when the last one succeeded, since when one has been in
+// progress if one is, the last error if there's been one, and the movers the last success found,
+// with each one's assessment. Everything the model wrote is escaped.
+fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
+    // Writing to a `String` can't fail, so the results of `write!` are ignored below.
+    let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
+
+    // Say when the last screen succeeded.
+    let _ = write!(
+        html,
+        "      <dt>Last success</dt>\n      <dd>{}</dd>\n",
+        daily_screen.last_success.as_ref().map_or_else(
+            || "None yet".to_string(),
+            |result| format_past_time(&result.at, now),
+        ),
+    );
+
+    // Say since when a screen has been in progress, if one is.
+    if let Some(started_at) = &daily_screen.in_progress_since {
+        let _ = write!(
+            html,
+            "      <dt>In progress</dt>\n      <dd>Started {}</dd>\n",
+            format_past_time(started_at, now),
+        );
+    }
+
+    // Say what went wrong most recently, escaping the error's text.
+    if let Some(failure) = &daily_screen.last_error {
+        let _ = write!(
+            html,
+            "      <dt>Last error</dt>\n      <dd>{}: {}</dd>\n",
+            format_past_time(&failure.at, now),
+            escape(&failure.reason),
+        );
+    }
+    html.push_str("    </dl>\n");
+
+    // List the movers the last success found, then explain each one's assessment.
+    if let Some(result) = &daily_screen.last_success {
+        let _ = write!(
+            html,
+            "    <h3>Gainers</h3>\n    {}\n    <h3>Losers</h3>\n    {}\n    <h3>Assessments</h3>\n",
+            render_assessed_movers(&result.gainers),
+            render_assessed_movers(&result.losers),
+        );
+        for assessed in result.gainers.iter().chain(&result.losers) {
+            html.push_str(&render_assessment(assessed));
+        }
+    }
+    html
+}
+
+// Build a table of assessed movers, with their prices, change, and the model's judgment.
+fn render_assessed_movers(movers: &[AssessedMover]) -> String {
+    render_table(
+        &[
+            "Symbol",
+            "Last",
+            "Prev. close",
+            "Change",
+            "Verdict",
+            "Confidence",
+            "Closing price target",
+        ],
+        movers
+            .iter()
+            .map(|assessed| {
+                let quote = assessed.mover.quote.as_ref();
+                let price = |price: Option<f64>| {
+                    price.map_or_else(|| "Unknown".to_string(), |price| format!("{price:.2}"))
+                };
+                vec![
+                    escape(assessed.mover.contract.symbol.as_str()),
+                    price(quote.and_then(|quote| quote.last)),
+                    price(quote.and_then(|quote| quote.close)),
+                    assessed
+                        .mover
+                        .change_percent()
+                        .map_or_else(|| "Unknown".to_string(), |change| format!("{change:+.2}%")),
+                    assessed.assessment.verdict.to_string(),
+                    assessed.assessment.confidence.to_string(),
+                    format!("{:.2}", assessed.assessment.closing_price_target),
+                ]
+            })
+            .collect(),
+    )
+}
+
+// Build a collapsible explanation of one mover's assessment, one paragraph per block of text, with
+// its sources. Only web addresses become links, so a source can't run a script.
+fn render_assessment(assessed: &AssessedMover) -> String {
+    // Writing to a `String` can't fail, so the results of `write!` are ignored below.
+    let assessment = &assessed.assessment;
+    let mut html = format!(
+        "    <details>\n      <summary>{}: {}</summary>\n",
+        escape(assessed.mover.contract.symbol.as_str()),
+        assessment.verdict,
+    );
+    for paragraph in assessment
+        .explanation
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+    {
+        let _ = writeln!(html, "      <p>{}</p>", escape(paragraph));
+    }
+
+    // List the sources, linking only to web addresses.
+    if !assessment.sources.is_empty() {
+        html.push_str("      <ul>\n");
+        for source in &assessment.sources {
+            let source = escape(source);
+            if source.starts_with("https://") || source.starts_with("http://") {
+                let _ = writeln!(html, "        <li><a href=\"{source}\">{source}</a></li>");
+            } else {
+                let _ = writeln!(html, "        <li>{source}</li>");
+            }
+        }
+        html.push_str("      </ul>\n");
+    }
+    html.push_str("    </details>\n");
+    html
+}
+
 // Format an account amount, which is absent until Interactive Brokers reports it.
 fn format_amount(amount: Option<f64>) -> String {
     amount.map_or_else(
@@ -498,11 +644,14 @@ mod tests {
         status_page,
     };
     use crate::{
+        assessment::{Assessment, Confidence, Verdict},
+        daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         run::{Holding, Quote, RuntimeState, Side, VolatileOrder, initial_volatile_state},
+        screen::Mover,
         state,
     };
     use axum::extract::State;
-    use ibapi::contracts::Contract;
+    use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
     use jiff::ZonedDateTime;
     use std::{
         collections::BTreeMap,
@@ -581,7 +730,14 @@ mod tests {
 
     // Render the page while connected with the given state, starting and rendering at `now`.
     fn render_with_state(state: &RuntimeState, now: &ZonedDateTime) -> String {
-        render(now, false, Some(state), &connected_history(), now)
+        render(
+            now,
+            false,
+            Some(state),
+            &connected_history(),
+            &DailyScreen::default(),
+            now,
+        )
     }
 
     // Build the shared status for a server test, with channels for the state and history.
@@ -592,11 +748,13 @@ mod tests {
     ) {
         let (state, state_receiver) = watch::channel(Weak::new());
         let (history, history_receiver) = watch::channel(ConnectionHistory::default());
+        let (_daily_screen, daily_screen_receiver) = watch::channel(DailyScreen::default());
         let status = Arc::new(Status {
             started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
             dry_run: false,
             state: state_receiver,
             history: history_receiver,
+            daily_screen: daily_screen_receiver,
         });
         (status, state, history)
     }
@@ -628,6 +786,7 @@ mod tests {
             false,
             Some(&example_state()),
             &connected_history(),
+            &DailyScreen::default(),
             &time("2026-12-12T10:32:03-05:00[-05:00]"),
         );
 
@@ -669,7 +828,14 @@ mod tests {
     fn render_dry_run() {
         // Confirm the page says when orders and cancellations are only logged.
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, true, None, &ConnectionHistory::default(), &now);
+        let html = render(
+            &now,
+            true,
+            None,
+            &ConnectionHistory::default(),
+            &DailyScreen::default(),
+            &now,
+        );
 
         assert!(html.contains("<dd>Dry run: orders and cancellations are only logged</dd>"));
     }
@@ -815,6 +981,7 @@ mod tests {
                 }),
                 last_gateway_restart: None,
             },
+            &DailyScreen::default(),
             &time("2026-12-12T10:06:30-05:00[-05:00]"),
         );
 
@@ -827,7 +994,7 @@ mod tests {
             "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
         ));
         assert!(!html.contains("<dt>Connected since</dt>"));
-        assert!(!html.contains("<h2>"));
+        assert!(!html.contains("<h2>Account</h2>"));
     }
 
     #[test]
@@ -844,6 +1011,7 @@ mod tests {
             false,
             Some(&example_state()),
             &history,
+            &DailyScreen::default(),
             &time("2026-12-12T10:00:00-05:00[-05:00]"),
         );
 
@@ -865,7 +1033,14 @@ mod tests {
     fn render_never_connected() {
         // Confirm the page says there hasn't been a connection yet, without an error to report.
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(&now, false, None, &ConnectionHistory::default(), &now);
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &DailyScreen::default(),
+            &now,
+        );
 
         assert!(html.contains("<dd>Not connected yet</dd>"));
         assert!(!html.contains("Last error"));
@@ -889,6 +1064,7 @@ mod tests {
                     }),
                     ..ConnectionHistory::default()
                 },
+                &DailyScreen::default(),
                 &now,
             )
         };
@@ -903,6 +1079,142 @@ mod tests {
         assert!(failed.contains(concat!(
             "<dd>2026-12-12 09:30:00 -05:00 (30m ago): ",
             "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
+        )));
+    }
+
+    // Build an assessed mover whose symbol and model-written text need escaping, with one web
+    // source and one source that isn't a web address.
+    fn example_assessed_mover() -> AssessedMover {
+        let mut quote = MarketQuote::default();
+        quote.close = Some(100.0_f64);
+        quote.last = Some(112.0_f64);
+        AssessedMover {
+            mover: Mover {
+                contract: Contract::stock("A&B").build(),
+                quote: Some(quote),
+            },
+            assessment: Assessment {
+                verdict: Verdict::Overreacted,
+                confidence: Confidence::Medium,
+                explanation: "Earnings <beat>.\n\nGuidance was \"in line\".".to_string(),
+                closing_price_target: 105.5_f64,
+                sources: vec![
+                    "https://a.example/?q=1&r=2".to_string(),
+                    "javascript:alert(1)".to_string(),
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn render_daily_screen_before_any_attempt() {
+        // Confirm the section is shown even without a connection, and says there's no result yet.
+        let now = time("2026-12-14T10:00:00-05:00[-05:00]");
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &DailyScreen::default(),
+            &now,
+        );
+
+        assert!(html.contains("<h2>Daily screen</h2>"));
+        assert!(html.contains("<dt>Last success</dt>\n      <dd>None yet</dd>"));
+        assert!(!html.contains("In progress"));
+        assert!(!html.contains("Last error"));
+        assert!(!html.contains("<h3>"));
+    }
+
+    #[test]
+    fn render_daily_screen_success() {
+        // Render the page some time after a successful screen with one gainer and no losers.
+        let now = time("2026-12-14T11:00:00-05:00[-05:00]");
+        let daily_screen = DailyScreen {
+            last_success: Some(ScreenResult {
+                at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                gainers: vec![example_assessed_mover()],
+                losers: vec![],
+            }),
+            last_error: None,
+            in_progress_since: None,
+        };
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &daily_screen,
+            &now,
+        );
+
+        // Confirm when the screen succeeded and the escaped row with the model's judgment.
+        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (29m ago)</dd>"));
+        assert!(html.contains(concat!(
+            "<td>A&amp;B</td>\n",
+            "          <td>112.00</td>\n",
+            "          <td>100.00</td>\n",
+            "          <td>+12.00%</td>\n",
+            "          <td>overreacted</td>\n",
+            "          <td>medium</td>\n",
+            "          <td>105.50</td>",
+        )));
+        assert!(html.contains("<h3>Losers</h3>\n    <p>None</p>"));
+
+        // Confirm the explanation is escaped and split into paragraphs, and only the web source
+        // is a link.
+        assert!(html.contains("<summary>A&amp;B: overreacted</summary>"));
+        assert!(html.contains(
+            "<p>Earnings &lt;beat&gt;.</p>\n      <p>Guidance was &quot;in line&quot;.</p>",
+        ));
+        assert!(html.contains(concat!(
+            "<li><a href=\"https://a.example/?q=1&amp;r=2\">",
+            "https://a.example/?q=1&amp;r=2</a></li>",
+        )));
+        assert!(html.contains("<li>javascript:alert(1)</li>"));
+        assert!(!html.contains("href=\"javascript"));
+    }
+
+    #[test]
+    fn render_daily_screen_failure() {
+        // Render the page during a retry, after a failed attempt that followed the previous day's
+        // success.
+        let now = time("2026-12-15T10:40:00-05:00[-05:00]");
+        let daily_screen = DailyScreen {
+            last_success: Some(ScreenResult {
+                at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                gainers: vec![example_assessed_mover()],
+                losers: vec![],
+            }),
+            last_error: Some(Failure {
+                at: time("2026-12-15T10:35:00-05:00[-05:00]"),
+                reason: "Assessments failed: A&B: 429 Too Many Requests".to_string(),
+            }),
+            in_progress_since: Some(time("2026-12-15T10:40:00-05:00[-05:00]")),
+        };
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &daily_screen,
+            &now,
+        );
+
+        // Confirm the escaped error is shown, along with the previous day's movers.
+        assert!(html.contains(concat!(
+            "<dt>Last error</dt>\n",
+            "      <dd>2026-12-15 10:35:00 -05:00 (5m ago): ",
+            "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
+        )));
+        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (24h 9m ago)</dd>"));
+        assert!(html.contains("<td>A&amp;B</td>"));
+
+        // Confirm the retry in progress is shown, before the error.
+        assert!(html.contains(concat!(
+            "<dt>In progress</dt>\n",
+            "      <dd>Started 2026-12-15 10:40:00 -05:00 (0s ago)</dd>\n",
+            "      <dt>Last error</dt>",
         )));
     }
 
@@ -930,7 +1242,7 @@ mod tests {
         // Drop the state, as when a connection ends, and confirm the page shows no connection, even
         // before the end of the connection is recorded.
         drop(state);
-        assert!(!page().await.contains("<h2>"));
+        assert!(!page().await.contains("<h2>Open orders</h2>"));
 
         // Record an error, and confirm the page shows it.
         history_sender.send_modify(|history| {
@@ -974,12 +1286,14 @@ mod tests {
         let address = blocker.local_addr().unwrap();
         let (_state_sender, state_receiver) = watch::channel(Weak::new());
         let (_history_sender, history_receiver) = watch::channel(ConnectionHistory::default());
+        let (_daily_screen_sender, daily_screen_receiver) = watch::channel(DailyScreen::default());
         tokio::spawn(serve(
             address.to_string(),
             time("2026-12-12T09:30:00-05:00[-05:00]"),
             false,
             state_receiver,
             history_receiver,
+            daily_screen_receiver,
         ));
         tokio::time::sleep(Duration::from_secs(1)).await;
 

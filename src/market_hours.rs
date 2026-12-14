@@ -16,6 +16,10 @@ pub const MARKET_CLOSE_TIME: Time = Time::constant(16, 0, 0, 0);
 pub const LIQUIDATION_START_TIME: Time = Time::constant(15, 45, 0, 0);
 pub const LIQUIDATION_END_TIME: Time = Time::constant(20, 5, 0, 0);
 
+// These Eastern times bound when the bot starts its daily screen of the market's biggest movers.
+pub const DAILY_SCREEN_START_TIME: Time = Time::constant(10, 30, 0, 0);
+pub const DAILY_SCREEN_END_TIME: Time = Time::constant(12, 0, 0, 0);
+
 // Convert a moment to the wall-clock date and time in New York.
 pub fn eastern_time(timestamp: Timestamp) -> DateTime {
     NEW_YORK.to_datetime(timestamp)

@@ -1,4 +1,4 @@
-use crate::{market_hours::eastern_time, screener::Mover};
+use crate::{market_hours::eastern_time, screen::Mover};
 use async_openai::{
     Client,
     config::OpenAIConfig,
@@ -8,6 +8,7 @@ use async_openai::{
     },
 };
 use clap::{Args as ClapArgs, ValueEnum};
+use futures::future::join_all;
 use jiff::Timestamp;
 use serde::Deserialize;
 use std::{env, error::Error, fmt};
@@ -24,8 +25,9 @@ const DEFAULT_REASONING_EFFORT: Effort = Effort::High;
 
 // This bounds the wait for one assessment, which includes the model's web research. At high
 // reasoning effort, ten assessments at once took under a minute, but at the highest, two took about
-// 8 minutes.
-const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(30);
+// 8 minutes. A connection that stalls without failing is only caught by this timeout, so it's short
+// enough to leave the bot time to retry within its daily screening window.
+const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(15);
 
 // This names and describes the structured output for the model.
 const SCHEMA_NAME: &str = "overreaction_assessment";
@@ -185,6 +187,15 @@ pub fn client() -> Result<Client<OpenAIConfig>, Box<dyn Error>> {
     Ok(Client::with_config(config))
 }
 
+// Assess every mover at once, returning each one's assessment, or why it failed, in order.
+pub async fn assess_all<'a>(
+    client: &Client<OpenAIConfig>,
+    args: &Args,
+    movers: impl IntoIterator<Item = &'a Mover>,
+) -> Vec<Result<Assessment, Box<dyn Error>>> {
+    join_all(movers.into_iter().map(|mover| assess(client, args, mover))).await
+}
+
 // Have the model research the news behind a mover's move and judge whether the market overreacted.
 pub async fn assess(
     client: &Client<OpenAIConfig>,
@@ -289,7 +300,7 @@ mod tests {
     use super::{
         Args, Assessment, Confidence, Effort, SCHEMA, Verdict, instructions, parse_assessment,
     };
-    use crate::screener::Mover;
+    use crate::screen::Mover;
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
     use jiff::Timestamp;
