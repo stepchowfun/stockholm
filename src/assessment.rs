@@ -16,13 +16,15 @@ use tokio::time::{self, Duration};
 // The OpenAI API key is read from this environment variable.
 const OPENAI_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
 
-// This model, OpenAI's most capable, researches each move by default at its highest reasoning
-// effort. The screen runs only a few times a day, so the cost is small next to the trades.
+// This model, OpenAI's most capable, researches each move by default. At its highest reasoning
+// effort, ten assessments at once used more tokens than the rate limit allows, so it reasons at
+// high effort by default.
 const DEFAULT_MODEL: &str = "gpt-6.3-astra";
-const DEFAULT_REASONING_EFFORT: Effort = Effort::Max;
+const DEFAULT_REASONING_EFFORT: Effort = Effort::High;
 
-// This bounds the wait for one assessment, which includes the model's web research. At the highest
-// reasoning effort, an assessment took about 8 minutes.
+// This bounds the wait for one assessment, which includes the model's web research. At high
+// reasoning effort, ten assessments at once took under a minute, but at the highest, two took about
+// 8 minutes.
 const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(30);
 
 // This names and describes the structured output for the model.
@@ -267,7 +269,7 @@ mod tests {
 
         assert_eq!(cli.args, Args::default());
         assert_eq!(cli.args.model, "gpt-6.3-astra");
-        assert_eq!(cli.args.reasoning_effort, Effort::Max);
+        assert_eq!(cli.args.reasoning_effort, Effort::High);
     }
 
     #[test]
