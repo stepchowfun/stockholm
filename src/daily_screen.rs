@@ -29,6 +29,31 @@ pub struct DailyScreen {
 
     // The most recent failed attempt, if one failed after the last success
     pub last_failure: Option<Failure>,
+
+    // When the screen in progress started, if one is
+    pub in_progress_since: Option<ZonedDateTime>,
+}
+
+// This guard marks a screen as in progress for as long as it lives. Clearing the mark when it's
+// dropped clears it even if the attempt is cancelled because its connection ended.
+struct InProgress<'a>(&'a watch::Sender<DailyScreen>);
+
+// Mark a screen as in progress from now on.
+impl<'a> InProgress<'a> {
+    fn start(daily_screen: &'a watch::Sender<DailyScreen>) -> Self {
+        daily_screen.send_modify(|daily_screen| {
+            daily_screen.in_progress_since = Some(ZonedDateTime::now());
+        });
+        Self(daily_screen)
+    }
+}
+
+// Clear the mark once the screen is over, however it ended.
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|daily_screen| daily_screen.in_progress_since = None);
+    }
 }
 
 // This screen found the biggest movers and assessed every one of them.
@@ -75,9 +100,11 @@ pub async fn run(
             .map(|result| result.date);
         let now = Timestamp::now();
 
-        // Screen the market if it's due, recording the result or why it failed.
+        // Screen the market if it's due, marking it as in progress until it's over, and record the
+        // result or why it failed.
         if screen_due(now, last_success_date) {
             info!("Running the daily screen.");
+            let _in_progress = InProgress::start(daily_screen);
             match attempt(client, openai, args, eastern_time(now).date()).await {
                 Ok(result) => {
                     info!("The daily screen succeeded.");
@@ -183,8 +210,9 @@ async fn assess_movers(
 
 #[cfg(test)]
 mod tests {
-    use super::screen_due;
+    use super::{DailyScreen, InProgress, screen_due};
     use jiff::{Timestamp, civil::date};
+    use tokio::sync::watch;
 
     // Convert seconds since the Unix epoch to a moment.
     fn at(second: i64) -> Timestamp {
@@ -221,5 +249,16 @@ mod tests {
         let now = at(1_786_373_100_i64);
         assert!(!screen_due(now, Some(date(2026, 8, 10))));
         assert!(screen_due(now, Some(date(2026, 8, 7))));
+    }
+
+    #[test]
+    fn mark_a_screen_in_progress_until_it_ends() {
+        // Confirm the mark is set while the guard lives, and cleared once it's dropped, as when an
+        // attempt finishes or is cancelled.
+        let (daily_screen, _receiver) = watch::channel(DailyScreen::default());
+        let in_progress = InProgress::start(&daily_screen);
+        assert!(daily_screen.borrow().in_progress_since.is_some());
+        drop(in_progress);
+        assert!(daily_screen.borrow().in_progress_since.is_none());
     }
 }

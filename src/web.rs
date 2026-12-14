@@ -450,9 +450,9 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     )
 }
 
-// Build the HTML for the daily screens: when the last one succeeded, why the last attempt failed if
-// it did, and the movers the last success found, with each one's assessment. Everything the model
-// wrote is escaped.
+// Build the HTML for the daily screens: when the last one succeeded, since when one has been in
+// progress if one is, why the last attempt failed if it did, and the movers the last success found,
+// with each one's assessment. Everything the model wrote is escaped.
 fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
@@ -466,6 +466,15 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
             |result| format!("{} for {}", format_past_time(&result.at, now), result.date),
         ),
     );
+
+    // Say since when a screen has been in progress, if one is.
+    if let Some(started_at) = &daily_screen.in_progress_since {
+        let _ = write!(
+            html,
+            "      <dt>In progress</dt>\n      <dd>Started {}</dd>\n",
+            format_past_time(started_at, now),
+        );
+    }
 
     // Say why the last attempt failed, if it did.
     if let Some(failure) = &daily_screen.last_failure {
@@ -1113,6 +1122,7 @@ mod tests {
 
         assert!(html.contains("<h2>Daily screen</h2>"));
         assert!(html.contains("<dt>Last success</dt>\n      <dd>None yet</dd>"));
+        assert!(!html.contains("In progress"));
         assert!(!html.contains("Last failure"));
         assert!(!html.contains("<h3>"));
     }
@@ -1129,6 +1139,7 @@ mod tests {
                 losers: vec![],
             }),
             last_failure: None,
+            in_progress_since: None,
         };
         let html = render(
             &now,
@@ -1168,7 +1179,8 @@ mod tests {
 
     #[test]
     fn render_daily_screen_failure() {
-        // Render the page after a failed attempt that followed the previous day's success.
+        // Render the page during a retry, after a failed attempt that followed the previous day's
+        // success.
         let now = time("2026-12-15T10:40:00-05:00[-05:00]");
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
@@ -1181,6 +1193,7 @@ mod tests {
                 at: time("2026-12-15T10:35:00-05:00[-05:00]"),
                 reason: "Assessments failed: A&B: 429 Too Many Requests".to_string(),
             }),
+            in_progress_since: Some(time("2026-12-15T10:40:00-05:00[-05:00]")),
         };
         let html = render(
             &now,
@@ -1199,6 +1212,13 @@ mod tests {
         )));
         assert!(html.contains("for 2026-12-14</dd>"));
         assert!(html.contains("<td>A&amp;B</td>"));
+
+        // Confirm the retry in progress is shown, before the failure.
+        assert!(html.contains(concat!(
+            "<dt>In progress</dt>\n",
+            "      <dd>Started 2026-12-15 10:40:00 -05:00 (0s ago)</dd>\n",
+            "      <dt>Last failure</dt>",
+        )));
     }
 
     #[test]
