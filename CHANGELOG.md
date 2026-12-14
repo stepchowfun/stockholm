@@ -10,10 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The daily screen starts as soon as it's due, such as at 10:30 AM Eastern, instead of at the bot's next check, up to 5 minutes later. A failed screen is retried 5 minutes after it fails.
+- The bot streams quotes for every contract the account holds instead of tick-by-tick quotes for one symbol, starting and stopping subscriptions as positions open and close. Quotes no longer expire after 30 seconds without an update.
+- The status page shows each quote's bid, ask, spread, last price, and when it last updated, and names contracts by their local symbol, which tells options apart.
 
 ### Removed
 
-- The bot no longer runs the market-making strategy, so it no longer places or cancels orders, liquidates its position each afternoon, or streams quotes. It still tracks the account's orders and positions and runs the daily screen. The `--symbol`, `--buying-power-buffer`, and `--initial-margin-requirement` options of the `run` subcommand are gone.
+- The bot no longer runs the market-making strategy, so it no longer places or cancels orders or liquidates its position each afternoon. It still tracks the account's orders and positions and runs the daily screen. The `--symbol`, `--buying-power-buffer`, and `--initial-margin-requirement` options of the `run` subcommand are gone.
 - Remove the `backtest`, `train`, and `infer` subcommands, along with the `download_data.rb` script and the example data.
 
 ## [0.2.78] - 2026-12-13
