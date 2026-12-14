@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - 2026-12-13
 
+### Changed
+
+- The daily screen starts as soon as it's due, such as at 10:30 AM Eastern, instead of at the bot's next check, up to 5 minutes later. A failed screen is retried 5 minutes after it fails.
+
 ### Removed
 
 - The bot no longer runs the market-making strategy, so it no longer places or cancels orders, liquidates its position each afternoon, or streams quotes. It still tracks the account's orders and positions and runs the daily screen. The `--symbol`, `--buying-power-buffer`, and `--initial-margin-requirement` options of the `run` subcommand are gone.

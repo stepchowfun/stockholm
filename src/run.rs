@@ -5,6 +5,7 @@ use crate::{
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
+use futures::future::LocalBoxFuture;
 use ibapi::{
     Client,
     accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
@@ -79,6 +80,12 @@ pub struct RuntimeState {
     // It's a setting fixed for the whole run rather than state; it lives here so every function
     // that saves state can see it.
     pub dry_run: bool,
+}
+
+// This is what the control loop keeps between steps, apart from the connection's state.
+struct ControlState<'a> {
+    // The daily screen in progress, if one is, which the control loop drives between steps
+    daily_screen: Option<LocalBoxFuture<'a, ()>>,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -255,12 +262,11 @@ async fn run_with_connection(
     // uses the screen command's defaults.
     let screen_args = screen::Args::default();
     tokio::try_join!(
-        control_loop(&runtime_state),
+        control_loop(client, openai, &screen_args, daily_screen, &runtime_state),
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
         stream_positions(client, &runtime_state),
         clear_stale_quotes(&runtime_state),
-        daily_screen::run(client, openai, &screen_args, daily_screen),
     )?;
 
     Ok(())
@@ -329,29 +335,79 @@ fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::
     Ok(contract_id)
 }
 
-// Repeat control steps until one fails.
-async fn control_loop(runtime_state: &RwLock<RuntimeState>) -> Result<(), Box<dyn Error>> {
+// Repeat control steps until one fails, driving the work they start while waiting between them.
+async fn control_loop<'a>(
+    client: &'a Client,
+    openai: &'a OpenAIClient<OpenAIConfig>,
+    screen_args: &'a screen::Args,
+    daily_screen: &'a watch::Sender<DailyScreen>,
+    runtime_state: &RwLock<RuntimeState>,
+) -> Result<(), Box<dyn Error>> {
+    let mut control_state = ControlState { daily_screen: None };
     loop {
-        run_control_step(runtime_state).await?;
-        tokio::time::sleep(RUN_DELAY).await;
+        run_control_step(
+            client,
+            openai,
+            screen_args,
+            daily_screen,
+            runtime_state,
+            &mut control_state,
+        )
+        .await?;
+
+        // Wait for the next step, driving the daily screen in progress, if there is one, and noting
+        // when it ends.
+        let delay = tokio::time::sleep(RUN_DELAY);
+        let screen_ended = if let Some(screen) = &mut control_state.daily_screen {
+            tokio::select! {
+                () = delay => false,
+                () = screen => true,
+            }
+        } else {
+            delay.await;
+            false
+        };
+        if screen_ended {
+            control_state.daily_screen = None;
+        }
     }
 }
 
-// Run one control-loop step, which only logs the bot's status for now.
-async fn run_control_step(runtime_state: &RwLock<RuntimeState>) -> Result<(), Box<dyn Error>> {
+// Run one control-loop step: log the bot's status, and start the daily screen if it's due.
+async fn run_control_step<'a>(
+    client: &'a Client,
+    openai: &'a OpenAIClient<OpenAIConfig>,
+    screen_args: &'a screen::Args,
+    daily_screen: &'a watch::Sender<DailyScreen>,
+    runtime_state: &RwLock<RuntimeState>,
+    control_state: &mut ControlState<'a>,
+) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
-    let state = runtime_state.read().await;
-    let state = &state.volatile;
-    info!(
-        "Equity: {}; initial margin requirement: {}; open orders: {}",
-        state
-            .equity_with_loan_value
-            .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
-        state
-            .init_margin_req
-            .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
-        format_open_orders(&state.open_orders),
-    );
+    {
+        let state = runtime_state.read().await;
+        let state = &state.volatile;
+        info!(
+            "Equity: {}; initial margin requirement: {}; open orders: {}",
+            state
+                .equity_with_loan_value
+                .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
+            state
+                .init_margin_req
+                .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
+            format_open_orders(&state.open_orders),
+        );
+    }
+
+    // Start the daily screen if it's due and one isn't already in progress. The control loop
+    // drives it from then on, so a slow screen never holds up a step.
+    if control_state.daily_screen.is_none() && daily_screen.borrow().due(Timestamp::now()) {
+        control_state.daily_screen = Some(Box::pin(daily_screen::attempt(
+            client,
+            openai,
+            screen_args,
+            daily_screen,
+        )));
+    }
 
     Ok(())
 }
