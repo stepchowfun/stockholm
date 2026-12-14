@@ -1,7 +1,7 @@
 use crate::{
     assessment::{self, Assessment},
     market_hours::{DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time},
-    screener::{self, Mover},
+    screen::{self, Mover},
     web::Failure,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
@@ -63,7 +63,7 @@ pub struct AssessedMover {
 pub async fn run(
     client: &Client,
     openai: &OpenAIClient<OpenAIConfig>,
-    args: &screener::Args,
+    args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
 ) -> Result<(), Box<dyn Error>> {
     loop {
@@ -123,11 +123,11 @@ fn screen_due(now: Timestamp, last_success_date: Option<Date>) -> bool {
 async fn attempt(
     client: &Client,
     openai: &OpenAIClient<OpenAIConfig>,
-    args: &screener::Args,
+    args: &screen::Args,
     date: Date,
 ) -> Result<ScreenResult, String> {
     // Find the movers.
-    let screen = screener::screen(client, args)
+    let screen = screen::screen(client, args)
         .await
         .map_err(|error| format!("The screen failed: {error}"))?;
 

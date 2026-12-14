@@ -1,4 +1,4 @@
-use crate::{market_hours::eastern_time, screener::Mover};
+use crate::{market_hours::eastern_time, screen::Mover};
 use async_openai::{
     Client,
     config::OpenAIConfig,
@@ -299,7 +299,7 @@ mod tests {
     use super::{
         Args, Assessment, Confidence, Effort, SCHEMA, Verdict, instructions, parse_assessment,
     };
-    use crate::screener::Mover;
+    use crate::screen::Mover;
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
     use jiff::Timestamp;

@@ -638,7 +638,7 @@ mod tests {
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         run::{Holding, Quote, RuntimeState, Side, VolatileOrder, initial_volatile_state},
-        screener::Mover,
+        screen::Mover,
         state,
     };
     use axum::extract::State;

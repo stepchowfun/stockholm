@@ -2,7 +2,7 @@ use crate::{
     DEFAULT_SYMBOL, SMART_EXCHANGE, assessment, connection,
     daily_screen::{self, DailyScreen},
     market_hours::is_liquidating,
-    screener, state,
+    screen, state,
     value_parsers::{parse_percent, parse_positive_percent},
     web,
 };
@@ -301,7 +301,7 @@ async fn run_with_connection(
 
     // Keep every operating loop alive until any one of them requires a reconnect. The daily screen
     // uses the screen command's defaults.
-    let screen_args = screener::Args::default();
+    let screen_args = screen::Args::default();
     tokio::try_join!(
         control_loop(
             client,
