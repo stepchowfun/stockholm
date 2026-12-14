@@ -155,8 +155,24 @@ sudo launchctl load /Library/LaunchDaemons/local.stockholm.plist
 
 You can view the logs with `tail -F /var/log/ib-gateway.log /var/log/stockholm.log`.
 
+launchd can't read an environment file, so to give Stockholm the `OPENAI_API_KEY` that assessments need, add it to the `EnvironmentVariables` of the installed `local.stockholm.plist`, and make that file readable only by root.
+
 #### Creating systemd services on Linux
 
 On most Linux distributions, [systemd](https://www.freedesktop.org/wiki/Software/systemd/) can be used to run Stockholm and IB Gateway as daemons. Copy [`stockholm.service`](service_configs/stockholm.service) and [`ib-gateway.service`](service_configs/ib-gateway.service) from the `service_configs` directory to `/etc/systemd/system/`, copy [`run_ib_gateway.sh`](run_ib_gateway.sh) to `/usr/local/bin/`, and make sure all three files are owned by root.
 
 Run `sudo systemctl enable ib-gateway stockholm --now` to enable and start the services. You can view the logs with `sudo journalctl --follow --unit ib-gateway --unit stockholm`.
+
+The Stockholm service reads environment variables, such as the `OPENAI_API_KEY` that assessments need, from `/etc/stockholm/environment` if it exists. Create it so that only root can read it:
+
+```sh
+sudo install -d -m 700 /etc/stockholm
+sudo sh -c 'umask 077; printf "OPENAI_API_KEY=%s\n" "sk-..." > /etc/stockholm/environment'
+sudo systemctl restart stockholm
+```
+
+To run a screen with assessments by hand on the server, load the same file:
+
+```sh
+sudo sh -c 'set -a; . /etc/stockholm/environment; exec stockholm --client-id 101 screen --assess'
+```
