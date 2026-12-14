@@ -353,7 +353,7 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     };
 
     // List each contract's quotes, with the time of each side and the spread when both are known.
-    // Quotes are only streamed for the trading contract, so no other symbol is known.
+    // A contract's symbol is known once its quotes are streamed.
     let quotes = render_table(
         &["Symbol", "Bid", "Bid time", "Ask", "Ask time", "Spread"],
         volatile
@@ -365,11 +365,10 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
             .map(|contract_id| {
                 let bid = volatile.bids.get(contract_id);
                 let ask = volatile.asks.get(contract_id);
-                let mut row = vec![if *contract_id == state.trading_contract.contract_id {
-                    escape(state.trading_contract.symbol.as_str())
-                } else {
-                    "Unknown".to_string()
-                }];
+                let mut row = vec![volatile.quoted_contracts.get(contract_id).map_or_else(
+                    || "Unknown".to_string(),
+                    |contract| escape(contract.symbol.as_str()),
+                )];
                 row.extend(quote_cells(bid, now));
                 row.extend(quote_cells(ask, now));
                 row.push(match (bid, ask) {
@@ -671,17 +670,16 @@ mod tests {
     }
 
     // Build a connection's state with every detail present: a position and a one-sided quote for
-    // the trading contract, whose symbol needs escaping, and an open order whose text needs
+    // a streamed contract, whose symbol needs escaping, and an open order whose text needs
     // escaping.
     fn example_state() -> RuntimeState {
-        let mut trading_contract = Contract::stock("P&Q").build();
-        trading_contract.contract_id = 102_i32;
+        let mut contract = Contract::stock("P&Q").build();
+        contract.contract_id = 102_i32;
         let order_ref = "stockholm:\"x\"&'y'".to_string();
         let mut state = RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            trading_contract: trading_contract.clone(),
         };
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: order_ref.clone(),
@@ -695,7 +693,7 @@ mod tests {
         volatile.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
-                contract: trading_contract,
+                contract: contract.clone(),
                 shares: 12.0,
             },
         )]));
@@ -706,6 +704,7 @@ mod tests {
                 timestamp: "2026-12-12T15:31:00Z".parse().unwrap(),
             },
         )]);
+        volatile.quoted_contracts = BTreeMap::from([(102_i32, contract)]);
         volatile.open_orders = BTreeMap::from([(
             7_i32,
             VolatileOrder {
@@ -896,7 +895,7 @@ mod tests {
 
     #[test]
     fn render_rows_in_id_order() {
-        // Add a position and an ask for a contract with a lower ID than the trading contract, and
+        // Add a position and an ask for a contract with a lower ID than the streamed contract, and
         // an order with a lower ID than the existing one.
         let mut state = example_state();
         let volatile = &mut state.volatile;

@@ -18,12 +18,9 @@ Here are the supported command-line options:
 Usage: stockholm [OPTIONS] [COMMAND]
 
 Commands:
-  backtest  Backtest a trading strategy
-  run       Run the trading bot (default)
-  infer     Run inference with a trained neural network
-  screen    Screen US common stocks for the biggest movers since the previous close
-  train     Train a neural network on historical stock data
-  help      Print this message or the help of the given subcommand(s)
+  run     Run the trading bot (default)
+  screen  Screen US common stocks for the biggest movers since the previous close
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -v, --version                Print version
@@ -32,35 +29,7 @@ Options:
   -h, --help                   Print help
 ```
 
-The `backtest`, `train`, and `infer` subcommands read [Massive](https://massive.com/) minute aggregates for US stocks. Each file covers one trading day for every ticker, and the subcommands select one ticker with `--symbol`. Files can be plain `.csv` or gzip-compressed `.csv.gz`. Download files corresponding to a date range with the `download_data.rb` script, which uses the [AWS CLI](https://aws.amazon.com/cli/) with your Massive S3 credentials:
-
-```sh
-./download_data.rb 2026-11-02 2026-12-04
-```
-
-The files go in `historical_data`, which Git ignores apart from the small example days in `historical_data/examples`. They contain only AAPL and MSFT and were created as follows:
-
-```sh
-./download_data.rb --tickers AAPL,MSFT --output-directory historical_data/examples 2026-11-30 2026-12-04
-```
-
-You can evaluate various trading strategies with the `backtest` subcommand:
-
-```sh
-stockholm backtest --strategy buy-and-hold --data-paths historical_data/2026-12-*.csv.gz
-stockholm backtest --strategy market-maker --data-paths historical_data/2026-12-*.csv.gz
-stockholm backtest --strategy market-maker-grid --data-paths historical_data/2026-11-*.csv.gz
-stockholm backtest --strategy neural-net --data-paths historical_data/2026-12-*.csv.gz
-```
-
-Use the `train` subcommand to train a forecasting model from separate training and validation datasets, then use `infer` to load the saved model and generate a prediction:
-
-```sh
-stockholm train --training-paths historical_data/2026-11-*.csv.gz --validation-paths historical_data/2026-12-*.csv.gz
-stockholm infer --input-path historical_data/2026-12-04.csv.gz
-```
-
-Use the `run` subcommand to trade with the live strategy:
+Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions but doesn't place any orders yet:
 
 ```sh
 stockholm run

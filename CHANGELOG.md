@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+### Removed
+
+- The bot no longer runs the market-making strategy, so it no longer places or cancels orders, liquidates its position each afternoon, or streams quotes. It still tracks the account's orders and positions and runs the daily screen. The `--symbol`, `--buying-power-buffer`, and `--initial-margin-requirement` options of the `run` subcommand are gone.
+- Remove the `backtest`, `train`, and `infer` subcommands, along with the `download_data.rb` script and the example data.
+
 ## [0.2.78] - 2026-12-13
 
 ### Added

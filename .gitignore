@@ -1,7 +1,3 @@
 # Keep this in sync with [group:excluded_input_paths].
 /artifacts/
-/historical_data/*
-!/historical_data/examples/
-/inference/
-/model/
 /target/
