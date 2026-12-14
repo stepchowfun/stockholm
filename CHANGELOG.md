@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.77] - 2026-12-13
+
+### Added
+
+- Assessments now include the model's confidence in its verdict (low, medium, or high) and its target for the stock's closing price at the end of the regular session.
+
+### Changed
+
+- Assessments ask the model for a comprehensive explanation instead of one paragraph, covering the catalyst, how the move compares with the news, the stock's usual volatility, and its peers, and what the closing price target is based on.
+
 ## [0.2.76] - 2026-12-13
 
 ### Changed
