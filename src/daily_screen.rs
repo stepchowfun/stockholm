@@ -31,8 +31,8 @@ pub struct DailyScreen {
     pub in_progress_since: Option<ZonedDateTime>,
 }
 
-// This guard marks a screen as in progress for as long as it lives. Clearing the mark when it's
-// dropped clears it even if the attempt is cancelled because its connection ended.
+// This guard marks a screen as in progress until the guard is dropped. A cancelled attempt drops it
+// too, as when its connection ends, so the mark never outlives the attempt.
 struct InProgress<'a>(&'a watch::Sender<DailyScreen>);
 
 // Mark a screen as in progress from now on.
