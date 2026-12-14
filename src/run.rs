@@ -1,10 +1,12 @@
 use crate::{
-    DEFAULT_SYMBOL, SMART_EXCHANGE, connection,
+    DEFAULT_SYMBOL, SMART_EXCHANGE, assessment, connection,
+    daily_screen::{self, DailyScreen},
     market_hours::is_liquidating,
-    state,
+    screener, state,
     value_parsers::{parse_percent, parse_positive_percent},
     web,
 };
+use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -216,16 +218,22 @@ pub fn initial_volatile_state() -> VolatileState {
 
 // Run the main trading loop.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+    // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
+    // before it trades.
+    let openai = assessment::client()?;
+
     // Serve the status page for the life of the process, independently of broker connections.
     let (state, state_receiver) = watch::channel(Weak::new());
     let (connection_history, connection_history_receiver) =
         watch::channel(web::ConnectionHistory::default());
+    let (daily_screen, daily_screen_receiver) = watch::channel(DailyScreen::default());
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
         args.dry_run,
         state_receiver,
         connection_history_receiver,
+        daily_screen_receiver,
     ));
 
     // Make it clear from the start that no orders will reach Interactive Brokers.
@@ -239,7 +247,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         client_id,
         &args.connection,
         connection_history,
-        async |client| run_with_connection(client, args, &state).await,
+        async |client| run_with_connection(client, &openai, args, &state, &daily_screen).await,
     )
     .await
 }
@@ -247,8 +255,10 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 // Run the control and streaming futures together on one connection.
 async fn run_with_connection(
     client: &Client,
+    openai: &OpenAIClient<OpenAIConfig>,
     args: &Args,
     state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
+    daily_screen: &watch::Sender<DailyScreen>,
 ) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
@@ -289,7 +299,9 @@ async fn run_with_connection(
     let order_updates = client.order_update_stream().await?;
     fetch_orders(client, &runtime_state).await?;
 
-    // Keep every operating loop alive until any one of them requires a reconnect.
+    // Keep every operating loop alive until any one of them requires a reconnect. The daily screen
+    // uses the screen command's defaults.
+    let screen_args = screener::Args::default();
     tokio::try_join!(
         control_loop(
             client,
@@ -303,6 +315,7 @@ async fn run_with_connection(
         stream_positions(client, &runtime_state),
         stream_tick_by_tick(client, &contract, &runtime_state),
         clear_stale_quotes(&runtime_state),
+        daily_screen::run(client, openai, &screen_args, daily_screen),
     )?;
 
     Ok(())

@@ -8,6 +8,7 @@ use async_openai::{
     },
 };
 use clap::{Args as ClapArgs, ValueEnum};
+use futures::future::join_all;
 use jiff::Timestamp;
 use serde::Deserialize;
 use std::{env, error::Error, fmt};
@@ -183,6 +184,15 @@ pub fn client() -> Result<Client<OpenAIConfig>, Box<dyn Error>> {
         .map_err(|error| format!("Unable to read {OPENAI_API_KEY_ENV_VAR}: {error}"))?;
     let config = OpenAIConfig::new().with_api_key(api_key);
     Ok(Client::with_config(config))
+}
+
+// Assess every mover at once, returning each one's assessment, or why it failed, in order.
+pub async fn assess_all<'a>(
+    client: &Client<OpenAIConfig>,
+    args: &Args,
+    movers: impl IntoIterator<Item = &'a Mover>,
+) -> Vec<Result<Assessment, Box<dyn Error>>> {
+    join_all(movers.into_iter().map(|mover| assess(client, args, mover))).await
 }
 
 // Have the model research the news behind a mover's move and judge whether the market overreacted.

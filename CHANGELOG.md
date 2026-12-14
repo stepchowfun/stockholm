@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.78] - 2026-12-13
+
+### Added
+
+- Each weekday between 10:30 and 11:00 AM Eastern, the bot screens the market and assesses every mover, retrying every 5 minutes until a screen succeeds with every assessment. The status page shows the latest results and why the last attempt failed, if it did.
+
+### Changed
+
+- The `run` subcommand now needs an OpenAI API key in the `OPENAI_API_KEY` environment variable.
+
 ## [0.2.77] - 2026-12-13
 
 ### Added

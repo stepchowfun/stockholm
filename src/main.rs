@@ -2,6 +2,7 @@ mod assessment;
 mod backtest;
 mod connection;
 mod count;
+mod daily_screen;
 mod gateway_watchdog;
 mod infer;
 mod market_data;

@@ -176,12 +176,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     if let Some(openai) = openai {
         std::io::stdout().flush()?;
         let movers = screen.gainers.iter().chain(&screen.losers);
-        let assessments = join_all(
-            movers
-                .clone()
-                .map(|mover| assessment::assess(&openai, &args.assessment, mover)),
-        )
-        .await;
+        let assessments = assessment::assess_all(&openai, &args.assessment, movers.clone()).await;
         print!("\n{}", format_assessments(movers.zip(assessments)));
     }
 
