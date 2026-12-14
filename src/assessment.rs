@@ -47,7 +47,7 @@ const SCHEMA: &str = r#"{
     },
     "explanation": {
       "type": "string",
-      "description": "One plain-text paragraph, without Markdown or links, saying why"
+      "description": "A comprehensive plain-text explanation, without Markdown or links"
     },
     "closing_price_target": {
       "type": "number",
@@ -271,9 +271,11 @@ Also estimate the price at which {symbol} will close at the end of the regular s
 Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
 
 Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
-closing price target, and the URLs of the sources you relied on. Write the explanation as one \
-paragraph of a few sentences of plain text that names the specific facts you relied on, without \
-Markdown, citations, or links, since the sources are listed separately.",
+closing price target, and the URLs of the sources you relied on. Make the explanation \
+comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
+usual volatility, and its peers, and what your closing price target is based on, naming the \
+specific facts you relied on. Write it in plain text, with paragraphs separated by blank lines and \
+without Markdown, citations, or links, since the sources are listed separately.",
     )
 }
 
