@@ -192,7 +192,7 @@ pub async fn assess_all<'a>(
     client: &Client<OpenAIConfig>,
     args: &Args,
     movers: impl IntoIterator<Item = &'a Mover>,
-) -> Vec<Result<Assessment, Box<dyn Error>>> {
+) -> Vec<Result<Assessment, Box<dyn Error + Send + Sync>>> {
     join_all(movers.into_iter().map(|mover| assess(client, args, mover))).await
 }
 
@@ -201,7 +201,7 @@ pub async fn assess(
     client: &Client<OpenAIConfig>,
     args: &Args,
     mover: &Mover,
-) -> Result<Assessment, Box<dyn Error>> {
+) -> Result<Assessment, Box<dyn Error + Send + Sync>> {
     // Let the model search the web as much as it needs, then require an answer in the schema.
     let request = CreateResponseArgs::default()
         .model(args.model.clone())

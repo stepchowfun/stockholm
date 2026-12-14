@@ -5,7 +5,6 @@ use crate::{
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
-use futures::future::LocalBoxFuture;
 use ibapi::{
     Client,
     accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
@@ -24,7 +23,10 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use tokio::sync::{RwLock, watch};
+use tokio::{
+    sync::{RwLock, watch},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 // These constants configure timing, order lifetimes, and failure recovery.
@@ -83,9 +85,10 @@ pub struct RuntimeState {
 }
 
 // This is what the control loop keeps between steps, apart from the connection's state.
-struct ControlState<'a> {
-    // The daily screen in progress, if one is, which the control loop drives between steps
-    daily_screen: Option<LocalBoxFuture<'a, ()>>,
+struct ControlState {
+    // The daily screen in progress or finished but not yet collected, if there is one. Dropping
+    // the set, as when the connection ends, cancels the screen.
+    daily_screen: JoinSet<()>,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -231,7 +234,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
 // Run the control and streaming futures together on one connection.
 async fn run_with_connection(
-    client: &Client,
+    client: &Arc<Client>,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &Args,
     state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
@@ -335,15 +338,17 @@ fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::
     Ok(contract_id)
 }
 
-// Repeat control steps until one fails, driving the work they start while waiting between them.
-async fn control_loop<'a>(
-    client: &'a Client,
-    openai: &'a OpenAIClient<OpenAIConfig>,
-    screen_args: &'a screen::Args,
-    daily_screen: &'a watch::Sender<DailyScreen>,
+// Repeat control steps until one fails.
+async fn control_loop(
+    client: &Arc<Client>,
+    openai: &OpenAIClient<OpenAIConfig>,
+    screen_args: &screen::Args,
+    daily_screen: &watch::Sender<DailyScreen>,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut control_state = ControlState { daily_screen: None };
+    let mut control_state = ControlState {
+        daily_screen: JoinSet::new(),
+    };
     loop {
         run_control_step(
             client,
@@ -354,33 +359,18 @@ async fn control_loop<'a>(
             &mut control_state,
         )
         .await?;
-
-        // Wait for the next step, driving the daily screen in progress, if there is one, and noting
-        // when it ends.
-        let delay = tokio::time::sleep(RUN_DELAY);
-        let screen_ended = if let Some(screen) = &mut control_state.daily_screen {
-            tokio::select! {
-                () = delay => false,
-                () = screen => true,
-            }
-        } else {
-            delay.await;
-            false
-        };
-        if screen_ended {
-            control_state.daily_screen = None;
-        }
+        tokio::time::sleep(RUN_DELAY).await;
     }
 }
 
 // Run one control-loop step: log the bot's status, and start the daily screen if it's due.
-async fn run_control_step<'a>(
-    client: &'a Client,
-    openai: &'a OpenAIClient<OpenAIConfig>,
-    screen_args: &'a screen::Args,
-    daily_screen: &'a watch::Sender<DailyScreen>,
+async fn run_control_step(
+    client: &Arc<Client>,
+    openai: &OpenAIClient<OpenAIConfig>,
+    screen_args: &screen::Args,
+    daily_screen: &watch::Sender<DailyScreen>,
     runtime_state: &RwLock<RuntimeState>,
-    control_state: &mut ControlState<'a>,
+    control_state: &mut ControlState,
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
     {
@@ -398,15 +388,24 @@ async fn run_control_step<'a>(
         );
     }
 
-    // Start the daily screen if it's due and one isn't already in progress. The control loop
-    // drives it from then on, so a slow screen never holds up a step.
-    if control_state.daily_screen.is_none() && daily_screen.borrow().due(Timestamp::now()) {
-        control_state.daily_screen = Some(Box::pin(daily_screen::attempt(
-            client,
-            openai,
-            screen_args,
-            daily_screen,
-        )));
+    // Collect the daily screen if it has finished. It records its own result for the status page,
+    // so only a panic needs handling, and it fails the step.
+    while let Some(result) = control_state.daily_screen.try_join_next() {
+        result?;
+    }
+
+    // Start the daily screen in the background if it's due and one isn't already in progress, so a
+    // slow screen never holds up a step.
+    if control_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+        let (client, openai, screen_args, daily_screen) = (
+            client.clone(),
+            openai.clone(),
+            screen_args.clone(),
+            daily_screen.clone(),
+        );
+        control_state.daily_screen.spawn(async move {
+            daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
+        });
     }
 
     Ok(())

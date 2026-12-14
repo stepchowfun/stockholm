@@ -14,7 +14,7 @@ use ibapi::{
     scanner::{ScannerData, ScannerSubscription},
 };
 use log::{debug, warn};
-use std::{error::Error, io::Write};
+use std::{error::Error, fmt::Display, io::Write};
 use tokio::time::{self, Duration};
 
 // These codes select US stocks on major exchanges, excluding OTC markets, and the IBKR scans that
@@ -165,7 +165,9 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         .await?;
 
     // Screen the market and print both lists.
-    let screen = screen(&client, args).await?;
+    let screen = screen(&client, args)
+        .await
+        .map_err(|error| error as Box<dyn Error>)?;
     print!(
         "{}\n{}",
         format_movers("Biggest gainers since the previous close:", &screen.gainers),
@@ -185,7 +187,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
 // Find the stocks that rose and fell the most since the previous close among those that qualify
 // under the arguments, along with a snapshot of each one's market data.
-pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error>> {
+pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error + Send + Sync>> {
     // Run both scans at once.
     let (gainers, losers) = tokio::try_join!(
         scan(client, GAINERS_SCAN_CODE, args),
@@ -204,7 +206,7 @@ async fn scan(
     client: &Client,
     scan_code: &str,
     args: &Args,
-) -> Result<Vec<Contract>, Box<dyn Error>> {
+) -> Result<Vec<Contract>, Box<dyn Error + Send + Sync>> {
     // Take the first batch of results. Dropping the subscription afterward cancels the scan.
     let mut results = client
         .scanner_subscription(&scanner_subscription(scan_code, args))
@@ -265,7 +267,7 @@ fn scanner_subscription(scan_code: &str, args: &Args) -> ScannerSubscription {
 async fn first_batch(
     results: &mut Subscription<Vec<ScannerData>>,
     scan_code: &str,
-) -> Result<Vec<ScannerData>, Box<dyn Error>> {
+) -> Result<Vec<ScannerData>, Box<dyn Error + Send + Sync>> {
     while let Some(item) = results.next().await {
         match item? {
             SubscriptionItem::Data(rows) => return Ok(rows),
@@ -360,8 +362,8 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
 // Format each mover's assessment, or why it failed, with its confidence, closing price target, and
 // the sources the model relied on. Every line of an explanation is indented under its stock, in
 // case the model wrote more than one.
-fn format_assessments<'a>(
-    assessments: impl IntoIterator<Item = (&'a Mover, Result<Assessment, Box<dyn Error>>)>,
+fn format_assessments<'a, E: Display>(
+    assessments: impl IntoIterator<Item = (&'a Mover, Result<Assessment, E>)>,
 ) -> String {
     let mut lines = vec!["Assessments:".to_owned()];
     for (mover, assessment) in assessments {
@@ -595,7 +597,7 @@ mod tests {
                         sources: vec![],
                     }),
                 ),
-                (&unknown, Err("timed out".into())),
+                (&unknown, Err("timed out")),
             ]),
             concat!(
                 "Assessments:\n",
