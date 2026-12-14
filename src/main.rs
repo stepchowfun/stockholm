@@ -1,17 +1,12 @@
 mod assessment;
-mod backtest;
 mod connection;
 mod count;
 mod daily_screen;
 mod gateway_watchdog;
-mod infer;
-mod market_data;
 mod market_hours;
-mod model;
 mod run;
 mod screen;
 mod state;
-mod train;
 mod value_parsers;
 mod web;
 
@@ -21,8 +16,7 @@ use jiff::ZonedDateTime;
 use log::LevelFilter;
 use std::{env, error::Error, io::Write, str::FromStr};
 
-// These defaults select the instrument and operational log verbosity.
-const DEFAULT_SYMBOL: &str = "AAPL";
+// This default sets the operational log verbosity.
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Debug;
 
 // Quotes and orders are routed through IBKR's smart router.
@@ -89,20 +83,11 @@ struct Cli {
 // These subcommands select the program's operating mode.
 #[derive(ClapSubcommand)]
 enum Subcommand {
-    #[command(about = "Backtest a trading strategy")]
-    Backtest(backtest::Args),
-
     #[command(about = "Run the trading bot (default)")]
     Run(run::Args),
 
-    #[command(about = "Run inference with a trained neural network")]
-    Infer(infer::Args),
-
     #[command(about = "Screen US common stocks for the biggest movers since the previous close")]
     Screen(screen::Args),
-
-    #[command(about = "Train a neural network on historical stock data")]
-    Train(train::Args),
 }
 
 // Parse the configuration and run the selected operating mode.
@@ -116,11 +101,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Decide what to do based on the subcommand.
     match cli.command {
-        Some(Subcommand::Backtest(args)) => backtest::run(&args),
         Some(Subcommand::Run(args)) => run::run(&cli.address, cli.client_id, &args).await,
-        Some(Subcommand::Infer(args)) => infer::run(&args),
         Some(Subcommand::Screen(args)) => screen::run(&cli.address, cli.client_id, &args).await,
-        Some(Subcommand::Train(args)) => train::run(&args),
         None => run::run(&cli.address, cli.client_id, &run::Args::default()).await,
     }
 }

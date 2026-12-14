@@ -6,16 +6,12 @@ use crate::{
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use ibapi::Client;
-use jiff::{Timestamp, ZonedDateTime, civil::Weekday};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Weekday};
 use log::{info, warn};
-use std::error::Error;
-use tokio::{
-    sync::watch,
-    time::{self, Duration},
-};
+use tokio::sync::watch;
 
-// The bot checks this often whether a screen is due, so this is also the delay between attempts.
-const CHECK_INTERVAL: Duration = Duration::from_mins(5);
+// A failed screen is retried after this long, if it's still due.
+const RETRY_DELAY: SignedDuration = SignedDuration::from_mins(5);
 
 // This is what the status page can see of the daily screens. It lives for the whole process, so it
 // survives reconnects but not restarts.
@@ -30,6 +26,21 @@ pub struct DailyScreen {
 
     // When the screen in progress started, if one is
     pub in_progress_since: Option<ZonedDateTime>,
+}
+
+// Decide from past screens whether another should start.
+impl DailyScreen {
+    pub fn due(&self, now: Timestamp) -> bool {
+        screen_due(
+            now,
+            self.last_success
+                .as_ref()
+                .map(|result| result.at.timestamp()),
+            self.last_error
+                .as_ref()
+                .map(|failure| failure.at.timestamp()),
+        )
+    }
 }
 
 // This guard marks a screen as in progress until the guard is dropped. A cancelled attempt drops it
@@ -77,62 +88,51 @@ pub struct AssessedMover {
     pub assessment: Assessment,
 }
 
-// Screen the market once each trading day, retrying until a screen succeeds, and record each
-// result for the status page. It only returns if the connection ends, so a failure never disturbs
-// trading on the same connection.
-pub async fn run(
+// Screen the market and assess every mover, marking the screen as in progress until it's over, and
+// record the result or why it failed for the status page.
+pub async fn attempt(
     client: &Client,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
-) -> Result<(), Box<dyn Error>> {
-    loop {
-        // Find out when the last screen succeeded, if one has.
-        let last_success = daily_screen
-            .borrow()
-            .last_success
-            .as_ref()
-            .map(|result| result.at.timestamp());
-        let now = Timestamp::now();
-
-        // Screen the market if it's due, marking it as in progress until it's over, and record the
-        // result or why it failed.
-        if screen_due(now, last_success) {
-            info!("Running the daily screen.");
-            let _in_progress = InProgress::start(daily_screen);
-            match attempt(client, openai, args).await {
-                Ok(result) => {
-                    info!("The daily screen succeeded.");
-                    daily_screen.send_modify(|daily_screen| {
-                        daily_screen.last_success = Some(result);
-                    });
-                }
-                Err(reason) => {
-                    warn!(
-                        "The daily screen failed. Retrying in {} minutes if it's still due. \
-                         Details: {reason}",
-                        CHECK_INTERVAL.as_secs() / 60,
-                    );
-                    daily_screen.send_modify(|daily_screen| {
-                        daily_screen.last_error = Some(Failure {
-                            at: ZonedDateTime::now(),
-                            reason,
-                        });
-                    });
-                }
-            }
+) {
+    info!("Running the daily screen.");
+    let _in_progress = InProgress::start(daily_screen);
+    match screen_and_assess(client, openai, args).await {
+        Ok(result) => {
+            info!("The daily screen succeeded.");
+            daily_screen.send_modify(|daily_screen| {
+                daily_screen.last_success = Some(result);
+            });
         }
-
-        // Wait until it's time to check again.
-        time::sleep(CHECK_INTERVAL).await;
+        Err(reason) => {
+            warn!(
+                "The daily screen failed. Retrying in {} minutes if it's still due. Details: \
+                 {reason}",
+                RETRY_DELAY.as_mins(),
+            );
+            daily_screen.send_modify(|daily_screen| {
+                daily_screen.last_error = Some(Failure {
+                    at: ZonedDateTime::now(),
+                    reason,
+                });
+            });
+        }
     }
 }
 
-// Say whether a screen should start: right away if none has succeeded since the bot started, so
-// there are results to look at, and otherwise on a weekday within the screening window, if none has
-// succeeded since the window opened that day. So a screen at startup earlier that day doesn't take
-// the place of the day's screen in the window.
-fn screen_due(now: Timestamp, last_success: Option<Timestamp>) -> bool {
+// Say whether a screen should start: never within the retry delay of a failure, and otherwise right
+// away if none has succeeded since the bot started, so there are results to look at, or on a
+// weekday within the screening window, if none has succeeded since the window opened that day. So a
+// screen at startup earlier that day doesn't take the place of the day's screen in the window.
+fn screen_due(
+    now: Timestamp,
+    last_success: Option<Timestamp>,
+    last_failure: Option<Timestamp>,
+) -> bool {
+    if last_failure.is_some_and(|last_failure| now < last_failure + RETRY_DELAY) {
+        return false;
+    }
     let Some(last_success) = last_success else {
         return true;
     };
@@ -146,7 +146,7 @@ fn screen_due(now: Timestamp, last_success: Option<Timestamp>) -> bool {
 
 // Screen the market and assess every mover. A screen only succeeds if every assessment does, so
 // any failure is reported, naming each stock whose assessment failed.
-async fn attempt(
+async fn screen_and_assess(
     client: &Client,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &screen::Args,
@@ -225,31 +225,31 @@ mod tests {
     fn due_at_startup() {
         // Screen right away without a success since the bot started, even outside the window on
         // a weekend, at 10:45 ET on Saturday, 2026-08-08.
-        assert!(screen_due(at(1_786_200_300_i64), None));
+        assert!(screen_due(at(1_786_200_300_i64), None, None));
     }
 
     #[test]
     fn due_within_the_window_on_weekdays() {
         // Include 10:30 ET and exclude 12:00 ET on Monday, 2026-08-10, in daylight saving time.
-        assert!(!screen_due(at(1_786_372_199_i64), Some(friday())));
-        assert!(screen_due(at(1_786_372_200_i64), Some(friday())));
-        assert!(screen_due(at(1_786_377_599_i64), Some(friday())));
-        assert!(!screen_due(at(1_786_377_600_i64), Some(friday())));
+        assert!(!screen_due(at(1_786_372_199_i64), Some(friday()), None));
+        assert!(screen_due(at(1_786_372_200_i64), Some(friday()), None));
+        assert!(screen_due(at(1_786_377_599_i64), Some(friday()), None));
+        assert!(!screen_due(at(1_786_377_600_i64), Some(friday()), None));
     }
 
     #[test]
     fn due_in_standard_time() {
         // Include 10:30 ET, which is 15:30 UTC, on Monday, 2026-01-12, in standard time.
         let previous_week = Some(at(1_767_627_000_i64));
-        assert!(!screen_due(at(1_768_231_799_i64), previous_week));
-        assert!(screen_due(at(1_768_231_800_i64), previous_week));
+        assert!(!screen_due(at(1_768_231_799_i64), previous_week, None));
+        assert!(screen_due(at(1_768_231_800_i64), previous_week, None));
     }
 
     #[test]
     fn not_due_on_weekends() {
         // Exclude 10:45 ET on Saturday, 2026-08-08, and Sunday, 2026-08-09.
-        assert!(!screen_due(at(1_786_200_300_i64), Some(friday())));
-        assert!(!screen_due(at(1_786_286_700_i64), Some(friday())));
+        assert!(!screen_due(at(1_786_200_300_i64), Some(friday()), None));
+        assert!(!screen_due(at(1_786_286_700_i64), Some(friday()), None));
     }
 
     #[test]
@@ -257,8 +257,19 @@ mod tests {
         // Exclude 10:45 ET on Monday, 2026-08-10, after a success at 10:35 ET, but not after a
         // success at startup at 9:00 ET, before the window opened.
         let now = at(1_786_373_100_i64);
-        assert!(!screen_due(now, Some(at(1_786_372_500_i64))));
-        assert!(screen_due(now, Some(at(1_786_366_800_i64))));
+        assert!(!screen_due(now, Some(at(1_786_372_500_i64)), None));
+        assert!(screen_due(now, Some(at(1_786_366_800_i64)), None));
+    }
+
+    #[test]
+    fn not_due_within_the_retry_delay_of_a_failure() {
+        // Wait 5 minutes after a failure at 10:40 ET on Monday, 2026-08-10, within the window, and
+        // after a failure at startup.
+        let failure = Some(at(1_786_372_800_i64));
+        assert!(!screen_due(at(1_786_373_099_i64), Some(friday()), failure));
+        assert!(screen_due(at(1_786_373_100_i64), Some(friday()), failure));
+        assert!(!screen_due(at(1_786_373_099_i64), None, failure));
+        assert!(screen_due(at(1_786_373_100_i64), None, failure));
     }
 
     #[test]

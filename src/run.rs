@@ -1,10 +1,7 @@
 use crate::{
-    DEFAULT_SYMBOL, SMART_EXCHANGE, assessment, connection,
+    SMART_EXCHANGE, assessment, connection,
     daily_screen::{self, DailyScreen},
-    market_hours::is_liquidating,
-    screen, state,
-    value_parsers::{parse_percent, parse_positive_percent},
-    web,
+    screen, state, web,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
@@ -12,7 +9,7 @@ use ibapi::{
     Client,
     accounts::{AccountSummaryResult, AccountSummaryTags, PositionUpdate},
     contracts::{Contract, ContractDetails},
-    market_data::IgnoreSize,
+    market_data::realtime::Quote,
     notices::{CancelReply, Notice},
     orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
     prelude::{StreamExt, Subscription, SubscriptionItem},
@@ -26,21 +23,19 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use tokio::sync::{RwLock, watch};
+use tokio::{
+    sync::{RwLock, watch},
+    task::{AbortHandle, JoinSet},
+};
 use uuid::Uuid;
 
-// These constants configure trading defaults, routing, and failure recovery.
+// These constants configure timing, order lifetimes, and failure recovery.
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
-const DEFAULT_BUYING_POWER_BUFFER: f64 = 20.0_f64;
-const DEFAULT_INITIAL_MARGIN_REQUIREMENT: f64 = 75.0_f64;
-const BUY_DISCOUNT_PERCENT: f64 = 1.0_f64;
-const SELL_MARKUP_PERCENT: f64 = 0.5_f64;
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
 const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
 const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
-const LIQUIDATION_SELL_ORDER_TTL: SignedDuration = SignedDuration::from_mins(1);
-const QUOTE_MAX_AGE: SignedDuration = SignedDuration::from_secs(30);
+const QUOTE_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
 const CANCEL_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 
@@ -51,26 +46,6 @@ const EARLY_SESSION_SERVER_VERSION: i32 = 228_i32;
 // These arguments configure the trading bot.
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Symbol whose live market data should be streamed.
-    #[arg(long, default_value = DEFAULT_SYMBOL)]
-    symbol: String,
-
-    /// Percentage of equity withheld when calculating buying power.
-    #[arg(
-        long,
-        default_value_t = DEFAULT_BUYING_POWER_BUFFER,
-        value_parser = parse_percent
-    )]
-    buying_power_buffer: f64,
-
-    /// Initial margin requirement as a percentage in the range (0, 100].
-    #[arg(
-        long,
-        default_value_t = DEFAULT_INITIAL_MARGIN_REQUIREMENT,
-        value_parser = parse_positive_percent
-    )]
-    initial_margin_requirement: f64,
-
     /// Log orders and cancellations instead of sending them, and leave the state file untouched.
     #[arg(long)]
     dry_run: bool,
@@ -88,9 +63,6 @@ pub struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
-            symbol: DEFAULT_SYMBOL.to_string(),
-            buying_power_buffer: DEFAULT_BUYING_POWER_BUFFER,
-            initial_margin_requirement: DEFAULT_INITIAL_MARGIN_REQUIREMENT,
             dry_run: false,
             web_address: DEFAULT_WEB_ADDRESS.to_string(),
             connection: connection::Args::default(),
@@ -110,9 +82,20 @@ pub struct RuntimeState {
     // It's a setting fixed for the whole run rather than state; it lives here so every function
     // that saves state can see it.
     pub dry_run: bool,
+}
 
-    // The contract this connection quotes and trades
-    pub trading_contract: Contract,
+// These are the background tasks the control steps started and haven't collected yet. Dropping
+// them, as when the connection ends, cancels them.
+#[derive(Default)]
+struct ControlTasks {
+    // The daily screen, if there is one
+    daily_screen: JoinSet<()>,
+
+    // The quote streams, each of which ends with its contract ID and why it ended
+    quote_streams: JoinSet<(i32, String)>,
+
+    // How to cancel each contract's quote stream, keyed by contract ID
+    quote_stream_handles: HashMap<i32, AbortHandle>,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -122,7 +105,8 @@ pub struct VolatileState {
     pub open_orders: BTreeMap<i32, VolatileOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes;
-    // afterward, contracts absent from the map hold no position
+    // afterward, contracts absent from the map, or with a quantity of zero after a position
+    // closes, hold no position
     pub positions: Option<BTreeMap<i32, Holding>>,
 
     // The most recently reported account equity including loan value
@@ -131,11 +115,12 @@ pub struct VolatileState {
     // The most recently reported initial margin requirement
     pub init_margin_req: Option<f64>,
 
-    // The most recent valid bid for each contract, keyed by contract ID
-    pub bids: BTreeMap<i32, Quote>,
+    // The contracts whose quotes are streamed, keyed by contract ID
+    pub quotes: BTreeMap<i32, QuotedContract>,
 
-    // The most recent valid ask for each contract, keyed by contract ID
-    pub asks: BTreeMap<i32, Quote>,
+    // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
+    // was recent enough to delay subscribing again
+    pub quote_stream_failures: BTreeMap<i32, Timestamp>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -149,14 +134,14 @@ pub struct VolatileOrder {
     // The order's limit price
     pub price: f64,
 
-    // Whether the order buys or sells shares
+    // Whether the order buys or sells
     pub side: Side,
 
-    // The number of shares filled so far
-    pub filled_shares: f64,
+    // The quantity filled so far
+    pub filled_quantity: f64,
 
-    // The number of shares still awaiting execution
-    pub remaining_shares: f64,
+    // The quantity still awaiting execution
+    pub remaining_quantity: f64,
 }
 
 // This direction distinguishes buy orders from sell orders.
@@ -181,18 +166,20 @@ pub struct Holding {
     // The contract held
     pub contract: Contract,
 
-    // The number of shares held
-    pub shares: f64,
+    // The quantity held: shares, or contracts for options, and negative for a short position
+    pub quantity: f64,
 }
 
-// This price is one side of a quote, paired with its source timestamp.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Quote {
-    // The quoted price
-    pub price: f64,
+// This contract's quotes are streamed, and its market data is kept up to date.
+pub struct QuotedContract {
+    // The contract quoted
+    pub contract: Contract,
 
-    // The source timestamp of the quote
-    pub timestamp: Timestamp,
+    // The latest market data, empty until the first update arrives
+    pub quote: Quote,
+
+    // When the latest update arrived, if one has
+    pub updated_at: Option<Timestamp>,
 }
 
 // Save the persistent state, except in a dry run, which must not disturb a live instance's file.
@@ -211,12 +198,12 @@ pub fn initial_volatile_state() -> VolatileState {
         positions: None,
         equity_with_loan_value: None,
         init_margin_req: None,
-        bids: BTreeMap::new(),
-        asks: BTreeMap::new(),
+        quotes: BTreeMap::new(),
+        quote_stream_failures: BTreeMap::new(),
     }
 }
 
-// Run the main trading loop.
+// Run the trading bot, reconnecting to IB Gateway whenever the connection ends.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
     // before it trades.
@@ -254,7 +241,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
 // Run the control and streaming futures together on one connection.
 async fn run_with_connection(
-    client: &Client,
+    client: &Arc<Client>,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &Args,
     state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
@@ -262,23 +249,6 @@ async fn run_with_connection(
 ) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
-
-    // Resolve the instrument used for quotes and order placement.
-    let mut contract = Contract::stock(&args.symbol)
-        .on_exchange(SMART_EXCHANGE)
-        .build();
-    let matches = client
-        .contract_details(&contract)
-        .subscribe()
-        .await?
-        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
-        .await?;
-    contract.contract_id = resolve_contract_id(&contract, &matches)?;
-    info!(
-        "Resolved {} to IBKR contract ID {}.",
-        contract.symbol,
-        contract.contract_id,
-    );
 
     // Load persisted state and pair it with empty state for this connection's broker details. The
     // status page can read it until it's dropped when this connection ends.
@@ -291,7 +261,6 @@ async fn run_with_connection(
         }),
         volatile: initial_volatile_state(),
         dry_run: args.dry_run,
-        trading_contract: contract.clone(),
     }));
     state.send_replace(Arc::downgrade(&runtime_state));
 
@@ -303,19 +272,28 @@ async fn run_with_connection(
     // uses the screen command's defaults.
     let screen_args = screen::Args::default();
     tokio::try_join!(
-        control_loop(
-            client,
-            &runtime_state,
-            &contract,
-            args.buying_power_buffer,
-            args.initial_margin_requirement,
-        ),
+        // Run control steps until one fails.
+        async {
+            let mut tasks = ControlTasks::default();
+            loop {
+                if let Err(error) = run_control_step(
+                    client,
+                    openai,
+                    &screen_args,
+                    daily_screen,
+                    &runtime_state,
+                    &mut tasks,
+                )
+                .await
+                {
+                    break Err::<(), _>(error);
+                }
+                tokio::time::sleep(RUN_DELAY).await;
+            }
+        },
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
         stream_positions(client, &runtime_state),
-        stream_tick_by_tick(client, &contract, &runtime_state),
-        clear_stale_quotes(&runtime_state),
-        daily_screen::run(client, openai, &screen_args, daily_screen),
     )?;
 
     Ok(())
@@ -333,6 +311,25 @@ fn require_early_session_support(server_version: i32) -> io::Result<()> {
             EARLY_SESSION_SERVER_VERSION,
         )));
     }
+
+    Ok(())
+}
+
+// Look up a contract's IBKR contract ID, which quotes and orders need.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
+async fn resolve_contract(client: &Client, contract: &mut Contract) -> Result<(), Box<dyn Error>> {
+    let matches = client
+        .contract_details(contract)
+        .subscribe()
+        .await?
+        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
+        .await?;
+    contract.contract_id = resolve_contract_id(contract, &matches)?;
+    info!(
+        "Resolved {} to IBKR contract ID {}.",
+        contract.symbol,
+        contract.contract_id,
+    );
 
     Ok(())
 }
@@ -365,25 +362,56 @@ fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::
     Ok(contract_id)
 }
 
-// Repeat control steps until one fails.
-async fn control_loop(
-    client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
-    contract: &Contract,
-    buying_power_buffer: f64,
-    initial_margin_requirement: f64,
+// Run one control-loop step: log the bot's status, stream quotes for every contract held, and
+// start the daily screen if it's due.
+async fn run_control_step(
+    client: &Arc<Client>,
+    openai: &OpenAIClient<OpenAIConfig>,
+    screen_args: &screen::Args,
+    daily_screen: &watch::Sender<DailyScreen>,
+    runtime_state: &Arc<RwLock<RuntimeState>>,
+    tasks: &mut ControlTasks,
 ) -> Result<(), Box<dyn Error>> {
-    loop {
-        run_control_step(
-            client,
-            runtime_state,
-            contract,
-            buying_power_buffer,
-            initial_margin_requirement,
-        )
-        .await?;
-        tokio::time::sleep(RUN_DELAY).await;
+    // Log the account and open orders.
+    {
+        let state = runtime_state.read().await;
+        let state = &state.volatile;
+        info!(
+            "Equity: {}; initial margin requirement: {}; open orders: {}",
+            state
+                .equity_with_loan_value
+                .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
+            state
+                .init_margin_req
+                .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
+            format_open_orders(&state.open_orders),
+        );
     }
+
+    // Keep a quote stream for every contract held.
+    reconcile_quote_streams(client, runtime_state, tasks).await?;
+
+    // Collect the daily screen if it has finished. It records its own result for the status page,
+    // so only a panic needs handling, and it fails the step.
+    while let Some(result) = tasks.daily_screen.try_join_next() {
+        result?;
+    }
+
+    // Start the daily screen in the background if it's due and one isn't already in progress, so a
+    // slow screen never holds up a step.
+    if tasks.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+        let (client, openai, screen_args, daily_screen) = (
+            client.clone(),
+            openai.clone(),
+            screen_args.clone(),
+            daily_screen.clone(),
+        );
+        tasks.daily_screen.spawn(async move {
+            daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
+        });
+    }
+
+    Ok(())
 }
 
 // Stream account summary updates across all accessible accounts.
@@ -406,7 +434,7 @@ async fn stream_account_summary(
         };
         match update {
             AccountSummaryResult::Summary(summary) => {
-                // Retain valid account metrics for use by the control loop.
+                // Retain valid account metrics for the control steps and the status page.
                 update_account_metric(runtime_state, &summary.tag, &summary.value).await?;
 
                 if summary.currency.is_empty() {
@@ -506,7 +534,7 @@ async fn stream_positions(
                         position.contract.contract_id,
                         Holding {
                             contract: position.contract,
-                            shares: position.position,
+                            quantity: position.position,
                         },
                     );
             }
@@ -522,74 +550,178 @@ async fn stream_positions(
     Err(ibapi::Error::UnexpectedEndOfStream.into())
 }
 
-// Periodically clear bid and ask prices whose source timestamps are too old.
-async fn clear_stale_quotes(runtime_state: &RwLock<RuntimeState>) -> Result<(), Box<dyn Error>> {
-    loop {
-        // Reuse the control cadence so stale prices disappear promptly after crossing the limit.
-        tokio::time::sleep(RUN_DELAY).await;
-        let mut state = runtime_state.write().await;
-        clear_stale_quote_prices(&mut state.volatile, Timestamp::now());
+// Start and stop quote streams so there's one for every contract held, after collecting the streams
+// that ended. A stream that ended unexpectedly starts again after a delay, if it's still needed.
+async fn reconcile_quote_streams(
+    client: &Arc<Client>,
+    runtime_state: &Arc<RwLock<RuntimeState>>,
+    tasks: &mut ControlTasks,
+) -> Result<(), Box<dyn Error>> {
+    // Collect the streams that ended, ignoring those cancelled in earlier steps. A panic fails the
+    // step.
+    let mut ended = Vec::new();
+    while let Some(result) = tasks.quote_streams.try_join_next_with_id() {
+        let (task_id, (contract_id, reason)) = match result {
+            Ok(ended) => ended,
+            Err(error) if error.is_cancelled() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if tasks
+            .quote_stream_handles
+            .get(&contract_id)
+            .is_some_and(|handle| handle.id() == task_id)
+        {
+            tasks.quote_stream_handles.remove(&contract_id);
+            ended.push((contract_id, reason));
+        }
     }
+
+    // Under one lock, record the failures and forget their quotes, decide which streams to start
+    // and stop, forgetting failures old enough to retry, and update the quotes to match. Each new
+    // stream gets an empty quote for it to fill in.
+    let now = Timestamp::now();
+    let (to_start, to_stop) = {
+        let mut state = runtime_state.write().await;
+        let state = &mut state.volatile;
+        for (contract_id, reason) in ended {
+            state.quotes.remove(&contract_id);
+            state.quote_stream_failures.insert(contract_id, now);
+            warn!(
+                "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
+                 still needed. Details: {reason}",
+                QUOTE_RETRY_DELAY.as_secs(),
+            );
+        }
+        state
+            .quote_stream_failures
+            .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
+        let (to_start, to_stop) = plan_quote_streams(
+            &quote_contracts(state.positions.as_ref()),
+            &tasks.quote_stream_handles.keys().copied().collect(),
+            &state.quote_stream_failures,
+        );
+        for contract_id in &to_stop {
+            state.quotes.remove(contract_id);
+        }
+        for contract in &to_start {
+            state.quotes.insert(
+                contract.contract_id,
+                QuotedContract {
+                    contract: contract.clone(),
+                    quote: Quote::default(),
+                    updated_at: None,
+                },
+            );
+        }
+        (to_start, to_stop)
+    };
+
+    // Stop the streams no longer needed.
+    for contract_id in to_stop {
+        if let Some(handle) = tasks.quote_stream_handles.remove(&contract_id) {
+            handle.abort();
+        }
+        debug!("Stopped the quote stream for contract {contract_id}.");
+    }
+
+    // Start the streams newly needed.
+    for contract in to_start {
+        let contract_id = contract.contract_id;
+        let (client, runtime_state) = (client.clone(), runtime_state.clone());
+        let handle = tasks.quote_streams.spawn(async move {
+            let reason = match stream_quotes(&client, &contract, &runtime_state).await {
+                Ok(()) => "The stream ended.".to_string(),
+                Err(error) => error.to_string(),
+            };
+            (contract_id, reason)
+        });
+        tasks.quote_stream_handles.insert(contract_id, handle);
+    }
+
+    Ok(())
 }
 
-// Stream tick-by-tick SMART bid and ask prices for the configured symbol.
-async fn stream_tick_by_tick(
+// List the contracts that need quotes, keyed by contract ID: every contract with a nonzero
+// position, routed through the smart router. There are none until the initial snapshot completes.
+fn quote_contracts(positions: Option<&BTreeMap<i32, Holding>>) -> BTreeMap<i32, Contract> {
+    positions
+        .into_iter()
+        .flatten()
+        .filter(|(_, holding)| holding.quantity.abs() > 0.0_f64)
+        .map(|(&contract_id, holding)| {
+            let mut contract = holding.contract.clone();
+            contract.exchange = SMART_EXCHANGE.into();
+            (contract_id, contract)
+        })
+        .collect()
+}
+
+// Compare the contracts that need quotes with those already streamed, returning the contracts
+// whose streams should start and the IDs of those whose streams should stop. A contract whose
+// stream recently failed waits for its retry.
+fn plan_quote_streams(
+    needed: &BTreeMap<i32, Contract>,
+    streamed: &HashSet<i32>,
+    failures: &BTreeMap<i32, Timestamp>,
+) -> (Vec<Contract>, Vec<i32>) {
+    let to_start = needed
+        .iter()
+        .filter(|(contract_id, _)| {
+            !streamed.contains(contract_id) && !failures.contains_key(contract_id)
+        })
+        .map(|(_, contract)| contract.clone())
+        .collect();
+    let mut to_stop = streamed
+        .iter()
+        .filter(|contract_id| !needed.contains_key(contract_id))
+        .copied()
+        .collect::<Vec<_>>();
+    to_stop.sort_unstable();
+    (to_start, to_stop)
+}
+
+// Stream a contract's market data into its quote until the stream fails. Its quote must already be
+// in the state, and updates stop once it's gone.
+async fn stream_quotes(
     client: &Client,
     contract: &Contract,
     runtime_state: &RwLock<RuntimeState>,
-) -> Result<(), Box<dyn Error>> {
-    // Subscribe to a continuous quote stream for the trading contract, including updates that
-    // change only a size so quotes stay fresh while prices hold steady.
-    let exchange = &contract.exchange;
-    let mut quotes = client
-        .tick_by_tick(contract)
-        .bid_ask(IgnoreSize::No)
-        .await?;
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Subscribe to streaming market data, which IBKR sends whenever a price or size changes.
+    let mut ticks = client.market_data(contract).subscribe().await?;
     debug!(
-        "Streaming tick-by-tick quotes for {} from {exchange}…",
+        "Streaming quotes for {} ({}).",
         contract.symbol,
+        contract.contract_id,
     );
 
-    // Update both sides atomically and propagate stream failures to the connection loop.
-    while let Some(item) = quotes.next().await {
-        // Skip notices and lost quotes, since each quote replaces both sides.
-        let quote = match item? {
-            SubscriptionItem::Data(quote) => quote,
+    // Fold each update into the quote, logging notices and failing on lost updates, which would
+    // leave the quote wrong until the next change.
+    while let Some(item) = ticks.next().await {
+        let tick = match item? {
+            SubscriptionItem::Data(tick) => tick,
             SubscriptionItem::Notice(notice) => {
-                debug!("Notice on tick-by-tick quotes: {notice}");
+                if notice.is_error() {
+                    warn!("Notice on quotes for {}: {notice}", contract.symbol);
+                } else {
+                    debug!("Notice on quotes for {}: {notice}", contract.symbol);
+                }
                 continue;
             }
             SubscriptionItem::Gap(gap) => {
-                warn!("Lost tick-by-tick quotes ({gap}). Continuing with the next quote.");
-                continue;
+                return Err(format!("Lost quotes for {} ({gap}).", contract.symbol).into());
             }
         };
-
-        // Convert the broker's timestamp, skipping a quote whose time is out of range.
-        let Ok(timestamp) = Timestamp::from_nanosecond(quote.time.unix_timestamp_nanos()) else {
-            warn!("Skipping a tick-by-tick quote with an invalid time: {quote:?}");
-            continue;
-        };
+        if let Some(quoted) = runtime_state
+            .write()
+            .await
+            .volatile
+            .quotes
+            .get_mut(&contract.contract_id)
         {
-            let mut state = runtime_state.write().await;
-            let state = &mut state.volatile;
-            update_quote(
-                &mut state.bids,
-                contract.contract_id,
-                quote.price_bid,
-                timestamp,
-            );
-            update_quote(
-                &mut state.asks,
-                contract.contract_id,
-                quote.price_ask,
-                timestamp,
-            );
+            quoted.quote.apply(&tick);
+            quoted.updated_at = Some(Timestamp::now());
         }
-        debug!(
-            "Tick-by-tick quote for {} ({exchange}): {quote:?}",
-            contract.symbol,
-        );
     }
 
     Err(ibapi::Error::UnexpectedEndOfStream.into())
@@ -610,104 +742,9 @@ fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Opti
     }
 }
 
-// Run one control-loop step and submit orders for currently available resources.
-async fn run_control_step(
-    client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
-    contract: &Contract,
-    buying_power_buffer: f64,
-    initial_margin_requirement: f64,
-) -> Result<(), Box<dyn Error>> {
-    // Select order lifetimes and trading behavior from the current Eastern time.
-    let liquidating = is_liquidating(Timestamp::now());
-    cancel_expired_orders(client, runtime_state, contract, liquidating).await?;
-
-    // Snapshot resources and quotes without retaining the state lock across submissions.
-    let (buying_power, bid_price, ask_price, sellable_shares) = {
-        let state = runtime_state.read().await;
-        let state = &state.volatile;
-        let open_buy_order_value = calculate_open_buy_order_value(&state.open_orders);
-        let buying_power =
-            state
-                .equity_with_loan_value
-                .zip(state.init_margin_req)
-                .map(|(equity, margin)| {
-                    calculate_buying_power(
-                        equity,
-                        margin,
-                        buying_power_buffer,
-                        initial_margin_requirement,
-                        open_buy_order_value,
-                    )
-                });
-        let reserved_sell_shares = calculate_open_sell_shares(&state.open_orders, contract);
-        let sellable_shares = state.positions.as_ref().map(|positions| {
-            let shares = positions
-                .get(&contract.contract_id)
-                .map_or(0.0_f64, |holding| holding.shares);
-            (shares - reserved_sell_shares).max(0.0_f64).floor()
-        });
-        let bid_price = state
-            .bids
-            .get(&contract.contract_id)
-            .map(|quote| quote.price);
-        let ask_price = state
-            .asks
-            .get(&contract.contract_id)
-            .map(|quote| quote.price);
-        let open_orders = format_open_orders(&state.open_orders);
-        info!(
-            concat!(
-                "Equity: {}; buying power: {}; open orders: {}; ",
-                "bid: {}; ask: {}; liquidating: {}",
-            ),
-            state
-                .equity_with_loan_value
-                .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
-            buying_power.map_or_else(|| "unavailable".to_string(), |power| power.to_string()),
-            open_orders,
-            bid_price.map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
-            ask_price.map_or_else(|| "unavailable".to_string(), |price| price.to_string()),
-            liquidating,
-        );
-        (buying_power, bid_price, ask_price, sellable_shares)
-    };
-
-    // Choose ordinary market-making limits or a liquidation limit at the ask.
-    let (buy_limit, sell_limit) = calculate_order_limits(bid_price, ask_price, liquidating);
-
-    // Use all available buying power for one whole-share discounted limit order.
-    if let (Some(buying_power), Some(limit)) = (buying_power, buy_limit)
-        && limit > 0.0_f64
-    {
-        let shares = (buying_power / limit).floor();
-        if shares >= 1.0_f64 {
-            place_limit_order(client, contract, Side::Buy, shares, limit, runtime_state).await?;
-        }
-    }
-
-    // Offer shares only after the initial position snapshot establishes inventory.
-    if let (Some(limit), Some(sellable_shares)) = (sell_limit, sellable_shares)
-        && limit > 0.0_f64
-        && sellable_shares > 0.0_f64
-    {
-        place_limit_order(
-            client,
-            contract,
-            Side::Sell,
-            sellable_shares,
-            limit,
-            runtime_state,
-        )
-        .await?;
-    }
-
-    Ok(())
-}
-
 // Format open orders consistently for the control-loop status log.
 fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
-    // Include the execution progress needed to understand reserved cash and shares, in order ID
+    // Include the execution progress needed to understand reserved cash and quantities, in order ID
     // order so repeated status lines remain easy to compare.
     let open_orders = open_orders
         .values()
@@ -717,8 +754,8 @@ fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
                 order.side,
                 order.contract.symbol,
                 order.price,
-                order.filled_shares,
-                order.remaining_shares,
+                order.filled_quantity,
+                order.remaining_quantity,
             )
         })
         .collect::<Vec<_>>()
@@ -728,11 +765,10 @@ fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
 }
 
 // Cancel expired orders whose most recent cancellation attempt is old enough to retry.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
 async fn cancel_expired_orders(
     client: &Client,
     runtime_state: &RwLock<RuntimeState>,
-    contract: &Contract,
-    liquidating: bool,
 ) -> Result<(), Box<dyn Error>> {
     // Join order representations and persist cancellation attempts under one state guard.
     let (cancellation_attempts, dry_run) = {
@@ -741,20 +777,14 @@ async fn cancel_expired_orders(
             .volatile
             .open_orders
             .iter()
-            .map(|(&order_id, order)| {
-                (
-                    order.order_ref.clone(),
-                    (order_id, order.side, order.contract.contract_id),
-                )
-            })
+            .map(|(&order_id, order)| (order.order_ref.clone(), (order_id, order.side)))
             .collect::<HashMap<_, _>>();
         let mut attempts = Vec::new();
         for order in &mut state.persistent.open_orders {
-            let Some((order_id, side, contract_id)) = volatile_orders.get(&order.order_ref) else {
+            let Some((order_id, side)) = volatile_orders.get(&order.order_ref) else {
                 continue;
             };
-            let liquidation_order = liquidating && *contract_id == contract.contract_id;
-            if cancellation_due(order, *side, liquidation_order) {
+            if cancellation_due(order, *side) {
                 order.last_cancelled_at = Some(Timestamp::now());
                 attempts.push((*order_id, order.order_ref.clone()));
             }
@@ -779,12 +809,13 @@ async fn cancel_expired_orders(
     Ok(())
 }
 
-// Place a limit order to buy or sell the requested number of shares.
+// Place a limit order to buy or sell the requested quantity.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
 async fn place_limit_order(
     client: &Client,
     contract: &Contract,
     side: Side,
-    shares: f64,
+    quantity: f64,
     limit: f64,
     runtime_state: &RwLock<RuntimeState>,
 ) -> Result<(), Box<dyn Error>> {
@@ -793,8 +824,8 @@ async fn place_limit_order(
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let builder = client.order(contract);
     let mut order = match side {
-        Side::Buy => builder.buy(shares),
-        Side::Sell => builder.sell(shares),
+        Side::Buy => builder.buy(quantity),
+        Side::Sell => builder.sell(quantity),
     }
     .limit(limit)
     .outside_rth()
@@ -805,7 +836,7 @@ async fn place_limit_order(
     // Log the order instead of recording and submitting it during a dry run.
     if runtime_state.read().await.dry_run {
         info!(
-            "Dry run: would submit limit {side} ({order_ref}): {shares} {} @ ${limit:.2}",
+            "Dry run: would submit limit {side} ({order_ref}): {quantity} {} @ ${limit:.2}",
             contract.symbol,
         );
         return Ok(());
@@ -828,8 +859,8 @@ async fn place_limit_order(
                 contract: contract.clone(),
                 price: limit,
                 side,
-                filled_shares: 0.0_f64,
-                remaining_shares: shares,
+                filled_quantity: 0.0_f64,
+                remaining_quantity: quantity,
             },
         );
         save_state(&state)?;
@@ -838,7 +869,7 @@ async fn place_limit_order(
     // Submit the order only after its state has been safely persisted.
     client.submit_order(order_id, contract, &order).await?;
     info!(
-        "Submitted limit {side} {order_id} ({order_ref}): {shares} {} @ ${limit:.2}",
+        "Submitted limit {side} {order_id} ({order_ref}): {quantity} {} @ ${limit:.2}",
         contract.symbol,
     );
 
@@ -983,8 +1014,8 @@ async fn update_open_order(
                 ));
             }
         },
-        filled_shares: data.order.filled_quantity,
-        remaining_shares: data.order.total_quantity - data.order.filled_quantity,
+        filled_quantity: data.order.filled_quantity,
+        remaining_quantity: data.order.total_quantity - data.order.filled_quantity,
     };
 
     // Refresh volatile details and persistent identifiers under one state guard.
@@ -1034,8 +1065,8 @@ async fn update_order_status(
         )
     } else {
         if let Some(order) = state.volatile.open_orders.get_mut(&status.order_id) {
-            order.filled_shares = status.filled;
-            order.remaining_shares = status.remaining;
+            order.filled_quantity = status.filled;
+            order.remaining_quantity = status.remaining;
         }
         false
     };
@@ -1111,17 +1142,25 @@ fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i6
 }
 
 // Total the notional still reserved by active buy orders.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Kept for the options strategy.")
+)]
 fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) -> f64 {
     // Reserve only the unfilled notional of orders that increase the long position.
     open_orders
         .values()
         .filter(|order| order.side == Side::Buy)
-        .map(|order| order.price * order.remaining_shares)
+        .map(|order| order.price * order.remaining_quantity)
         .sum()
 }
 
-// Total the shares still reserved by active sell orders.
-fn calculate_open_sell_shares(
+// Total the quantity still reserved by active sell orders.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Kept for the options strategy.")
+)]
+fn calculate_open_sell_quantity(
     open_orders: &BTreeMap<i32, VolatileOrder>,
     contract: &Contract,
 ) -> f64 {
@@ -1131,63 +1170,16 @@ fn calculate_open_sell_shares(
         .filter(|order| {
             order.contract.contract_id == contract.contract_id && order.side == Side::Sell
         })
-        .map(|order| order.remaining_shares)
+        .map(|order| order.remaining_quantity)
         .sum()
 }
 
-// Calculate the limits used by the current normal or liquidation behavior.
-fn calculate_order_limits(
-    bid_price: Option<f64>,
-    ask_price: Option<f64>,
-    liquidating: bool,
-) -> (Option<f64>, Option<f64>) {
-    if liquidating {
-        (None, ask_price.map(round_up_to_cent))
-    } else {
-        (
-            bid_price.map(|price| {
-                round_down_to_cent(price * (1.0_f64 - BUY_DISCOUNT_PERCENT / 100.0_f64))
-            }),
-            ask_price
-                .map(|price| round_up_to_cent(price * (1.0_f64 + SELL_MARKUP_PERCENT / 100.0_f64))),
-        )
-    }
-}
-
-// Record one side of a contract's quote, or forget it when IBKR reports no valid price.
-fn update_quote(
-    quotes: &mut BTreeMap<i32, Quote>,
-    contract_id: i32,
-    price: f64,
-    timestamp: Timestamp,
-) {
-    if price > 0.0_f64 {
-        quotes.insert(contract_id, Quote { price, timestamp });
-    } else {
-        quotes.remove(&contract_id);
-    }
-}
-
-// Clear each quote side independently once its source timestamp exceeds the age limit.
-fn clear_stale_quote_prices(state: &mut VolatileState, now: Timestamp) {
-    let cutoff = now - QUOTE_MAX_AGE;
-    state.bids.retain(|_, quote| quote.timestamp >= cutoff);
-    state.asks.retain(|_, quote| quote.timestamp >= cutoff);
-}
-
 // Determine whether an open order has expired and is eligible for another cancellation attempt.
-fn cancellation_due(order: &state::OpenOrder, side: Side, liquidating: bool) -> bool {
-    // Apply the liquidation lifetime or the normal side-specific lifetime.
-    let time_to_live = if liquidating {
-        match side {
-            Side::Buy => SignedDuration::ZERO,
-            Side::Sell => LIQUIDATION_SELL_ORDER_TTL,
-        }
-    } else {
-        match side {
-            Side::Buy => BUY_ORDER_TTL,
-            Side::Sell => SELL_ORDER_TTL,
-        }
+fn cancellation_due(order: &state::OpenOrder, side: Side) -> bool {
+    // Apply the side-specific lifetime.
+    let time_to_live = match side {
+        Side::Buy => BUY_ORDER_TTL,
+        Side::Sell => SELL_ORDER_TTL,
     };
 
     // Space repeated cancellation requests even after the order has expired.
@@ -1198,6 +1190,10 @@ fn cancellation_due(order: &state::OpenOrder, side: Side, liquidating: bool) -> 
 }
 
 // Calculate buffered buying power and round it down to the nearest cent.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Kept for the options strategy.")
+)]
 fn calculate_buying_power(
     equity_with_loan_value: f64,
     init_margin_req: f64,
@@ -1219,6 +1215,10 @@ fn round_down_to_cent(price: f64) -> f64 {
 }
 
 // Round a positive limit price up to an accepted cent boundary.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Kept for the options strategy.")
+)]
 fn round_up_to_cent(price: f64) -> f64 {
     (price * 100.0_f64).ceil() / 100.0_f64
 }
@@ -1226,12 +1226,11 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, QUOTE_MAX_AGE, Quote, RuntimeState, Side, VolatileOrder, calculate_buying_power,
-        calculate_open_buy_order_value, calculate_open_sell_shares, calculate_order_limits,
-        clear_stale_quote_prices, data_or_resync, format_open_orders, initial_volatile_state,
-        order_missing_at_ibkr, remove_open_order, require_early_session_support,
-        resolve_contract_id, round_down_to_cent, round_up_to_cent, update_account_metric,
-        update_quote,
+        Args, Holding, RuntimeState, Side, VolatileOrder, calculate_buying_power,
+        calculate_open_buy_order_value, calculate_open_sell_quantity, data_or_resync,
+        format_open_orders, initial_volatile_state, order_missing_at_ibkr, plan_quote_streams,
+        quote_contracts, remove_open_order, require_early_session_support, resolve_contract_id,
+        round_down_to_cent, round_up_to_cent, update_account_metric,
     };
     use crate::state;
     use clap::Parser;
@@ -1241,8 +1240,8 @@ mod tests {
         notices::Notice,
         prelude::{Gap, SubscriptionItem},
     };
-    use jiff::{SignedDuration, Timestamp};
-    use std::collections::BTreeMap;
+    use jiff::Timestamp;
+    use std::collections::{BTreeMap, HashSet};
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1253,13 +1252,10 @@ mod tests {
     }
 
     #[test]
-    fn default_symbol() {
-        // Confirm the run command falls back to the shared default symbol.
+    fn default_args() {
+        // Confirm the run command's defaults.
         let cli = TestCli::try_parse_from(["run"]).unwrap();
 
-        assert_eq!(cli.args.symbol, "AAPL");
-        assert!((cli.args.buying_power_buffer - 20.0_f64).abs() < f64::EPSILON);
-        assert!((cli.args.initial_margin_requirement - 75.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.dry_run);
         assert_eq!(cli.args.web_address, "127.0.0.1:8000");
     }
@@ -1270,44 +1266,6 @@ mod tests {
         let cli = TestCli::try_parse_from(["run", "--dry-run"]).unwrap();
 
         assert!(cli.args.dry_run);
-    }
-
-    #[test]
-    fn explicit_symbol() {
-        // Confirm the run command accepts an explicit symbol.
-        let cli = TestCli::try_parse_from(["run", "--symbol", "AAPL"]).unwrap();
-
-        assert_eq!(cli.args.symbol, "AAPL");
-    }
-
-    #[test]
-    fn validate_initial_margin_requirement() {
-        // Accept both interior and upper-bound percentages while rejecting invalid values.
-        let valid = TestCli::try_parse_from(["run", "--initial-margin-requirement", "100"]);
-        let zero = TestCli::try_parse_from(["run", "--initial-margin-requirement", "0"]);
-        let excessive = TestCli::try_parse_from(["run", "--initial-margin-requirement", "100.1"]);
-        let nonfinite = TestCli::try_parse_from(["run", "--initial-margin-requirement", "NaN"]);
-
-        assert!((valid.unwrap().args.initial_margin_requirement - 100.0_f64).abs() < f64::EPSILON);
-        assert!(zero.is_err());
-        assert!(excessive.is_err());
-        assert!(nonfinite.is_err());
-    }
-
-    #[test]
-    fn validate_buying_power_buffer() {
-        // Accept both buffer boundaries while rejecting out-of-range and nonfinite values.
-        let zero = TestCli::try_parse_from(["run", "--buying-power-buffer", "0"]);
-        let full = TestCli::try_parse_from(["run", "--buying-power-buffer", "100"]);
-        let excessive = TestCli::try_parse_from(["run", "--buying-power-buffer", "100.1"]);
-        let negative = TestCli::try_parse_from(["run", "--buying-power-buffer", "-1"]);
-        let nonfinite = TestCli::try_parse_from(["run", "--buying-power-buffer", "NaN"]);
-
-        assert!(zero.is_ok());
-        assert!(full.is_ok());
-        assert!(excessive.is_err());
-        assert!(negative.is_err());
-        assert!(nonfinite.is_err());
     }
 
     #[test]
@@ -1407,7 +1365,6 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            trading_contract: Contract::stock("AAPL").build(),
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
             state.persistent.open_orders.push(state::OpenOrder {
@@ -1424,8 +1381,8 @@ mod tests {
                 contract: aapl,
                 price: 10.0,
                 side: Side::Buy,
-                filled_shares: 0.0,
-                remaining_shares: 2.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 2.0,
             },
         );
 
@@ -1487,8 +1444,8 @@ mod tests {
                     contract: aapl.clone(),
                     price: 10.0,
                     side: Side::Buy,
-                    filled_shares: 3.0,
-                    remaining_shares: 2.0,
+                    filled_quantity: 3.0,
+                    remaining_quantity: 2.0,
                 },
             ),
             (
@@ -1498,8 +1455,8 @@ mod tests {
                     contract: aapl_on_arca,
                     price: 20.0,
                     side: Side::Sell,
-                    filled_shares: 0.0,
-                    remaining_shares: 4.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 4.0,
                 },
             ),
         ]);
@@ -1510,67 +1467,68 @@ mod tests {
             ..aapl.clone()
         };
         assert!((calculate_open_buy_order_value(&open_orders) - 20.0_f64).abs() < f64::EPSILON);
-        assert!((calculate_open_sell_shares(&open_orders, &aapl) - 4.0_f64).abs() < f64::EPSILON);
-        assert!(calculate_open_sell_shares(&open_orders, &other_contract).abs() < f64::EPSILON);
+        assert!((calculate_open_sell_quantity(&open_orders, &aapl) - 4.0_f64).abs() < f64::EPSILON);
+        assert!(calculate_open_sell_quantity(&open_orders, &other_contract).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn select_limits_for_current_trading_behavior() {
-        // Suppress buys and quote directly at the ask only while liquidating.
+    fn quote_every_contract_held() {
+        // Quote nothing before the initial snapshot completes.
+        assert!(quote_contracts(None).is_empty());
+
+        // Quote long and short positions, but not closed ones, through the smart router.
+        let holding = |symbol: &str, contract_id, quantity| {
+            let contract = Contract {
+                contract_id,
+                symbol: symbol.into(),
+                exchange: "".into(),
+                ..Contract::default()
+            };
+            (contract_id, Holding { contract, quantity })
+        };
+        let positions = BTreeMap::from([
+            holding("AAPL", 101_i32, 10.0_f64),
+            holding("VGT", 102_i32, 0.0_f64),
+            holding("MSFT", 103_i32, -2.0_f64),
+        ]);
+        let contracts = quote_contracts(Some(&positions));
         assert_eq!(
-            calculate_order_limits(Some(10.129_f64), Some(10.231_f64), false),
-            (Some(10.02_f64), Some(10.29_f64)),
+            contracts.keys().copied().collect::<Vec<_>>(),
+            vec![101_i32, 103_i32],
         );
-        assert_eq!(
-            calculate_order_limits(Some(10.129_f64), Some(10.231_f64), true),
-            (None, Some(10.24_f64)),
-        );
-        assert_eq!(
-            calculate_order_limits(Some(10.129_f64), None, true),
-            (None, None),
+        assert!(
+            contracts
+                .values()
+                .all(|contract| contract.exchange == "SMART"),
         );
     }
 
     #[test]
-    fn track_quotes_per_contract() {
-        // Record valid prices for two contracts without either affecting the other.
-        let now = Timestamp::UNIX_EPOCH;
-        let mut quotes = BTreeMap::new();
-        update_quote(&mut quotes, 101_i32, 10.0_f64, now);
-        update_quote(&mut quotes, 102_i32, 20.0_f64, now);
+    fn plan_quote_streams_from_differences() {
+        // Need three contracts, one of whose streams recently failed, while streaming one of them
+        // and two others.
+        let contract = |contract_id| Contract {
+            contract_id,
+            ..Contract::default()
+        };
+        let needed = BTreeMap::from([
+            (101_i32, contract(101_i32)),
+            (102_i32, contract(102_i32)),
+            (103_i32, contract(103_i32)),
+        ]);
+        let streamed = HashSet::from([101_i32, 105_i32, 104_i32]);
+        let failures = BTreeMap::from([(103_i32, Timestamp::UNIX_EPOCH)]);
+
+        // Start only the missing stream that isn't waiting to retry, and stop the others in order.
+        let (to_start, to_stop) = plan_quote_streams(&needed, &streamed, &failures);
         assert_eq!(
-            quotes.get(&101_i32),
-            Some(&Quote {
-                price: 10.0_f64,
-                timestamp: now,
-            }),
+            to_start
+                .iter()
+                .map(|contract| contract.contract_id)
+                .collect::<Vec<_>>(),
+            vec![102_i32],
         );
-
-        // Forget only the contract whose latest quote has no valid price.
-        update_quote(&mut quotes, 101_i32, 0.0_f64, now);
-        assert!(!quotes.contains_key(&101_i32));
-        assert!(quotes.contains_key(&102_i32));
-    }
-
-    #[test]
-    fn clear_only_stale_quotes() {
-        // Give each contract a bid and ask on opposite sides of the age limit.
-        let now = Timestamp::UNIX_EPOCH + SignedDuration::from_hours(1);
-        let expired = now - QUOTE_MAX_AGE - SignedDuration::from_secs(1);
-        let mut state = initial_volatile_state();
-        update_quote(&mut state.bids, 101_i32, 10.0_f64, expired);
-        update_quote(&mut state.asks, 101_i32, 10.1_f64, now);
-        update_quote(&mut state.bids, 102_i32, 20.0_f64, now);
-        update_quote(&mut state.asks, 102_i32, 20.1_f64, expired);
-
-        // Clear each stale side while keeping fresh sides, including at the exact limit.
-        update_quote(&mut state.bids, 103_i32, 30.0_f64, now - QUOTE_MAX_AGE);
-        clear_stale_quote_prices(&mut state, now);
-        assert!(!state.bids.contains_key(&101_i32));
-        assert!(state.asks.contains_key(&101_i32));
-        assert!(state.bids.contains_key(&102_i32));
-        assert!(!state.asks.contains_key(&102_i32));
-        assert!(state.bids.contains_key(&103_i32));
+        assert_eq!(to_stop, vec![104_i32, 105_i32]);
     }
 
     #[test]
@@ -1587,7 +1545,6 @@ mod tests {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            trading_contract: Contract::stock("AAPL").build(),
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
             .await
@@ -1620,8 +1577,8 @@ mod tests {
                     contract: Contract::stock("AAPL").build(),
                     price,
                     side,
-                    filled_shares: 1.0,
-                    remaining_shares: 2.0,
+                    filled_quantity: 1.0,
+                    remaining_quantity: 2.0,
                 },
             );
         }

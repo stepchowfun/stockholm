@@ -1,13 +1,13 @@
 use crate::{
     TIMESTAMP_FORMAT,
     daily_screen::{AssessedMover, DailyScreen},
-    run::{Quote, RuntimeState},
+    run::RuntimeState,
 };
 use axum::{Router, extract::State, response::Html, routing::get};
+use ibapi::contracts::Contract;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use log::{error, info};
 use std::{
-    collections::BTreeSet,
     fmt::Write,
     io,
     sync::{Arc, Weak},
@@ -338,13 +338,13 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     let volatile = &state.volatile;
     let positions = match &volatile.positions {
         Some(positions) => render_table(
-            &["Symbol", "Shares"],
+            &["Symbol", "Quantity"],
             positions
                 .values()
                 .map(|holding| {
                     vec![
-                        escape(holding.contract.symbol.as_str()),
-                        holding.shares.to_string(),
+                        escape(contract_name(&holding.contract)),
+                        holding.quantity.to_string(),
                     ]
                 })
                 .collect(),
@@ -352,31 +352,29 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
         None => "<p>Unknown until the initial snapshot completes.</p>".to_string(),
     };
 
-    // List each contract's quotes, with the time of each side and the spread when both are known.
-    // Quotes are only streamed for the trading contract, so no other symbol is known.
+    // List each streamed contract's quote, with the spread when both sides are known and when the
+    // latest update arrived.
     let quotes = render_table(
-        &["Symbol", "Bid", "Bid time", "Ask", "Ask time", "Spread"],
+        &["Symbol", "Bid", "Ask", "Spread", "Last", "Updated"],
         volatile
-            .bids
-            .keys()
-            .chain(volatile.asks.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|contract_id| {
-                let bid = volatile.bids.get(contract_id);
-                let ask = volatile.asks.get(contract_id);
-                let mut row = vec![if *contract_id == state.trading_contract.contract_id {
-                    escape(state.trading_contract.symbol.as_str())
-                } else {
-                    "Unknown".to_string()
-                }];
-                row.extend(quote_cells(bid, now));
-                row.extend(quote_cells(ask, now));
-                row.push(match (bid, ask) {
-                    (Some(bid), Some(ask)) => format!("{:.2}", ask.price - bid.price),
-                    _ => String::new(),
-                });
-                row
+            .quotes
+            .values()
+            .map(|quoted| {
+                let quote = &quoted.quote;
+                vec![
+                    escape(contract_name(&quoted.contract)),
+                    format_price(quote.bid),
+                    format_price(quote.ask),
+                    match (quote.bid, quote.ask) {
+                        (Some(bid), Some(ask)) => format!("{:.2}", ask - bid),
+                        _ => String::new(),
+                    },
+                    format_price(quote.last),
+                    quoted.updated_at.map_or_else(
+                        || "Never".to_string(),
+                        |updated_at| format_past_timestamp(updated_at, now),
+                    ),
+                ]
             })
             .collect(),
     );
@@ -410,10 +408,10 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
                         .and_then(|persistent| persistent.perm_id)
                         .map_or_else(|| "Not assigned".to_string(), |perm_id| perm_id.to_string()),
                     order.side.to_string(),
-                    escape(order.contract.symbol.as_str()),
+                    escape(contract_name(&order.contract)),
                     format!("{:.2}", order.price),
-                    order.filled_shares.to_string(),
-                    order.remaining_shares.to_string(),
+                    order.filled_quantity.to_string(),
+                    order.remaining_quantity.to_string(),
                     persistent.map_or_else(
                         || "Unknown".to_string(),
                         |persistent| format_past_timestamp(persistent.created_at, now),
@@ -582,14 +580,17 @@ fn format_amount(amount: Option<f64>) -> String {
     )
 }
 
-// Build the price and time cells for one side of a quote, which are blank without a quote.
-fn quote_cells(quote: Option<&Quote>, now: &ZonedDateTime) -> [String; 2] {
-    match quote {
-        Some(quote) => [
-            format!("{:.2}", quote.price),
-            format_past_timestamp(quote.timestamp, now),
-        ],
-        None => ["None".to_string(), String::new()],
+// Format a quoted price, which is absent while there's no quote for it.
+fn format_price(price: Option<f64>) -> String {
+    price.map_or_else(|| "None".to_string(), |price| format!("{price:.2}"))
+}
+
+// Name a contract by its local symbol, which tells options apart, or by its symbol without one.
+fn contract_name(contract: &Contract) -> &str {
+    if contract.local_symbol.is_empty() {
+        contract.symbol.as_str()
+    } else {
+        &contract.local_symbol
     }
 }
 
@@ -646,7 +647,7 @@ mod tests {
     use crate::{
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
-        run::{Holding, Quote, RuntimeState, Side, VolatileOrder, initial_volatile_state},
+        run::{Holding, QuotedContract, RuntimeState, Side, VolatileOrder, initial_volatile_state},
         screen::Mover,
         state,
     };
@@ -671,17 +672,16 @@ mod tests {
     }
 
     // Build a connection's state with every detail present: a position and a one-sided quote for
-    // the trading contract, whose symbol needs escaping, and an open order whose text needs
+    // a streamed contract, whose symbol needs escaping, and an open order whose text needs
     // escaping.
     fn example_state() -> RuntimeState {
-        let mut trading_contract = Contract::stock("P&Q").build();
-        trading_contract.contract_id = 102_i32;
+        let mut contract = Contract::stock("P&Q").build();
+        contract.contract_id = 102_i32;
         let order_ref = "stockholm:\"x\"&'y'".to_string();
         let mut state = RuntimeState {
             persistent: state::initial(),
             volatile: initial_volatile_state(),
             dry_run: false,
-            trading_contract: trading_contract.clone(),
         };
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: order_ref.clone(),
@@ -695,15 +695,18 @@ mod tests {
         volatile.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
-                contract: trading_contract,
-                shares: 12.0,
+                contract: contract.clone(),
+                quantity: 12.0,
             },
         )]));
-        volatile.bids = BTreeMap::from([(
+        let mut quote = MarketQuote::default();
+        quote.bid = Some(99.5_f64);
+        volatile.quotes = BTreeMap::from([(
             102_i32,
-            Quote {
-                price: 99.5,
-                timestamp: "2026-12-12T15:31:00Z".parse().unwrap(),
+            QuotedContract {
+                contract,
+                quote,
+                updated_at: Some("2026-12-12T15:31:00Z".parse().unwrap()),
             },
         )]);
         volatile.open_orders = BTreeMap::from([(
@@ -713,8 +716,8 @@ mod tests {
                 contract: Contract::stock("A<B>").build(),
                 price: 123.4,
                 side: Side::Buy,
-                filled_shares: 1.0,
-                remaining_shares: 2.0,
+                filled_quantity: 1.0,
+                remaining_quantity: 2.0,
             },
         )]);
         state
@@ -800,15 +803,15 @@ mod tests {
         assert!(html.contains("<dd>1234.50</dd>"));
         assert!(html.contains("<dd>67.89</dd>"));
 
-        // Confirm the position and the quote, whose time is shown in the page's time zone.
+        // Confirm the position and the quote, whose update time is shown in the page's time zone.
         assert!(html.contains(concat!("<td>P&amp;Q</td>\n", "          <td>12</td>")));
         assert!(html.contains(concat!(
             "<td>P&amp;Q</td>\n",
             "          <td>99.50</td>\n",
-            "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>\n",
             "          <td>None</td>\n",
             "          <td></td>\n",
-            "          <td></td>",
+            "          <td>None</td>\n",
+            "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>",
         )));
 
         // Confirm the escaped order row.
@@ -844,19 +847,10 @@ mod tests {
     fn render_spread() {
         // Confirm a two-sided quote shows its spread.
         let mut state = example_state();
-        state.volatile.asks.insert(
-            102_i32,
-            Quote {
-                price: 99.75,
-                timestamp: "2026-12-12T15:31:30Z".parse().unwrap(),
-            },
-        );
+        state.volatile.quotes.get_mut(&102_i32).unwrap().quote.ask = Some(99.75_f64);
         let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
-        assert!(html.contains(concat!(
-            "<td>2026-12-12 10:31:30 -05:00 (30s ago)</td>\n",
-            "          <td>0.25</td>",
-        )));
+        assert!(html.contains(concat!("<td>99.75</td>\n", "          <td>0.25</td>")));
     }
 
     #[test]
@@ -896,7 +890,7 @@ mod tests {
 
     #[test]
     fn render_rows_in_id_order() {
-        // Add a position and an ask for a contract with a lower ID than the trading contract, and
+        // Add a position and an ask for a contract with a lower ID than the streamed contract, and
         // an order with a lower ID than the existing one.
         let mut state = example_state();
         let volatile = &mut state.volatile;
@@ -906,14 +900,17 @@ mod tests {
             101_i32,
             Holding {
                 contract: other_contract.clone(),
-                shares: 5.0,
+                quantity: 5.0,
             },
         );
-        volatile.asks.insert(
+        let mut quote = MarketQuote::default();
+        quote.ask = Some(10.1_f64);
+        volatile.quotes.insert(
             101_i32,
-            Quote {
-                price: 10.1,
-                timestamp: "2026-12-12T15:31:00Z".parse().unwrap(),
+            QuotedContract {
+                contract: other_contract.clone(),
+                quote,
+                updated_at: None,
             },
         );
         volatile.open_orders.insert(
@@ -923,17 +920,17 @@ mod tests {
                 contract: other_contract,
                 price: 10.0,
                 side: Side::Sell,
-                filled_shares: 0.0,
-                remaining_shares: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
             },
         );
         let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
-        // Confirm each table lists the lower ID first, and the other contract's quote has no
-        // known symbol.
+        // Confirm each table lists the lower ID first, and a quote never updated says so.
         let position = |text| html.find(text).unwrap();
         assert!(position("<td>VGT</td>\n          <td>5</td>") < position("<td>P&amp;Q</td>"));
-        assert!(position("<td>Unknown</td>\n          <td>None</td>") < position("<td>99.50</td>"));
+        assert!(position("<td>VGT</td>\n          <td>None</td>") < position("<td>99.50</td>"));
+        assert!(html.contains("<td>Never</td>"));
         assert!(position("<td>3</td>") < position("<td>7</td>"));
         assert!(html.contains("<td>sell</td>"));
     }
@@ -943,7 +940,7 @@ mod tests {
         // Confirm empty positions, quotes, and orders are each shown as such.
         let mut state = example_state();
         state.volatile.positions = Some(BTreeMap::new());
-        state.volatile.bids.clear();
+        state.volatile.quotes.clear();
         state.volatile.open_orders.clear();
         let html = render_with_state(&state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
