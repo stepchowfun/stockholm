@@ -5,6 +5,7 @@ Wants=ib-gateway.service
 StartLimitIntervalSec=0
 
 [Service]
+EnvironmentFile=/etc/stockholm/environment
 ExecStart=/usr/local/bin/stockholm run --gateway-restart-command 'systemctl restart ib-gateway'
 Restart=always
 RestartSec=10

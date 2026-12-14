@@ -1,5 +1,7 @@
 use crate::{
-    SMART_EXCHANGE, connection,
+    SMART_EXCHANGE,
+    assessment::{self, Assessment},
+    connection,
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
@@ -12,7 +14,7 @@ use ibapi::{
     scanner::{ScannerData, ScannerSubscription},
 };
 use log::{debug, warn};
-use std::error::Error;
+use std::{error::Error, io::Write};
 use tokio::time::{self, Duration};
 
 // These codes select US stocks on major exchanges, excluding OTC markets, and the IBKR scans that
@@ -77,6 +79,15 @@ pub struct Args {
     /// Minimum average daily option volume in contracts.
     #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_OPTION_VOLUME)]
     pub min_average_option_volume: u64,
+
+    /// Have an `OpenAI` model research the news behind each move and judge whether the market
+    /// overreacted. Needs the `OPENAI_API_KEY` environment variable.
+    #[arg(long)]
+    pub assess: bool,
+
+    // These arguments configure the model, if the movers are assessed.
+    #[command(flatten)]
+    pub assessment: assessment::Args,
 }
 
 // Supply the command-line defaults to callers that don't parse arguments, such as the trading bot.
@@ -88,6 +99,8 @@ impl Default for Args {
             min_average_volume: DEFAULT_MIN_AVERAGE_VOLUME,
             max_iv_rank: DEFAULT_MAX_IV_RANK,
             min_average_option_volume: DEFAULT_MIN_AVERAGE_OPTION_VOLUME,
+            assess: false,
+            assessment: assessment::Args::default(),
         }
     }
 }
@@ -122,8 +135,16 @@ impl Mover {
     }
 }
 
-// Connect to IB Gateway, screen the market once, and print the movers.
+// Connect to IB Gateway, screen the market once, and print the movers, along with an assessment
+// of each one if asked.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+    // Set up the OpenAI client first, so a missing API key fails before the screen runs.
+    let openai = if args.assess {
+        Some(assessment::client()?)
+    } else {
+        None
+    };
+
     // Connect once, since a screen is a one-off request rather than a long-running session.
     let client = time::timeout(
         connection::CONNECT_TIMEOUT,
@@ -150,6 +171,19 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         format_movers("Biggest gainers since the previous close:", &screen.gainers),
         format_movers("Biggest losers since the previous close:", &screen.losers),
     );
+
+    // Assess every mover at once, if asked, after showing the lists, since the research is slow.
+    if let Some(openai) = openai {
+        std::io::stdout().flush()?;
+        let movers = screen.gainers.iter().chain(&screen.losers);
+        let assessments = join_all(
+            movers
+                .clone()
+                .map(|mover| assessment::assess(&openai, &args.assessment, mover)),
+        )
+        .await;
+        print!("\n{}", format_assessments(movers.zip(assessments)));
+    }
 
     Ok(())
 }
@@ -328,9 +362,44 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
     lines.join("\n") + "\n"
 }
 
+// Format each mover's assessment, or why it failed, with the sources the model relied on. Every
+// line of an explanation is indented under its stock, in case the model wrote more than one.
+fn format_assessments<'a>(
+    assessments: impl IntoIterator<Item = (&'a Mover, Result<Assessment, Box<dyn Error>>)>,
+) -> String {
+    let mut lines = vec!["Assessments:".to_owned()];
+    for (mover, assessment) in assessments {
+        let symbol = &mover.contract.symbol;
+        match assessment {
+            Ok(assessment) => {
+                lines.push(format!("  {symbol}: {}", assessment.verdict));
+                lines.extend(assessment.explanation.lines().map(|line| {
+                    if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("    {line}")
+                    }
+                }));
+                if !assessment.sources.is_empty() {
+                    lines.push("    Sources:".to_owned());
+                    for source in assessment.sources {
+                        lines.push(format!("      {source}"));
+                    }
+                }
+            }
+            Err(error) => lines.push(format!("  {symbol}: assessment failed: {error}")),
+        }
+    }
+
+    lines.join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Args, Mover, change_percent, format_movers, scanner_subscription};
+    use super::{
+        Args, Mover, change_percent, format_assessments, format_movers, scanner_subscription,
+    };
+    use crate::assessment::{Assessment, Verdict};
     use clap::Parser;
     use ibapi::{
         contracts::{Contract, TagValue},
@@ -367,6 +436,7 @@ mod tests {
         assert_eq!(cli.args.min_average_volume, 1_000_000);
         assert!((cli.args.max_iv_rank - 40.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 10_000);
+        assert!(!cli.args.assess);
     }
 
     #[test]
@@ -412,6 +482,7 @@ mod tests {
                 min_average_volume: 2_000_000,
                 max_iv_rank: 35.5_f64,
                 min_average_option_volume: 2_500,
+                ..Args::default()
             },
         );
 
@@ -490,5 +561,49 @@ mod tests {
             ),
         );
         assert_eq!(format_movers("Losers:", &[]), "Losers:\n  None\n");
+    }
+
+    #[test]
+    fn format_assessments_with_sources_and_failures() {
+        // Confirm each verdict is listed with its explanation and sources, and a failure with why.
+        let mover = |symbol| Mover {
+            contract: Contract::stock(symbol).build(),
+            quote: None,
+        };
+        let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));
+
+        assert_eq!(
+            format_assessments([
+                (
+                    &gainer,
+                    Ok(Assessment {
+                        verdict: Verdict::Overreacted,
+                        explanation: "The guidance was in line.".to_owned(),
+                        sources: vec!["https://a.example".to_owned()],
+                    }),
+                ),
+                (
+                    &loser,
+                    Ok(Assessment {
+                        verdict: Verdict::DidNotOverreact,
+                        explanation: "Earnings missed badly.\n\nGuidance was cut.".to_owned(),
+                        sources: vec![],
+                    }),
+                ),
+                (&unknown, Err("timed out".into())),
+            ]),
+            concat!(
+                "Assessments:\n",
+                "  NVDA: overreacted\n",
+                "    The guidance was in line.\n",
+                "    Sources:\n",
+                "      https://a.example\n",
+                "  AAPL: did not overreact\n",
+                "    Earnings missed badly.\n",
+                "\n",
+                "    Guidance was cut.\n",
+                "  MSFT: assessment failed: timed out\n",
+            ),
+        );
     }
 }

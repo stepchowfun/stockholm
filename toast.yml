@@ -30,12 +30,17 @@ tasks:
     description: Install system packages.
     user: root
     command: |
+      # Enable packages for both Linux release architectures.
+      dpkg --add-architecture amd64
+      dpkg --add-architecture arm64
+
       # Install the following packages:
       #
       # - build-essential       - Used to link some crates
       # - curl                  - Used for installing Tagref and Rust
       # - gcc-aarch64-linux-gnu - Used for linking the binary for AArch64
       # - gcc-x86-64-linux-gnu  - Used for linking the binary for x86-64
+      # - musl-dev              - Provides GCC wrappers and musl headers for static Linux builds
       # - ripgrep               - Used for various linting tasks
       # - shellcheck            - Used for linting shell scripts
       apt-get update
@@ -44,6 +49,8 @@ tasks:
         curl \
         gcc-aarch64-linux-gnu \
         gcc-x86-64-linux-gnu \
+        musl-dev:amd64 \
+        musl-dev:arm64 \
         ripgrep \
         shellcheck
 
@@ -255,6 +262,10 @@ tasks:
       export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-gnu-gcc
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc
+
+      # Compile native dependencies against musl for the static Linux targets.
+      export CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
+      export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
 
       # Build the project with Cargo for each Linux target.
       cargo-online build --release --target x86_64-unknown-linux-gnu

@@ -17,7 +17,7 @@ cleanup
 
 # Run the gateway.
 docker container run \
-  --env "TWS_USERID=$(cat "$HOME/ib-username")" \
+  --env "TWS_USERID=$(cat "/etc/ib-gateway/ib-username")" \
   --env 'AUTO_RESTART_TIME=06:00 PM' \
   --env ALLOW_BLIND_TRADING=yes \
   --env BYPASS_WARNING=yes \
@@ -28,9 +28,9 @@ docker container run \
   --env TRADING_MODE=live \
   --env TWOFA_TIMEOUT_ACTION=exit \
   --env TWS_ACCEPT_INCOMING=accept \
-  --env TWS_PASSWORD_FILE=/home/ibgateway/ib-password \
+  --env TWS_PASSWORD_FILE=/etc/ib-gateway/ib-password \
   --env VNC_SERVER_PASSWORD=vnc_password \
-  --mount "type=bind,src=$HOME/ib-password,dst=/home/ibgateway/ib-password,ro" \
+  --mount "type=bind,src=/etc/ib-gateway/ib-password,dst=/etc/ib-gateway/ib-password,ro" \
   --publish 127.0.0.1:4001:4003 \
   --publish 127.0.0.1:5900:5900 \
   --name "$CONTAINER_NAME" \

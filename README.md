@@ -86,13 +86,19 @@ Use the `screen` subcommand to list the US common stocks on major exchanges, exc
 stockholm --client-id 101 screen --count 10 --min-price 20
 ```
 
+Add `--assess` to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and the sources it relied on. The assessments run at once after the lists are printed and take several minutes (about 8 with the default model and reasoning effort). They need an API key in the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model and how much it reasons. By default it uses `gpt-6.3-astra`, OpenAI's most capable model, at its highest reasoning effort, `max`.
+
+```sh
+OPENAI_API_KEY=... stockholm --client-id 101 screen --assess
+```
+
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:
 
 ```sh
 ./run_ib_gateway.sh
 ```
 
-The script expects the Interactive Brokers username to be in a file called `$HOME/ib-username`, and it looks for the password in `$HOME/ib-password`.
+The script expects the Interactive Brokers username to be in a file called `/etc/ib-gateway/ib-username`, and it looks for the password in `/etc/ib-gateway/ib-password`. The gateway's container runs as user 1000, so it needs to be able to read the password file. To keep the file private, give it to that user, e.g., with `sudo chown 1000:1000 /etc/ib-gateway/ib-password && sudo chmod 400 /etc/ib-gateway/ib-password`.
 
 You probably want to run Stockholm and IB Gateway as daemons, e.g., with [launchd](https://www.launchd.info/) or [systemd](https://www.freedesktop.org/wiki/Software/systemd/). See the [Configuring your operating system to run Stockholm as a daemon](#configuring-your-operating-system-to-run-stockholm-as-a-daemon) section below for instructions.
 
@@ -149,8 +155,23 @@ sudo launchctl load /Library/LaunchDaemons/local.stockholm.plist
 
 You can view the logs with `tail -F /var/log/ib-gateway.log /var/log/stockholm.log`.
 
+launchd can't read an environment file, so to give Stockholm the `OPENAI_API_KEY` that assessments need, add it to the `EnvironmentVariables` of the installed `local.stockholm.plist`, and make that file readable only by root.
+
 #### Creating systemd services on Linux
 
 On most Linux distributions, [systemd](https://www.freedesktop.org/wiki/Software/systemd/) can be used to run Stockholm and IB Gateway as daemons. Copy [`stockholm.service`](service_configs/stockholm.service) and [`ib-gateway.service`](service_configs/ib-gateway.service) from the `service_configs` directory to `/etc/systemd/system/`, copy [`run_ib_gateway.sh`](run_ib_gateway.sh) to `/usr/local/bin/`, and make sure all three files are owned by root.
 
+The Stockholm service reads environment variables, such as the `OPENAI_API_KEY` that assessments need, from `/etc/stockholm/environment`, and it won't start without that file. Create it so that only root can read it:
+
+```sh
+sudo install -d -m 700 /etc/stockholm
+sudo sh -c 'umask 077; printf "OPENAI_API_KEY=%s\n" "sk-..." > /etc/stockholm/environment'
+```
+
 Run `sudo systemctl enable ib-gateway stockholm --now` to enable and start the services. You can view the logs with `sudo journalctl --follow --unit ib-gateway --unit stockholm`.
+
+To run a screen with assessments by hand on the server, load the same file:
+
+```sh
+sudo sh -c 'set -a; . /etc/stockholm/environment; exec stockholm --client-id 101 screen --assess'
+```
