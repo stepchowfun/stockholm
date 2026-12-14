@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The bot screens the market and assesses every mover once when it starts and each weekday between 10:30 and 11:00 AM Eastern, retrying every 5 minutes until a screen succeeds with every assessment. The status page shows the latest results, whether a screen is in progress, and the last error, if there's been one.
+- The bot screens the market and assesses every mover once when it starts and each weekday between 10:30 AM and noon Eastern, retrying every 5 minutes until a screen succeeds with every assessment. The status page shows the latest results, whether a screen is in progress, and the last error, if there's been one.
 
 ### Changed
 
 - The `run` subcommand now needs an OpenAI API key in the `OPENAI_API_KEY` environment variable.
+- An assessment now times out after 15 minutes instead of 30.
 
 ## [0.2.77] - 2026-12-13
 

@@ -25,8 +25,9 @@ const DEFAULT_REASONING_EFFORT: Effort = Effort::High;
 
 // This bounds the wait for one assessment, which includes the model's web research. At high
 // reasoning effort, ten assessments at once took under a minute, but at the highest, two took about
-// 8 minutes.
-const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(30);
+// 8 minutes. A connection that stalls without failing is only caught by this timeout, so it's short
+// enough to leave the bot time to retry within its daily screening window.
+const ASSESSMENT_TIMEOUT: Duration = Duration::from_mins(15);
 
 // This names and describes the structured output for the model.
 const SCHEMA_NAME: &str = "overreaction_assessment";

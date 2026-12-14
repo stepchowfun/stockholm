@@ -230,11 +230,11 @@ mod tests {
 
     #[test]
     fn due_within_the_window_on_weekdays() {
-        // Include 10:30 ET and exclude 11:00 ET on Monday, 2026-08-10, in daylight saving time.
+        // Include 10:30 ET and exclude 12:00 ET on Monday, 2026-08-10, in daylight saving time.
         assert!(!screen_due(at(1_786_372_199_i64), Some(friday())));
         assert!(screen_due(at(1_786_372_200_i64), Some(friday())));
-        assert!(screen_due(at(1_786_373_999_i64), Some(friday())));
-        assert!(!screen_due(at(1_786_374_000_i64), Some(friday())));
+        assert!(screen_due(at(1_786_377_599_i64), Some(friday())));
+        assert!(!screen_due(at(1_786_377_600_i64), Some(friday())));
     }
 
     #[test]
