@@ -255,6 +255,7 @@ async fn run_with_connection(
     // uses the screen command's defaults.
     let screen_args = screen::Args::default();
     tokio::try_join!(
+        control_loop(&runtime_state),
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
         stream_positions(client, &runtime_state),
@@ -326,6 +327,33 @@ fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::
     }
 
     Ok(contract_id)
+}
+
+// Repeat control steps until one fails.
+async fn control_loop(runtime_state: &RwLock<RuntimeState>) -> Result<(), Box<dyn Error>> {
+    loop {
+        run_control_step(runtime_state).await?;
+        tokio::time::sleep(RUN_DELAY).await;
+    }
+}
+
+// Run one control-loop step, which only logs the bot's status for now.
+async fn run_control_step(runtime_state: &RwLock<RuntimeState>) -> Result<(), Box<dyn Error>> {
+    // Log the account and open orders.
+    let state = runtime_state.read().await;
+    let state = &state.volatile;
+    info!(
+        "Equity: {}; initial margin requirement: {}; open orders: {}",
+        state
+            .equity_with_loan_value
+            .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
+        state
+            .init_margin_req
+            .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
+        format_open_orders(&state.open_orders),
+    );
+
+    Ok(())
 }
 
 // Stream account summary updates across all accessible accounts.
@@ -561,11 +589,7 @@ fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Opti
     }
 }
 
-// Format open orders consistently for status logs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Kept for the options strategy.")
-)]
+// Format open orders consistently for the control-loop status log.
 fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
     // Include the execution progress needed to understand reserved cash and shares, in order ID
     // order so repeated status lines remain easy to compare.
