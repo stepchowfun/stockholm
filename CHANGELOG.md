@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add `--assess` to the `screen` subcommand, which has an OpenAI model research the news behind each move on the web and judge whether the market overreacted, with an explanation and its sources. It needs the `OPENAI_API_KEY` environment variable. Use `--assessment-model` and `--assessment-reasoning-effort` to choose the model and how much it reasons, `gpt-6.3-astra` at `max` by default.
-- The sample systemd service for Stockholm reads environment variables, such as `OPENAI_API_KEY`, from `/etc/stockholm/environment` if it exists.
+- The sample systemd service for Stockholm reads environment variables, such as `OPENAI_API_KEY`, from `/etc/stockholm/environment`, and won't start without that file.
 
 ## [0.2.74] - 2026-12-13
 
