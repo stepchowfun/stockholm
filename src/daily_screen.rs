@@ -24,8 +24,9 @@ pub struct DailyScreen {
     // The most recent screen in which every mover was assessed, if any
     pub last_success: Option<ScreenResult>,
 
-    // The most recent failed attempt, if one failed after the last success
-    pub last_failure: Option<Failure>,
+    // The most recent error that made an attempt fail, if any has, kept after later successes like
+    // the connection history's last error
+    pub last_error: Option<Failure>,
 
     // When the screen in progress started, if one is
     pub in_progress_since: Option<ZonedDateTime>,
@@ -104,7 +105,6 @@ pub async fn run(
                     info!("The daily screen succeeded.");
                     daily_screen.send_modify(|daily_screen| {
                         daily_screen.last_success = Some(result);
-                        daily_screen.last_failure = None;
                     });
                 }
                 Err(reason) => {
@@ -114,7 +114,7 @@ pub async fn run(
                         CHECK_INTERVAL.as_secs() / 60,
                     );
                     daily_screen.send_modify(|daily_screen| {
-                        daily_screen.last_failure = Some(Failure {
+                        daily_screen.last_error = Some(Failure {
                             at: ZonedDateTime::now(),
                             reason,
                         });

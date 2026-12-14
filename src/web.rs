@@ -451,7 +451,7 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
 }
 
 // Build the HTML for the daily screens: when the last one succeeded, since when one has been in
-// progress if one is, why the last attempt failed if it did, and the movers the last success found,
+// progress if one is, the last error if there's been one, and the movers the last success found,
 // with each one's assessment. Everything the model wrote is escaped.
 fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
@@ -476,11 +476,11 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
         );
     }
 
-    // Say why the last attempt failed, if it did.
-    if let Some(failure) = &daily_screen.last_failure {
+    // Say what went wrong most recently, escaping the error's text.
+    if let Some(failure) = &daily_screen.last_error {
         let _ = write!(
             html,
-            "      <dt>Last failure</dt>\n      <dd>{}: {}</dd>\n",
+            "      <dt>Last error</dt>\n      <dd>{}: {}</dd>\n",
             format_past_time(&failure.at, now),
             escape(&failure.reason),
         );
@@ -1122,7 +1122,7 @@ mod tests {
         assert!(html.contains("<h2>Daily screen</h2>"));
         assert!(html.contains("<dt>Last success</dt>\n      <dd>None yet</dd>"));
         assert!(!html.contains("In progress"));
-        assert!(!html.contains("Last failure"));
+        assert!(!html.contains("Last error"));
         assert!(!html.contains("<h3>"));
     }
 
@@ -1136,7 +1136,7 @@ mod tests {
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
             }),
-            last_failure: None,
+            last_error: None,
             in_progress_since: None,
         };
         let html = render(
@@ -1186,7 +1186,7 @@ mod tests {
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
             }),
-            last_failure: Some(Failure {
+            last_error: Some(Failure {
                 at: time("2026-12-15T10:35:00-05:00[-05:00]"),
                 reason: "Assessments failed: A&B: 429 Too Many Requests".to_string(),
             }),
@@ -1201,20 +1201,20 @@ mod tests {
             &now,
         );
 
-        // Confirm the escaped failure is shown, along with the previous day's movers.
+        // Confirm the escaped error is shown, along with the previous day's movers.
         assert!(html.contains(concat!(
-            "<dt>Last failure</dt>\n",
+            "<dt>Last error</dt>\n",
             "      <dd>2026-12-15 10:35:00 -05:00 (5m ago): ",
             "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
         )));
         assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (24h 9m ago)</dd>"));
         assert!(html.contains("<td>A&amp;B</td>"));
 
-        // Confirm the retry in progress is shown, before the failure.
+        // Confirm the retry in progress is shown, before the error.
         assert!(html.contains(concat!(
             "<dt>In progress</dt>\n",
             "      <dd>Started 2026-12-15 10:40:00 -05:00 (0s ago)</dd>\n",
-            "      <dt>Last failure</dt>",
+            "      <dt>Last error</dt>",
         )));
     }
 
