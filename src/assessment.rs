@@ -40,9 +40,18 @@ const SCHEMA: &str = r#"{
       "enum": ["overreacted", "did_not_overreact"],
       "description": "Whether the market overreacted to the news behind the move"
     },
+    "confidence": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "How confident the verdict is"
+    },
     "explanation": {
       "type": "string",
       "description": "One plain-text paragraph, without Markdown or links, saying why"
+    },
+    "closing_price_target": {
+      "type": "number",
+      "description": "The price in dollars at which the stock is expected to close"
     },
     "sources": {
       "type": "array",
@@ -50,7 +59,7 @@ const SCHEMA: &str = r#"{
       "description": "URLs of the sources relied on"
     }
   },
-  "required": ["verdict", "explanation", "sources"],
+  "required": ["verdict", "confidence", "explanation", "closing_price_target", "sources"],
   "additionalProperties": false
 }"#;
 
@@ -110,13 +119,21 @@ impl From<Effort> for ReasoningEffort {
 }
 
 // This assessment is the model's judgment of one mover.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Assessment {
     // Whether the market overreacted to the news behind the move
     pub verdict: Verdict,
 
+    // How confident the model is in its verdict
+    pub confidence: Confidence,
+
     // Why the model reached its verdict
     pub explanation: String,
+
+    // The price in dollars at which the model expects the stock to close at the end of the regular
+    // session. Asking for it makes the model commit to how far the move will go, even though
+    // nothing uses it yet.
+    pub closing_price_target: f64,
 
     // The URLs of the sources the model relied on
     pub sources: Vec<String>,
@@ -136,6 +153,26 @@ impl fmt::Display for Verdict {
         f.write_str(match self {
             Verdict::Overreacted => "overreacted",
             Verdict::DidNotOverreact => "did not overreact",
+        })
+    }
+}
+
+// This level says how confident the model is in its verdict.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+// Describe a confidence level in words.
+impl fmt::Display for Confidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Confidence::Low => "low",
+            Confidence::Medium => "medium",
+            Confidence::High => "high",
         })
     }
 }
@@ -230,9 +267,13 @@ and how its peers moved.
 If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
 news is likely to last.
 
-Give your verdict, an explanation, and the URLs of the sources you relied on. Write the \
-explanation as one paragraph of a few sentences of plain text that names the specific facts you \
-relied on, without Markdown, citations, or links, since the sources are listed separately.",
+Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
+Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
+
+Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
+closing price target, and the URLs of the sources you relied on. Write the explanation as one \
+paragraph of a few sentences of plain text that names the specific facts you relied on, without \
+Markdown, citations, or links, since the sources are listed separately.",
     )
 }
 
@@ -243,7 +284,9 @@ fn parse_assessment(text: &str) -> serde_json::Result<Assessment> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Assessment, Effort, SCHEMA, Verdict, instructions, parse_assessment};
+    use super::{
+        Args, Assessment, Confidence, Effort, SCHEMA, Verdict, instructions, parse_assessment,
+    };
     use crate::screener::Mover;
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
@@ -333,44 +376,86 @@ mod tests {
     fn parse_both_verdicts() {
         // Confirm answers in the schema's shape parse into assessments.
         assert_eq!(
-            parse_assessment(
-                r#"{"verdict":"overreacted","explanation":"Why.","sources":["https://a.example"]}"#,
-            )
+            parse_assessment(concat!(
+                r#"{"verdict":"overreacted","confidence":"high","explanation":"Why.","#,
+                r#""closing_price_target":101.5,"sources":["https://a.example"]}"#,
+            ))
             .unwrap(),
             Assessment {
                 verdict: Verdict::Overreacted,
+                confidence: Confidence::High,
                 explanation: "Why.".to_owned(),
+                closing_price_target: 101.5_f64,
                 sources: vec!["https://a.example".to_owned()],
             },
         );
         assert_eq!(
-            parse_assessment(r#"{"verdict":"did_not_overreact","explanation":"","sources":[]}"#)
-                .unwrap()
-                .verdict,
+            parse_assessment(concat!(
+                r#"{"verdict":"did_not_overreact","confidence":"low","explanation":"","#,
+                r#""closing_price_target":20,"sources":[]}"#,
+            ))
+            .unwrap()
+            .verdict,
             Verdict::DidNotOverreact,
         );
     }
 
     #[test]
     fn reject_answers_outside_the_schema() {
-        // Confirm an unknown verdict or a missing field is an error rather than a guess.
-        assert!(parse_assessment(r#"{"verdict":"maybe","explanation":"","sources":[]}"#).is_err());
-        assert!(parse_assessment(r#"{"verdict":"overreacted","sources":[]}"#).is_err());
+        // Confirm an unknown verdict or confidence, a missing field, or a target that isn't a
+        // number is an error rather than a guess.
+        let answer = |verdict: &str, confidence: &str, target: &str| {
+            format!(
+                concat!(
+                    r#"{{"verdict":{},"confidence":{},"explanation":"","#,
+                    r#""closing_price_target":{},"sources":[]}}"#,
+                ),
+                verdict,
+                confidence,
+                target,
+            )
+        };
+
+        assert!(parse_assessment(&answer(r#""overreacted""#, r#""high""#, "1")).is_ok());
+        assert!(parse_assessment(&answer(r#""maybe""#, r#""high""#, "1")).is_err());
+        assert!(parse_assessment(&answer(r#""overreacted""#, r#""certain""#, "1")).is_err());
+        assert!(parse_assessment(&answer(r#""overreacted""#, r#""high""#, r#""$1""#)).is_err());
+        assert!(
+            parse_assessment(r#"{"verdict":"overreacted","explanation":"","sources":[]}"#).is_err(),
+        );
         assert!(parse_assessment("not JSON").is_err());
     }
 
     #[test]
-    fn schema_matches_the_verdicts() {
-        // Confirm the schema offers exactly the verdicts the parser accepts, and requires every
-        // field.
+    fn schema_matches_the_verdicts_and_confidence_levels() {
+        // Confirm the schema offers exactly the verdicts and confidence levels the parser accepts,
+        // and requires every field.
         let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
         for verdict in schema["properties"]["verdict"]["enum"].as_array().unwrap() {
-            let answer = format!(r#"{{"verdict":{verdict},"explanation":"","sources":[]}}"#);
-            assert!(parse_assessment(&answer).is_ok());
+            for confidence in schema["properties"]["confidence"]["enum"]
+                .as_array()
+                .unwrap()
+            {
+                let answer = format!(
+                    concat!(
+                        r#"{{"verdict":{},"confidence":{},"explanation":"","#,
+                        r#""closing_price_target":1,"sources":[]}}"#,
+                    ),
+                    verdict,
+                    confidence,
+                );
+                assert!(parse_assessment(&answer).is_ok());
+            }
         }
         assert_eq!(
             schema["required"],
-            serde_json::json!(["verdict", "explanation", "sources"]),
+            serde_json::json!([
+                "verdict",
+                "confidence",
+                "explanation",
+                "closing_price_target",
+                "sources",
+            ]),
         );
     }
 }
