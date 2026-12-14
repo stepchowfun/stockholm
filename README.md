@@ -98,7 +98,7 @@ You'll also need to start an Interactive Brokers Gateway that Stockholm can talk
 ./run_ib_gateway.sh
 ```
 
-The script expects the Interactive Brokers username to be in a file called `$HOME/ib-username`, and it looks for the password in `$HOME/ib-password`.
+The script expects the Interactive Brokers username to be in a file called `/etc/ib-gateway/ib-username`, and it looks for the password in `/etc/ib-gateway/ib-password`. The gateway's container runs as user 1000, so it needs to be able to read the password file. To keep the file private, give it to that user, e.g., with `sudo chown 1000:1000 /etc/ib-gateway/ib-password && sudo chmod 400 /etc/ib-gateway/ib-password`.
 
 You probably want to run Stockholm and IB Gateway as daemons, e.g., with [launchd](https://www.launchd.info/) or [systemd](https://www.freedesktop.org/wiki/Software/systemd/). See the [Configuring your operating system to run Stockholm as a daemon](#configuring-your-operating-system-to-run-stockholm-as-a-daemon) section below for instructions.
 
