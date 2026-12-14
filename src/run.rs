@@ -84,22 +84,18 @@ pub struct RuntimeState {
     pub dry_run: bool,
 }
 
-// This is what the control loop keeps between steps, apart from the connection's state.
-struct ControlState {
-    // The daily screen in progress or finished but not yet collected, if there is one. Dropping
-    // the set, as when the connection ends, cancels the screen.
+// These are the background tasks the control steps started and haven't collected yet. Dropping
+// them, as when the connection ends, cancels them.
+#[derive(Default)]
+struct ControlTasks {
+    // The daily screen, if there is one
     daily_screen: JoinSet<()>,
 
-    // The quote streams, each of which ends with its contract ID and why it ended. Dropping the
-    // set, as when the connection ends, cancels them.
+    // The quote streams, each of which ends with its contract ID and why it ended
     quote_streams: JoinSet<(i32, String)>,
 
     // How to cancel each contract's quote stream, keyed by contract ID
     quote_stream_handles: HashMap<i32, AbortHandle>,
-
-    // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
-    // was recent enough to delay subscribing again
-    quote_stream_failures: HashMap<i32, Timestamp>,
 }
 
 // This connection-local state tracks values that do not need to survive a restart. Its maps are
@@ -120,6 +116,10 @@ pub struct VolatileState {
 
     // The contracts whose quotes are streamed, keyed by contract ID
     pub quotes: BTreeMap<i32, QuotedContract>,
+
+    // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
+    // was recent enough to delay subscribing again
+    pub quote_stream_failures: BTreeMap<i32, Timestamp>,
 }
 
 // These connection-local details describe one open Stockholm order.
@@ -198,6 +198,7 @@ pub fn initial_volatile_state() -> VolatileState {
         equity_with_loan_value: None,
         init_margin_req: None,
         quotes: BTreeMap::new(),
+        quote_stream_failures: BTreeMap::new(),
     }
 }
 
@@ -270,7 +271,25 @@ async fn run_with_connection(
     // uses the screen command's defaults.
     let screen_args = screen::Args::default();
     tokio::try_join!(
-        control_loop(client, openai, &screen_args, daily_screen, &runtime_state),
+        // Run control steps until one fails.
+        async {
+            let mut tasks = ControlTasks::default();
+            loop {
+                if let Err(error) = run_control_step(
+                    client,
+                    openai,
+                    &screen_args,
+                    daily_screen,
+                    &runtime_state,
+                    &mut tasks,
+                )
+                .await
+                {
+                    break Err::<(), _>(error);
+                }
+                tokio::time::sleep(RUN_DELAY).await;
+            }
+        },
         stream_account_summary(client, &runtime_state),
         stream_order_updates(order_updates, &runtime_state),
         stream_positions(client, &runtime_state),
@@ -342,34 +361,6 @@ fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::
     Ok(contract_id)
 }
 
-// Repeat control steps until one fails.
-async fn control_loop(
-    client: &Arc<Client>,
-    openai: &OpenAIClient<OpenAIConfig>,
-    screen_args: &screen::Args,
-    daily_screen: &watch::Sender<DailyScreen>,
-    runtime_state: &Arc<RwLock<RuntimeState>>,
-) -> Result<(), Box<dyn Error>> {
-    let mut control_state = ControlState {
-        daily_screen: JoinSet::new(),
-        quote_streams: JoinSet::new(),
-        quote_stream_handles: HashMap::new(),
-        quote_stream_failures: HashMap::new(),
-    };
-    loop {
-        run_control_step(
-            client,
-            openai,
-            screen_args,
-            daily_screen,
-            runtime_state,
-            &mut control_state,
-        )
-        .await?;
-        tokio::time::sleep(RUN_DELAY).await;
-    }
-}
-
 // Run one control-loop step: log the bot's status, stream quotes for every contract held, and
 // start the daily screen if it's due.
 async fn run_control_step(
@@ -378,7 +369,7 @@ async fn run_control_step(
     screen_args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
     runtime_state: &Arc<RwLock<RuntimeState>>,
-    control_state: &mut ControlState,
+    tasks: &mut ControlTasks,
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
     {
@@ -397,24 +388,24 @@ async fn run_control_step(
     }
 
     // Keep a quote stream for every contract held.
-    reconcile_quote_streams(client, runtime_state, control_state).await?;
+    reconcile_quote_streams(client, runtime_state, tasks).await?;
 
     // Collect the daily screen if it has finished. It records its own result for the status page,
     // so only a panic needs handling, and it fails the step.
-    while let Some(result) = control_state.daily_screen.try_join_next() {
+    while let Some(result) = tasks.daily_screen.try_join_next() {
         result?;
     }
 
     // Start the daily screen in the background if it's due and one isn't already in progress, so a
     // slow screen never holds up a step.
-    if control_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+    if tasks.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
         let (client, openai, screen_args, daily_screen) = (
             client.clone(),
             openai.clone(),
             screen_args.clone(),
             daily_screen.clone(),
         );
-        control_state.daily_screen.spawn(async move {
+        tasks.daily_screen.spawn(async move {
             daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
         });
     }
@@ -563,84 +554,87 @@ async fn stream_positions(
 async fn reconcile_quote_streams(
     client: &Arc<Client>,
     runtime_state: &Arc<RwLock<RuntimeState>>,
-    control_state: &mut ControlState,
+    tasks: &mut ControlTasks,
 ) -> Result<(), Box<dyn Error>> {
-    // Collect the streams that ended, ignoring those cancelled below in earlier steps, and forget
-    // their quotes. A panic fails the step.
-    let now = Timestamp::now();
-    while let Some(result) = control_state.quote_streams.try_join_next_with_id() {
+    // Collect the streams that ended, ignoring those cancelled in earlier steps. A panic fails the
+    // step.
+    let mut ended = Vec::new();
+    while let Some(result) = tasks.quote_streams.try_join_next_with_id() {
         let (task_id, (contract_id, reason)) = match result {
             Ok(ended) => ended,
             Err(error) if error.is_cancelled() => continue,
             Err(error) => return Err(error.into()),
         };
-        if control_state
+        if tasks
             .quote_stream_handles
             .get(&contract_id)
             .is_some_and(|handle| handle.id() == task_id)
         {
-            control_state.quote_stream_handles.remove(&contract_id);
-            control_state.quote_stream_failures.insert(contract_id, now);
-            runtime_state
-                .write()
-                .await
-                .volatile
-                .quotes
-                .remove(&contract_id);
+            tasks.quote_stream_handles.remove(&contract_id);
+            ended.push((contract_id, reason));
+        }
+    }
+
+    // Under one lock, record the failures and forget their quotes, decide which streams to start
+    // and stop, forgetting failures old enough to retry, and update the quotes to match. Each new
+    // stream gets an empty quote for it to fill in.
+    let now = Timestamp::now();
+    let (to_start, to_stop) = {
+        let mut state = runtime_state.write().await;
+        let state = &mut state.volatile;
+        for (contract_id, reason) in ended {
+            state.quotes.remove(&contract_id);
+            state.quote_stream_failures.insert(contract_id, now);
             warn!(
                 "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
                  still needed. Details: {reason}",
                 QUOTE_RETRY_DELAY.as_secs(),
             );
         }
-    }
+        state
+            .quote_stream_failures
+            .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
+        let (to_start, to_stop) = plan_quote_streams(
+            &quote_contracts(state.positions.as_ref()),
+            &tasks.quote_stream_handles.keys().copied().collect(),
+            &state.quote_stream_failures,
+        );
+        for contract_id in &to_stop {
+            state.quotes.remove(contract_id);
+        }
+        for contract in &to_start {
+            state.quotes.insert(
+                contract.contract_id,
+                QuotedContract {
+                    contract: contract.clone(),
+                    quote: Quote::default(),
+                    updated_at: None,
+                },
+            );
+        }
+        (to_start, to_stop)
+    };
 
-    // Decide which streams to start and stop, forgetting failures old enough to retry.
-    control_state
-        .quote_stream_failures
-        .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
-    let (to_start, to_stop) = plan_quote_streams(
-        &quote_contracts(runtime_state.read().await.volatile.positions.as_ref()),
-        &control_state.quote_stream_handles.keys().copied().collect(),
-        &control_state.quote_stream_failures,
-    );
-
-    // Stop the streams no longer needed and forget their quotes.
+    // Stop the streams no longer needed.
     for contract_id in to_stop {
-        if let Some(handle) = control_state.quote_stream_handles.remove(&contract_id) {
+        if let Some(handle) = tasks.quote_stream_handles.remove(&contract_id) {
             handle.abort();
         }
-        runtime_state
-            .write()
-            .await
-            .volatile
-            .quotes
-            .remove(&contract_id);
         debug!("Stopped the quote stream for contract {contract_id}.");
     }
 
-    // Start the streams newly needed, each with an empty quote for it to fill in.
+    // Start the streams newly needed.
     for contract in to_start {
         let contract_id = contract.contract_id;
-        runtime_state.write().await.volatile.quotes.insert(
-            contract_id,
-            QuotedContract {
-                contract: contract.clone(),
-                quote: Quote::default(),
-                updated_at: None,
-            },
-        );
         let (client, runtime_state) = (client.clone(), runtime_state.clone());
-        let handle = control_state.quote_streams.spawn(async move {
+        let handle = tasks.quote_streams.spawn(async move {
             let reason = match stream_quotes(&client, &contract, &runtime_state).await {
                 Ok(()) => "The stream ended.".to_string(),
                 Err(error) => error.to_string(),
             };
             (contract_id, reason)
         });
-        control_state
-            .quote_stream_handles
-            .insert(contract_id, handle);
+        tasks.quote_stream_handles.insert(contract_id, handle);
     }
 
     Ok(())
@@ -667,7 +661,7 @@ fn quote_contracts(positions: Option<&BTreeMap<i32, Holding>>) -> BTreeMap<i32, 
 fn plan_quote_streams(
     needed: &BTreeMap<i32, Contract>,
     streamed: &HashSet<i32>,
-    failures: &HashMap<i32, Timestamp>,
+    failures: &BTreeMap<i32, Timestamp>,
 ) -> (Vec<Contract>, Vec<i32>) {
     let to_start = needed
         .iter()
@@ -1246,7 +1240,7 @@ mod tests {
         prelude::{Gap, SubscriptionItem},
     };
     use jiff::Timestamp;
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     use tokio::sync::RwLock;
 
     // This parser exposes the run arguments for focused tests.
@@ -1522,7 +1516,7 @@ mod tests {
             (103_i32, contract(103_i32)),
         ]);
         let streamed = HashSet::from([101_i32, 105_i32, 104_i32]);
-        let failures = HashMap::from([(103_i32, Timestamp::UNIX_EPOCH)]);
+        let failures = BTreeMap::from([(103_i32, Timestamp::UNIX_EPOCH)]);
 
         // Start only the missing stream that isn't waiting to retry, and stop the others in order.
         let (to_start, to_stop) = plan_quote_streams(&needed, &streamed, &failures);
