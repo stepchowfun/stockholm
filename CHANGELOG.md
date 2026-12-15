@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A screen fails if the connection to IB Gateway is lost partway through, so the bot retries the daily screen. Previously, every stock not yet checked was skipped, and the daily screen usually counted as a success with few or no stocks, so it wasn't run again that day.
+- A screen fails if Interactive Brokers doesn't answer a request about a stock, such as when a request times out or the connection is lost, so the bot retries the daily screen. Previously, the stock was skipped. If the connection was lost, so was every stock not yet checked, and the daily screen usually counted as a success with few or no stocks, so it wasn't run again that day. Stocks are still skipped when Interactive Brokers rejects a request about them.
 
 ## [0.3.4] - 2026-12-15
 

@@ -2,7 +2,7 @@ use crate::{
     SMART_EXCHANGE,
     assessment::{self, Assessment},
     connection,
-    options::{self, QuotedOption},
+    options::{self, Failure, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
@@ -14,7 +14,7 @@ use ibapi::{
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
 };
-use log::{debug, warn};
+use log::debug;
 use std::{error::Error, fmt::Display, io::Write};
 use tokio::time::{self, Duration};
 
@@ -233,8 +233,8 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
         scan(client, LOSERS_SCAN_CODE, args),
     )?;
 
-    // Keep the biggest movers in each direction whose options qualify. A lost connection fails the
-    // screen, since the stocks not yet checked would all be skipped.
+    // Keep the biggest movers in each direction whose options qualify. If IBKR doesn't answer for
+    // one of them, the whole screen fails, rather than a lower-ranked stock taking its place.
     let count = usize::from(args.count);
     let check =
         |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
@@ -367,34 +367,52 @@ async fn select_movers<E, F: Future<Output = Result<Result<Mover, SkippedMover>,
 }
 
 // Snapshot a candidate's market data and check that the option that bets against its move has a
-// tight enough spread. This only fails if the connection was lost.
+// tight enough spread. If IBKR doesn't answer, say why instead of skipping the candidate.
 async fn check_candidate(
     client: &Client,
     contract: Contract,
     right: OptionRight,
     max_option_spread: f64,
-) -> Result<Result<Mover, SkippedMover>, ibapi::Error> {
-    // Choosing a strike takes the stock's price.
-    let quote = snapshot(client, &contract).await?;
-    let option = match quote.as_ref().and_then(|quote| quote.last) {
-        Some(price) => match options::find_option(client, &contract, price, right).await {
-            Ok(option) => require_tight_spread(option, max_option_spread),
-            Err(options::Failure::Unavailable(reason)) => Err(reason),
-            Err(options::Failure::ConnectionLost(error)) => return Err(error),
-        },
-        None => Err("its price is unknown".to_owned()),
-    };
-
-    Ok(match option {
-        Ok(option) => Ok(Mover {
-            contract,
-            quote,
-            option,
-        }),
-        Err(reason) => Err(SkippedMover {
+) -> Result<Result<Mover, SkippedMover>, String> {
+    match find_mover(client, &contract, right, max_option_spread).await {
+        Ok(mover) => Ok(Ok(mover)),
+        Err(Failure::Unsuitable(reason)) => Ok(Err(SkippedMover {
             symbol: contract.symbol,
             reason,
-        }),
+        })),
+        Err(Failure::Unanswered(reason)) => {
+            Err(format!("unable to check {}: {reason}", contract.symbol))
+        }
+    }
+}
+
+// Snapshot a stock's market data and find the option that bets against its move, requiring a tight
+// enough spread.
+async fn find_mover(
+    client: &Client,
+    contract: &Contract,
+    right: OptionRight,
+    max_option_spread: f64,
+) -> Result<Mover, Failure> {
+    // Snapshot the stock's market data, since choosing a strike takes its price.
+    let ticks = client
+        .market_data(contract)
+        .fetch_snapshot(SNAPSHOT_TIMEOUT)
+        .await
+        .map_err(|error| Failure::new("unable to quote it", &error))?;
+    let quote = Quote::from_ticks(&ticks);
+    let price = quote
+        .last
+        .ok_or_else(|| Failure::Unsuitable("its price is unknown".to_owned()))?;
+
+    // Find the option and check its spread.
+    let option = options::find_option(client, contract, price, right).await?;
+    let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
+
+    Ok(Mover {
+        contract: contract.clone(),
+        quote: Some(quote),
+        option,
     })
 }
 
@@ -411,26 +429,6 @@ fn require_tight_spread(
             "the {} has a {spread:.1}% spread, over the {max_option_spread}% maximum",
             option.name(),
         ))
-    }
-}
-
-// Snapshot one stock's market data, logging any failure except a lost connection, which is
-// returned.
-async fn snapshot(client: &Client, contract: &Contract) -> Result<Option<Quote>, ibapi::Error> {
-    match client
-        .market_data(contract)
-        .fetch_snapshot(SNAPSHOT_TIMEOUT)
-        .await
-    {
-        Ok(ticks) => Ok(Some(Quote::from_ticks(&ticks))),
-        Err(error) if connection::is_lost(&error) => Err(error),
-        Err(error) => {
-            warn!(
-                "Unable to snapshot market data for {}: {error}",
-                contract.symbol,
-            );
-            Ok(None)
-        }
     }
 }
 
@@ -736,8 +734,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_selecting_movers_when_a_check_fails() {
-        // Offer 12 candidates and lose the connection while checking the 7th, counting how many
-        // are checked.
+        // Offer 12 candidates and get no answer for the 7th, counting how many are checked.
         let candidates = (0_i32..12_i32)
             .map(|rank| Contract::stock(format!("S{rank}")).build())
             .collect::<Vec<_>>();
@@ -746,7 +743,7 @@ mod tests {
             checked.set(checked.get() + 1_i32);
             let symbol = contract.symbol.to_string();
             ready(if symbol == "S6" {
-                Err("connection reset")
+                Err("timed out")
             } else {
                 Ok(Ok(mover(&symbol, None, None, None)))
             })
@@ -754,10 +751,7 @@ mod tests {
 
         // Confirm the error is returned instead of the movers found so far, and the third batch
         // isn't checked.
-        assert_eq!(
-            select_movers(candidates, 50, check).await,
-            Err("connection reset"),
-        );
+        assert_eq!(select_movers(candidates, 50, check).await, Err("timed out"));
         assert_eq!(checked.get(), 10_i32);
     }
 

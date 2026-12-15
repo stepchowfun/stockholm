@@ -1,4 +1,4 @@
-use crate::{connection, market_hours::eastern_time};
+use crate::market_hours::eastern_time;
 use futures::future::join_all;
 use ibapi::{
     Client,
@@ -30,29 +30,25 @@ const NO_CONTRACT_CODE: i32 = 200;
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-// This is why no option could be found for a stock.
+// This is why a stock or its options couldn't be checked.
+#[derive(Debug, PartialEq)]
 pub enum Failure {
-    // The stock has no suitable option, or IBKR didn't provide one, for this reason
-    Unavailable(String),
+    // IBKR's answer rules the stock out, for this reason
+    Unsuitable(String),
 
-    // The connection was lost, so no other stock's options could be found either
-    ConnectionLost(ibapi::Error),
+    // IBKR didn't answer, for this reason, so nothing is known about the stock
+    Unanswered(String),
 }
 
-// Let a description of what's wrong with a stock's options be returned with `?`.
-impl From<String> for Failure {
-    fn from(reason: String) -> Self {
-        Self::Unavailable(reason)
-    }
-}
-
-// Classify a failed request, describing what it was for if only that request failed.
+// Classify a failed request, given a description of what failed. IBKR answers a request it rejects
+// with a notice. Any other error, such as a timeout or a lost connection, means there's no answer.
 impl Failure {
-    fn new(error: ibapi::Error, description: &str) -> Self {
-        if connection::is_lost(&error) {
-            Self::ConnectionLost(error)
+    pub fn new(description: &str, error: &ibapi::Error) -> Self {
+        let reason = format!("{description}: {error}");
+        if matches!(error, ibapi::Error::Notice(_)) {
+            Self::Unsuitable(reason)
         } else {
-            Self::Unavailable(format!("{description}: {error}"))
+            Self::Unanswered(reason)
         }
     }
 }
@@ -111,11 +107,11 @@ pub async fn find_option(
         .map(|chain| (chain, expirations_in_range(&chain.expirations, today)))
         .filter(|(_, expirations)| !expirations.is_empty())
         .ok_or_else(|| {
-            format!(
+            Failure::Unsuitable(format!(
                 "no options expire {} to {} days out",
                 DAYS_TO_EXPIRATION.start(),
                 DAYS_TO_EXPIRATION.end(),
-            )
+            ))
         })?;
 
     // Quote the option closest to the stock's price for each expiration at once.
@@ -132,17 +128,7 @@ pub async fn find_option(
     }))
     .await;
 
-    // Set aside the expirations without a usable quote, unless the connection was lost.
-    let quoted = quoted
-        .into_iter()
-        .map(|result| match result {
-            Ok(option) => Ok(Ok(option)),
-            Err(Failure::Unavailable(reason)) => Ok(Err(reason)),
-            Err(failure) => Err(failure),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(tightest(quoted)?)
+    tightest(quoted)
 }
 
 // Quote the option of the given type and expiration with the first of the given strikes that's
@@ -176,10 +162,10 @@ async fn quote_option(
         }
     }
     let contract = contract.ok_or_else(|| {
-        format!(
+        Failure::Unsuitable(format!(
             "no {} near its price is listed for {expiration}",
             right_name(right),
-        )
+        ))
     })?;
 
     // Quote the option, keeping a record of its spread in the log.
@@ -188,9 +174,9 @@ async fn quote_option(
         .market_data(&contract)
         .fetch_snapshot(SNAPSHOT_TIMEOUT)
         .await
-        .map_err(|error| Failure::new(error, &format!("unable to quote the {name}")))?;
+        .map_err(|error| Failure::new(&format!("unable to quote the {name}"), &error))?;
     let option = QuotedOption::new(contract, &Quote::from_ticks(&ticks))
-        .ok_or_else(|| format!("the {name} has no bid or no ask"))?;
+        .ok_or_else(|| Failure::Unsuitable(format!("the {name} has no bid or no ask")))?;
     info!(
         "The {} {name} is ${:.2} bid, ${:.2} ask, a {:.1}% spread.",
         stock.symbol,
@@ -209,12 +195,12 @@ async fn within_listing_timeout<T>(
     time::timeout(LISTING_TIMEOUT, request)
         .await
         .map_err(|_| {
-            format!(
+            Failure::Unanswered(format!(
                 "IBKR didn't list the options within {} seconds",
                 LISTING_TIMEOUT.as_secs(),
-            )
+            ))
         })?
-        .map_err(|error| Failure::new(error, "unable to list the options"))
+        .map_err(|error| Failure::new("unable to list the options", &error))
 }
 
 // Pick the smart-routed chain of standard options. Adjusted options have chains of their own, with
@@ -259,21 +245,23 @@ fn closest_strikes(strikes: &[f64], price: f64) -> Vec<f64> {
     strikes
 }
 
-// Pick the option with the tightest spread, or say why none could be quoted.
-fn tightest(quoted: Vec<Result<QuotedOption, String>>) -> Result<QuotedOption, String> {
+// Pick the option with the tightest spread, or say why none is suitable. If IBKR didn't answer for
+// one of them, it might have been the tightest, so that's returned instead.
+fn tightest(quoted: Vec<Result<QuotedOption, Failure>>) -> Result<QuotedOption, Failure> {
     let mut options = Vec::new();
-    let mut failures = Vec::new();
+    let mut reasons = Vec::new();
     for option in quoted {
         match option {
             Ok(option) => options.push(option),
-            Err(reason) => failures.push(reason),
+            Err(Failure::Unsuitable(reason)) => reasons.push(reason),
+            Err(failure @ Failure::Unanswered(_)) => return Err(failure),
         }
     }
 
     options
         .into_iter()
         .min_by(|left, right| left.spread_percent().total_cmp(&right.spread_percent()))
-        .ok_or_else(|| failures.join("; "))
+        .ok_or_else(|| Failure::Unsuitable(reasons.join("; ")))
 }
 
 // Describe an option by its expiration, strike, and type, leaving out anything unknown.
@@ -308,11 +296,13 @@ fn right_name(right: OptionRight) -> &'static str {
 #[cfg(test)]
 pub mod tests {
     use super::{
-        QuotedOption, closest_strikes, expirations_in_range, option_name, standard_chain, tightest,
+        Failure, QuotedOption, closest_strikes, expirations_in_range, option_name, standard_chain,
+        tightest,
     };
     use ibapi::{
         contracts::{Contract, ExpirationDate, Expiry, OptionChain, OptionRight},
         market_data::realtime::Quote,
+        notices::Notice,
     };
     use jiff::civil::date;
 
@@ -333,6 +323,30 @@ pub mod tests {
             bid,
             ask,
         }
+    }
+
+    #[test]
+    fn tell_rejected_requests_from_unanswered_ones() {
+        // Confirm a notice from IBKR rules a stock out, but a timeout and a lost connection don't.
+        let notice = ibapi::Error::Notice(Notice {
+            request_id: Some(1_i32),
+            code: 354_i32,
+            message: "Not subscribed".to_owned(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        });
+        let classify = |error| Failure::new("unable to quote it", &error);
+        assert!(matches!(classify(notice), Failure::Unsuitable(_)));
+        assert_eq!(
+            classify(ibapi::Error::Timeout),
+            Failure::Unanswered(
+                "unable to quote it: timed out before the request ended".to_owned(),
+            ),
+        );
+        assert!(matches!(
+            classify(ibapi::Error::ConnectionReset),
+            Failure::Unanswered(_),
+        ));
     }
 
     #[test]
@@ -444,19 +458,24 @@ pub mod tests {
 
     #[test]
     fn choose_the_tightest_spread() {
-        // Confirm one expiration's failure doesn't matter if another can be quoted, and the reasons
-        // are given if none can.
+        // Confirm an unsuitable expiration doesn't matter if another is suitable, and the reasons
+        // are given if none is.
+        let unsuitable = |reason: &str| Err(Failure::Unsuitable(reason.to_owned()));
         let (tight, wide) = (
             quoted_put("A", 1.9_f64, 2.1_f64),
             quoted_put("A", 1.0_f64, 3.0_f64),
         );
         assert_eq!(
-            tightest(vec![Err("no bid".to_owned()), Ok(wide), Ok(tight.clone())]),
-            Ok(tight),
+            tightest(vec![unsuitable("no bid"), Ok(wide), Ok(tight.clone())]),
+            Ok(tight.clone()),
         );
         assert_eq!(
-            tightest(vec![Err("no bid".to_owned()), Err("timed out".to_owned())]),
-            Err("no bid; timed out".to_owned()),
+            tightest(vec![unsuitable("no bid"), unsuitable("not listed")]),
+            unsuitable("no bid; not listed"),
         );
+
+        // Confirm a missing answer is returned even if another expiration is suitable.
+        let unanswered = || Err(Failure::Unanswered("timed out".to_owned()));
+        assert_eq!(tightest(vec![Ok(tight), unanswered()]), unanswered());
     }
 }
