@@ -153,6 +153,15 @@ pub struct Mover {
     pub option: QuotedOption,
 }
 
+// Derive figures from a mover's market data.
+impl Mover {
+    // Compute the percentage change from the previous close to the last trade, if both are known.
+    pub fn change_percent(&self) -> Option<f64> {
+        let quote = self.quote.as_ref()?;
+        change_percent(quote.close?, quote.last?)
+    }
+}
+
 // This stock passed the scan, but not the check of the option that bets against its move.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkippedMover {
@@ -161,15 +170,6 @@ pub struct SkippedMover {
 
     // Why it was skipped
     pub reason: String,
-}
-
-// Derive figures from a mover's market data.
-impl Mover {
-    // Compute the percentage change from the previous close to the last trade, if both are known.
-    pub fn change_percent(&self) -> Option<f64> {
-        let quote = self.quote.as_ref()?;
-        change_percent(quote.close?, quote.last?)
-    }
 }
 
 // Connect to IB Gateway, screen the market once, and print the movers, along with an assessment
@@ -432,11 +432,6 @@ fn require_tight_spread(
     }
 }
 
-// Compute the percentage change from a previous close to a later price.
-fn change_percent(previous_close: f64, price: f64) -> Option<f64> {
-    (previous_close > 0.0_f64).then(|| (price / previous_close - 1.0_f64) * 100.0_f64)
-}
-
 // Format a list of movers as a table under a heading, with a dash for each unknown figure.
 fn format_movers(heading: &str, movers: &[Mover]) -> String {
     // Say so when no stock qualified rather than printing an empty table.
@@ -481,6 +476,11 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
     }
 
     lines.join("\n") + "\n"
+}
+
+// Compute the percentage change from a previous close to a later price.
+fn change_percent(previous_close: f64, price: f64) -> Option<f64> {
+    (previous_close > 0.0_f64).then(|| (price / previous_close - 1.0_f64) * 100.0_f64)
 }
 
 // Format the stocks skipped for their options, each with why.
@@ -770,39 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn format_skipped_movers() {
-        // Confirm each skipped stock is listed with why, and an empty list says so.
-        let skipped = [SkippedMover {
-            symbol: "SLS".into(),
-            reason: "no options expire 4 to 11 days out".to_owned(),
-        }];
-
-        assert_eq!(
-            format_skipped(&skipped),
-            "Skipped:\n  SLS: no options expire 4 to 11 days out\n",
-        );
-        assert_eq!(format_skipped(&[]), "Skipped:\n  None\n");
-    }
-
-    #[test]
-    fn compute_change_from_previous_close() {
-        // Confirm gains and losses are percentages and an unusable close gives no change.
-        assert!((change_percent(100.0_f64, 112.0_f64).unwrap() - 12.0_f64).abs() < 1e-9_f64);
-        assert!((change_percent(50.0_f64, 45.0_f64).unwrap() + 10.0_f64).abs() < 1e-9_f64);
-        assert!(change_percent(0.0_f64, 45.0_f64).is_none());
-        assert!(
-            mover("AAPL", None, Some(100.0_f64), None)
-                .change_percent()
-                .is_none(),
-        );
-        assert!(
-            mover("AAPL", Some(100.0_f64), None, None)
-                .change_percent()
-                .is_none(),
-        );
-    }
-
-    #[test]
     fn format_movers_as_a_table() {
         // Confirm figures are aligned, signed, and dashed when unknown.
         let movers = [
@@ -832,6 +799,39 @@ mod tests {
             ),
         );
         assert_eq!(format_movers("Losers:", &[]), "Losers:\n  None\n");
+    }
+
+    #[test]
+    fn compute_change_from_previous_close() {
+        // Confirm gains and losses are percentages and an unusable close gives no change.
+        assert!((change_percent(100.0_f64, 112.0_f64).unwrap() - 12.0_f64).abs() < 1e-9_f64);
+        assert!((change_percent(50.0_f64, 45.0_f64).unwrap() + 10.0_f64).abs() < 1e-9_f64);
+        assert!(change_percent(0.0_f64, 45.0_f64).is_none());
+        assert!(
+            mover("AAPL", None, Some(100.0_f64), None)
+                .change_percent()
+                .is_none(),
+        );
+        assert!(
+            mover("AAPL", Some(100.0_f64), None, None)
+                .change_percent()
+                .is_none(),
+        );
+    }
+
+    #[test]
+    fn format_skipped_movers() {
+        // Confirm each skipped stock is listed with why, and an empty list says so.
+        let skipped = [SkippedMover {
+            symbol: "SLS".into(),
+            reason: "no options expire 4 to 11 days out".to_owned(),
+        }];
+
+        assert_eq!(
+            format_skipped(&skipped),
+            "Skipped:\n  SLS: no options expire 4 to 11 days out\n",
+        );
+        assert_eq!(format_skipped(&[]), "Skipped:\n  None\n");
     }
 
     #[test]

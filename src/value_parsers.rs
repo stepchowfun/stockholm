@@ -1,3 +1,17 @@
+// Parse a finite nonnegative floating-point command-line argument.
+pub fn parse_nonnegative_f64(value: &str) -> Result<f64, String> {
+    parse_f64_where(value, |parsed| parsed >= 0.0_f64, "nonnegative")
+}
+
+// Parse a percentage in the inclusive range from zero to one hundred.
+pub fn parse_percent(value: &str) -> Result<f64, String> {
+    parse_f64_where(
+        value,
+        |parsed| (0.0_f64..=100.0_f64).contains(&parsed),
+        "in the range [0, 100]",
+    )
+}
+
 // Parse a finite floating-point command-line argument that satisfies `accept`, describing the
 // requirement it states in the error message otherwise.
 pub fn parse_f64_where(
@@ -11,20 +25,6 @@ pub fn parse_f64_where(
     } else {
         Err(format!("value must be finite and {requirement}"))
     }
-}
-
-// Parse a finite nonnegative floating-point command-line argument.
-pub fn parse_nonnegative_f64(value: &str) -> Result<f64, String> {
-    parse_f64_where(value, |parsed| parsed >= 0.0_f64, "nonnegative")
-}
-
-// Parse a percentage in the inclusive range from zero to one hundred.
-pub fn parse_percent(value: &str) -> Result<f64, String> {
-    parse_f64_where(
-        value,
-        |parsed| (0.0_f64..=100.0_f64).contains(&parsed),
-        "in the range [0, 100]",
-    )
 }
 
 #[cfg(test)]

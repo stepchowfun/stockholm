@@ -43,28 +43,6 @@ impl DailyScreen {
     }
 }
 
-// This guard marks a screen as in progress until the guard is dropped. A cancelled attempt drops it
-// too, as when its connection ends, so the mark never outlives the attempt.
-struct InProgress<'a>(&'a watch::Sender<DailyScreen>);
-
-// Mark a screen as in progress from now on.
-impl<'a> InProgress<'a> {
-    fn start(daily_screen: &'a watch::Sender<DailyScreen>) -> Self {
-        daily_screen.send_modify(|daily_screen| {
-            daily_screen.in_progress_since = Some(ZonedDateTime::now());
-        });
-        Self(daily_screen)
-    }
-}
-
-// Clear the mark once the screen is over, however it ended.
-impl Drop for InProgress<'_> {
-    fn drop(&mut self) {
-        self.0
-            .send_modify(|daily_screen| daily_screen.in_progress_since = None);
-    }
-}
-
 // This screen found the biggest movers and assessed every one of them.
 #[derive(Clone)]
 pub struct ScreenResult {
@@ -89,6 +67,51 @@ pub struct AssessedMover {
 
     // The model's judgment of its move
     pub assessment: Assessment,
+}
+
+// This guard marks a screen as in progress until the guard is dropped. A cancelled attempt drops it
+// too, as when its connection ends, so the mark never outlives the attempt.
+struct InProgress<'a>(&'a watch::Sender<DailyScreen>);
+
+// Mark a screen as in progress from now on.
+impl<'a> InProgress<'a> {
+    fn start(daily_screen: &'a watch::Sender<DailyScreen>) -> Self {
+        daily_screen.send_modify(|daily_screen| {
+            daily_screen.in_progress_since = Some(ZonedDateTime::now());
+        });
+        Self(daily_screen)
+    }
+}
+
+// Clear the mark once the screen is over, however it ended.
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|daily_screen| daily_screen.in_progress_since = None);
+    }
+}
+
+// Say whether a screen should start: never within the retry delay of a failure, and otherwise right
+// away if none has succeeded since the bot started, so there are results to look at, or on a
+// weekday within the screening window, if none has succeeded since the window opened that day. So a
+// screen at startup earlier that day doesn't take the place of the day's screen in the window.
+fn screen_due(
+    now: Timestamp,
+    last_success: Option<Timestamp>,
+    last_failure: Option<Timestamp>,
+) -> bool {
+    if last_failure.is_some_and(|last_failure| now < last_failure + RETRY_DELAY) {
+        return false;
+    }
+    let Some(last_success) = last_success else {
+        return true;
+    };
+    let now = eastern_time(now);
+
+    !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
+        && now.time() >= DAILY_SCREEN_START_TIME
+        && now.time() < DAILY_SCREEN_END_TIME
+        && eastern_time(last_success) < now.date().to_datetime(DAILY_SCREEN_START_TIME)
 }
 
 // Screen the market and assess every mover, marking the screen as in progress until it's over, and
@@ -122,29 +145,6 @@ pub async fn attempt(
             });
         }
     }
-}
-
-// Say whether a screen should start: never within the retry delay of a failure, and otherwise right
-// away if none has succeeded since the bot started, so there are results to look at, or on a
-// weekday within the screening window, if none has succeeded since the window opened that day. So a
-// screen at startup earlier that day doesn't take the place of the day's screen in the window.
-fn screen_due(
-    now: Timestamp,
-    last_success: Option<Timestamp>,
-    last_failure: Option<Timestamp>,
-) -> bool {
-    if last_failure.is_some_and(|last_failure| now < last_failure + RETRY_DELAY) {
-        return false;
-    }
-    let Some(last_success) = last_success else {
-        return true;
-    };
-    let now = eastern_time(now);
-
-    !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
-        && now.time() >= DAILY_SCREEN_START_TIME
-        && now.time() < DAILY_SCREEN_END_TIME
-        && eastern_time(last_success) < now.date().to_datetime(DAILY_SCREEN_START_TIME)
 }
 
 // Screen the market and assess every mover. A screen only succeeds if every assessment does, so
