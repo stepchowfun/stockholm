@@ -2,11 +2,11 @@ use crate::{
     SMART_EXCHANGE,
     assessment::{self, Assessment},
     connection,
-    options::{self, QuotedOption},
+    options::{self, Failure, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
-use futures::future::join_all;
+use futures::future::try_join_all;
 use ibapi::{
     Client,
     contracts::{Contract, OptionRight, Symbol, TagValue},
@@ -14,7 +14,7 @@ use ibapi::{
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
 };
-use log::{debug, warn};
+use log::debug;
 use std::{error::Error, fmt::Display, io::Write};
 use tokio::time::{self, Duration};
 
@@ -233,14 +233,15 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
         scan(client, LOSERS_SCAN_CODE, args),
     )?;
 
-    // Keep the biggest movers in each direction whose options qualify.
+    // Keep the biggest movers in each direction whose options qualify. If IBKR doesn't answer for
+    // one of them, the whole screen fails, rather than a lower-ranked stock taking its place.
     let count = usize::from(args.count);
     let check =
         |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
-    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::join!(
+    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
         select_movers(gainers, count, check(OptionRight::Put)),
         select_movers(losers, count, check(OptionRight::Call)),
-    );
+    )?;
 
     Ok(Screen {
         gainers,
@@ -334,12 +335,12 @@ async fn first_batch(
 }
 
 // Check candidates in rank order, a batch at a time, until enough qualify. Return those, along with
-// every one that didn't.
-async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
+// every one that didn't, or the first error that kept a candidate from being checked.
+async fn select_movers<E, F: Future<Output = Result<Result<Mover, SkippedMover>, E>>>(
     candidates: Vec<Contract>,
     count: usize,
     check: impl Fn(Contract) -> F,
-) -> (Vec<Mover>, Vec<SkippedMover>) {
+) -> Result<(Vec<Mover>, Vec<SkippedMover>), E> {
     // Stop as soon as a batch brings the number of movers up to the count.
     let mut movers = Vec::new();
     let mut skipped = Vec::new();
@@ -352,7 +353,7 @@ async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
         if batch.is_empty() {
             break;
         }
-        for result in join_all(batch.into_iter().map(&check)).await {
+        for result in try_join_all(batch.into_iter().map(&check)).await? {
             match result {
                 Ok(mover) => movers.push(mover),
                 Err(skip) => skipped.push(skip),
@@ -362,37 +363,57 @@ async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
 
     // Drop the lowest-ranked movers if the last batch brought too many.
     movers.truncate(count);
-    (movers, skipped)
+    Ok((movers, skipped))
 }
 
 // Snapshot a candidate's market data and check that the option that bets against its move has a
-// tight enough spread.
+// tight enough spread. If IBKR doesn't answer, say why instead of skipping the candidate.
 async fn check_candidate(
     client: &Client,
     contract: Contract,
     right: OptionRight,
     max_option_spread: f64,
-) -> Result<Mover, SkippedMover> {
-    // Choosing a strike takes the stock's price.
-    let quote = snapshot(client, &contract).await;
-    let option = match quote.as_ref().and_then(|quote| quote.last) {
-        Some(price) => options::find_option(client, &contract, price, right)
-            .await
-            .and_then(|option| require_tight_spread(option, max_option_spread)),
-        None => Err("its price is unknown".to_owned()),
-    };
-
-    match option {
-        Ok(option) => Ok(Mover {
-            contract,
-            quote,
-            option,
-        }),
-        Err(reason) => Err(SkippedMover {
+) -> Result<Result<Mover, SkippedMover>, String> {
+    match find_mover(client, &contract, right, max_option_spread).await {
+        Ok(mover) => Ok(Ok(mover)),
+        Err(Failure::Unsuitable(reason)) => Ok(Err(SkippedMover {
             symbol: contract.symbol,
             reason,
-        }),
+        })),
+        Err(Failure::Unanswered(reason)) => {
+            Err(format!("unable to check {}: {reason}", contract.symbol))
+        }
     }
+}
+
+// Snapshot a stock's market data and find the option that bets against its move, requiring a tight
+// enough spread.
+async fn find_mover(
+    client: &Client,
+    contract: &Contract,
+    right: OptionRight,
+    max_option_spread: f64,
+) -> Result<Mover, Failure> {
+    // Snapshot the stock's market data, since choosing a strike takes its price.
+    let ticks = client
+        .market_data(contract)
+        .fetch_snapshot(SNAPSHOT_TIMEOUT)
+        .await
+        .map_err(|error| Failure::new("unable to quote it", &error))?;
+    let quote = Quote::from_ticks(&ticks);
+    let price = quote
+        .last
+        .ok_or_else(|| Failure::Unsuitable("its price is unknown".to_owned()))?;
+
+    // Find the option and check its spread.
+    let option = options::find_option(client, contract, price, right).await?;
+    let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
+
+    Ok(Mover {
+        contract: contract.clone(),
+        quote: Some(quote),
+        option,
+    })
 }
 
 // Accept an option if its spread is at most the maximum, or say how wide it is.
@@ -408,24 +429,6 @@ fn require_tight_spread(
             "the {} has a {spread:.1}% spread, over the {max_option_spread}% maximum",
             option.name(),
         ))
-    }
-}
-
-// Snapshot one stock's market data, logging any failure.
-async fn snapshot(client: &Client, contract: &Contract) -> Option<Quote> {
-    match client
-        .market_data(contract)
-        .fetch_snapshot(SNAPSHOT_TIMEOUT)
-        .await
-    {
-        Ok(ticks) => Some(Quote::from_ticks(&ticks)),
-        Err(error) => {
-            warn!(
-                "Unable to snapshot market data for {}: {error}",
-                contract.symbol,
-            );
-            None
-        }
     }
 }
 
@@ -546,7 +549,11 @@ mod tests {
         contracts::{Contract, TagValue},
         market_data::realtime::Quote,
     };
-    use std::{cell::RefCell, future::ready};
+    use std::{
+        cell::{Cell, RefCell},
+        convert::Infallible,
+        future::ready,
+    };
 
     // This parser exposes the screener arguments for focused tests.
     #[derive(Parser)]
@@ -689,16 +696,18 @@ mod tests {
         let check = |contract: Contract| {
             let symbol = contract.symbol.to_string();
             checked.borrow_mut().push(symbol.clone());
-            ready(if ["S0", "S1", "S2"].contains(&symbol.as_str()) {
-                Err(SkippedMover {
-                    symbol: contract.symbol,
-                    reason: "too wide".to_owned(),
-                })
-            } else {
-                Ok(mover(&symbol, None, None, None))
-            })
+            ready(Ok::<_, Infallible>(
+                if ["S0", "S1", "S2"].contains(&symbol.as_str()) {
+                    Err(SkippedMover {
+                        symbol: contract.symbol,
+                        reason: "too wide".to_owned(),
+                    })
+                } else {
+                    Ok(mover(&symbol, None, None, None))
+                },
+            ))
         };
-        let (movers, skipped) = select_movers(candidates.clone(), 3, check).await;
+        let (movers, skipped) = select_movers(candidates.clone(), 3, check).await.unwrap();
 
         // Confirm the highest-ranked candidates that qualify are kept, the rest of the second batch
         // is dropped without being called skipped, and the third batch isn't checked.
@@ -719,8 +728,31 @@ mod tests {
         assert_eq!(checked.borrow().len(), 10);
 
         // Confirm a shorter list is returned when the candidates run out.
-        let (movers, skipped) = select_movers(candidates, 50, check).await;
+        let (movers, skipped) = select_movers(candidates, 50, check).await.unwrap();
         assert_eq!((movers.len(), skipped.len()), (9, 3));
+    }
+
+    #[tokio::test]
+    async fn stop_selecting_movers_when_a_check_fails() {
+        // Offer 12 candidates and get no answer for the 7th, counting how many are checked.
+        let candidates = (0_i32..12_i32)
+            .map(|rank| Contract::stock(format!("S{rank}")).build())
+            .collect::<Vec<_>>();
+        let checked = Cell::new(0_i32);
+        let check = |contract: Contract| {
+            checked.set(checked.get() + 1_i32);
+            let symbol = contract.symbol.to_string();
+            ready(if symbol == "S6" {
+                Err("timed out")
+            } else {
+                Ok(Ok(mover(&symbol, None, None, None)))
+            })
+        };
+
+        // Confirm the error is returned instead of the movers found so far, and the third batch
+        // isn't checked.
+        assert_eq!(select_movers(candidates, 50, check).await, Err("timed out"));
+        assert_eq!(checked.get(), 10_i32);
     }
 
     #[test]
