@@ -2,13 +2,14 @@ use crate::{
     SMART_EXCHANGE,
     assessment::{self, Assessment},
     connection,
+    options::{self, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
 use futures::future::join_all;
 use ibapi::{
     Client,
-    contracts::{Contract, TagValue},
+    contracts::{Contract, OptionRight, Symbol, TagValue},
     market_data::{MarketDataType, realtime::Quote},
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
@@ -39,18 +40,27 @@ const COMMON_STOCK: &str = "inc:CORP";
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
 
+// Scan for this many candidates for each mover wanted, since some are skipped for their options'
+// spreads. Looking further would turn up stocks that barely moved.
+const CANDIDATES_PER_MOVER: u16 = 3;
+
+// Check this many candidates at once in each direction, to stay within IBKR's limit of 100
+// simultaneous market data requests, which the trading bot may share.
+const CANDIDATES_PER_BATCH: usize = 5;
+
 // These timeouts bound the waits for scan results and market data snapshots. IBKR completes a
 // snapshot within 11 seconds.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // These defaults list five gainers and five losers, excluding penny stocks, thin trading, options
-// that are expensive for the stock, and thinly traded options.
+// that are expensive for the stock, thinly traded options, and options with wide spreads.
 const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 const DEFAULT_MAX_IV_RANK: f64 = 40.0_f64;
 const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 10_000;
+const DEFAULT_MAX_OPTION_SPREAD: f64 = 10.0_f64;
 
 // These arguments say how many movers to find in each direction and which stocks qualify.
 #[derive(ClapArgs, Clone, Debug, PartialEq)]
@@ -80,6 +90,16 @@ pub struct Args {
     #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_OPTION_VOLUME)]
     pub min_average_option_volume: u64,
 
+    /// Maximum bid-ask spread, as a percentage of the midpoint, of the option that bets against the
+    /// move. That's a put on a gainer or a call on a loser, about a week from expiring and at about
+    /// the stock's price.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_OPTION_SPREAD,
+        value_parser = parse_nonnegative_f64
+    )]
+    pub max_option_spread: f64,
+
     /// Have an `OpenAI` model research the news behind each move and judge whether the market
     /// overreacted. Needs the `OPENAI_API_KEY` environment variable.
     #[arg(long)]
@@ -99,6 +119,7 @@ impl Default for Args {
             min_average_volume: DEFAULT_MIN_AVERAGE_VOLUME,
             max_iv_rank: DEFAULT_MAX_IV_RANK,
             min_average_option_volume: DEFAULT_MIN_AVERAGE_OPTION_VOLUME,
+            max_option_spread: DEFAULT_MAX_OPTION_SPREAD,
             assess: false,
             assessment: assessment::Args::default(),
         }
@@ -114,6 +135,9 @@ pub struct Screen {
 
     // The stocks that fell the most
     pub losers: Vec<Mover>,
+
+    // The stocks that moved enough to be listed but were skipped for their options
+    pub skipped: Vec<SkippedMover>,
 }
 
 // This mover is one stock found by the screen.
@@ -124,6 +148,19 @@ pub struct Mover {
 
     // A snapshot of its market data, or `None` if IBKR didn't provide one
     pub quote: Option<Quote>,
+
+    // The option that bets against its move
+    pub option: QuotedOption,
+}
+
+// This stock passed the scan, but not the check of the option that bets against its move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkippedMover {
+    // The stock's symbol
+    pub symbol: Symbol,
+
+    // Why it was skipped
+    pub reason: String,
 }
 
 // Derive figures from a mover's market data.
@@ -164,14 +201,15 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         .switch_market_data_type(MarketDataType::Frozen)
         .await?;
 
-    // Screen the market and print both lists.
+    // Screen the market and print both lists, along with the stocks skipped.
     let screen = screen(&client, args)
         .await
         .map_err(|error| error as Box<dyn Error>)?;
     print!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         format_movers("Biggest gainers since the previous close:", &screen.gainers),
         format_movers("Biggest losers since the previous close:", &screen.losers),
+        format_skipped(&screen.skipped),
     );
 
     // Assess every mover at once, if asked, after showing the lists, since the research is slow.
@@ -186,7 +224,8 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 }
 
 // Find the stocks that rose and fell the most since the previous close among those that qualify
-// under the arguments, along with a snapshot of each one's market data.
+// under the arguments, along with a snapshot of each one's market data and the option that bets
+// against its move.
 pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error + Send + Sync>> {
     // Run both scans at once.
     let (gainers, losers) = tokio::try_join!(
@@ -194,11 +233,20 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
         scan(client, LOSERS_SCAN_CODE, args),
     )?;
 
-    // Snapshot every mover's market data at once.
-    let (gainers, losers) =
-        tokio::join!(snapshot_all(client, gainers), snapshot_all(client, losers));
+    // Keep the biggest movers in each direction whose options qualify.
+    let count = usize::from(args.count);
+    let check =
+        |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
+    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::join!(
+        select_movers(gainers, count, check(OptionRight::Put)),
+        select_movers(losers, count, check(OptionRight::Call)),
+    );
 
-    Ok(Screen { gainers, losers })
+    Ok(Screen {
+        gainers,
+        losers,
+        skipped: [skipped_gainers, skipped_losers].concat(),
+    })
 }
 
 // Run one IBKR scan and return the stocks it ranks highest, in rank order.
@@ -236,7 +284,11 @@ async fn scan(
 fn scanner_subscription(scan_code: &str, args: &Args) -> ScannerSubscription {
     let mut subscription = ScannerSubscription::new(STOCK_INSTRUMENT, scan_code);
     subscription.location_code = Some(MAJOR_US_EXCHANGES.to_owned());
-    subscription.number_of_rows = Some(args.count);
+    subscription.number_of_rows = Some(
+        args.count
+            .saturating_mul(CANDIDATES_PER_MOVER)
+            .min(MAX_SCAN_ROWS),
+    );
     subscription.filter_options = vec![
         TagValue {
             tag: MIN_PRICE_FILTER.to_owned(),
@@ -281,21 +333,88 @@ async fn first_batch(
     Err(format!("The {scan_code} scan ended without results.").into())
 }
 
-// Snapshot the market data of several stocks at once, keeping their order.
-async fn snapshot_all(client: &Client, contracts: Vec<Contract>) -> Vec<Mover> {
-    join_all(
-        contracts
-            .into_iter()
-            .map(|contract| snapshot(client, contract)),
-    )
-    .await
+// Check candidates in rank order, a batch at a time, until enough qualify. Return those, along with
+// every one that didn't.
+async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
+    candidates: Vec<Contract>,
+    count: usize,
+    check: impl Fn(Contract) -> F,
+) -> (Vec<Mover>, Vec<SkippedMover>) {
+    // Stop as soon as a batch brings the number of movers up to the count.
+    let mut movers = Vec::new();
+    let mut skipped = Vec::new();
+    let mut candidates = candidates.into_iter();
+    while movers.len() < count {
+        let batch = candidates
+            .by_ref()
+            .take(CANDIDATES_PER_BATCH)
+            .collect::<Vec<_>>();
+        if batch.is_empty() {
+            break;
+        }
+        for result in join_all(batch.into_iter().map(&check)).await {
+            match result {
+                Ok(mover) => movers.push(mover),
+                Err(skip) => skipped.push(skip),
+            }
+        }
+    }
+
+    // Drop the lowest-ranked movers if the last batch brought too many.
+    movers.truncate(count);
+    (movers, skipped)
 }
 
-// Snapshot one stock's market data. The stock passed the scan either way, so a failure is only
-// logged.
-async fn snapshot(client: &Client, contract: Contract) -> Mover {
-    let quote = match client
-        .market_data(&contract)
+// Snapshot a candidate's market data and check that the option that bets against its move has a
+// tight enough spread.
+async fn check_candidate(
+    client: &Client,
+    contract: Contract,
+    right: OptionRight,
+    max_option_spread: f64,
+) -> Result<Mover, SkippedMover> {
+    // Choosing a strike takes the stock's price.
+    let quote = snapshot(client, &contract).await;
+    let option = match quote.as_ref().and_then(|quote| quote.last) {
+        Some(price) => options::find_option(client, &contract, price, right)
+            .await
+            .and_then(|option| require_tight_spread(option, max_option_spread)),
+        None => Err("its price is unknown".to_owned()),
+    };
+
+    match option {
+        Ok(option) => Ok(Mover {
+            contract,
+            quote,
+            option,
+        }),
+        Err(reason) => Err(SkippedMover {
+            symbol: contract.symbol,
+            reason,
+        }),
+    }
+}
+
+// Accept an option if its spread is at most the maximum, or say how wide it is.
+fn require_tight_spread(
+    option: QuotedOption,
+    max_option_spread: f64,
+) -> Result<QuotedOption, String> {
+    let spread = option.spread_percent();
+    if spread <= max_option_spread {
+        Ok(option)
+    } else {
+        Err(format!(
+            "the {} has a {spread:.1}% spread, over the {max_option_spread}% maximum",
+            option.name(),
+        ))
+    }
+}
+
+// Snapshot one stock's market data, logging any failure.
+async fn snapshot(client: &Client, contract: &Contract) -> Option<Quote> {
+    match client
+        .market_data(contract)
         .fetch_snapshot(SNAPSHOT_TIMEOUT)
         .await
     {
@@ -307,9 +426,7 @@ async fn snapshot(client: &Client, contract: Contract) -> Mover {
             );
             None
         }
-    };
-
-    Mover { contract, quote }
+    }
 }
 
 // Compute the percentage change from a previous close to a later price.
@@ -327,18 +444,20 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
         // Print one row per mover under aligned column headings.
         let figure = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
         lines.push(format!(
-            "  {:<8} {:>10} {:>12} {:>9} {:>14}",
+            "  {:<8} {:>10} {:>12} {:>9} {:>14}  {:<22} {:>7}",
             "Symbol",
             "Last",
             "Prev. close",
             "Change",
             "Volume",
+            "Option",
+            "Spread",
         ));
         for mover in movers {
             let quote = mover.quote.as_ref();
             let price = |price: Option<f64>| figure(price.map(|price| format!("{price:.2}")));
             lines.push(format!(
-                "  {:<8} {:>10} {:>12} {:>9} {:>14}",
+                "  {:<8} {:>10} {:>12} {:>9} {:>14}  {:<22} {:>7}",
                 mover.contract.symbol.to_string(),
                 price(quote.and_then(|quote| quote.last)),
                 price(quote.and_then(|quote| quote.close)),
@@ -352,8 +471,23 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
                         .and_then(|quote| quote.volume)
                         .map(|volume| format!("{volume:.0}")),
                 ),
+                mover.option.name(),
+                format!("{:.1}%", mover.option.spread_percent()),
             ));
         }
+    }
+
+    lines.join("\n") + "\n"
+}
+
+// Format the stocks skipped for their options, each with why.
+fn format_skipped(skipped: &[SkippedMover]) -> String {
+    let mut lines = vec!["Skipped:".to_owned()];
+    if skipped.is_empty() {
+        lines.push("  None".to_owned());
+    }
+    for skip in skipped {
+        lines.push(format!("  {}: {}", skip.symbol, skip.reason));
     }
 
     lines.join("\n") + "\n"
@@ -400,14 +534,19 @@ fn format_assessments<'a, E: Display>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Mover, change_percent, format_assessments, format_movers, scanner_subscription,
+        Args, Mover, SkippedMover, change_percent, format_assessments, format_movers,
+        format_skipped, require_tight_spread, scanner_subscription, select_movers,
     };
-    use crate::assessment::{Assessment, Confidence, Verdict};
+    use crate::{
+        assessment::{Assessment, Confidence, Verdict},
+        options::tests::quoted_put,
+    };
     use clap::Parser;
     use ibapi::{
         contracts::{Contract, TagValue},
         market_data::realtime::Quote,
     };
+    use std::{cell::RefCell, future::ready};
 
     // This parser exposes the screener arguments for focused tests.
     #[derive(Parser)]
@@ -425,6 +564,7 @@ mod tests {
         Mover {
             contract: Contract::stock(symbol).build(),
             quote: Some(quote),
+            option: quoted_put(symbol, 1.9_f64, 2.1_f64),
         }
     }
 
@@ -439,13 +579,14 @@ mod tests {
         assert_eq!(cli.args.min_average_volume, 1_000_000);
         assert!((cli.args.max_iv_rank - 40.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 10_000);
+        assert!((cli.args.max_option_spread - 10.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.assess);
     }
 
     #[test]
     fn validate_args() {
-        // Confirm the count must fit in one scan, the price and option volume can't be negative,
-        // and the IV rank is from 0 to 100.
+        // Confirm the count must fit in one scan, the price, option volume, and option spread can't
+        // be negative, and the IV rank is from 0 to 100.
         let cli = TestCli::try_parse_from([
             "screen",
             "--count",
@@ -458,12 +599,15 @@ mod tests {
             "100",
             "--min-average-option-volume",
             "0",
+            "--max-option-spread",
+            "200",
         ])
         .unwrap();
 
         assert_eq!(cli.args.count, 50);
         assert!((cli.args.max_iv_rank - 100.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 0);
+        assert!((cli.args.max_option_spread - 200.0_f64).abs() < f64::EPSILON);
         assert!(TestCli::try_parse_from(["screen", "--count", "0"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--count", "51"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-price", "-1"]).is_err());
@@ -471,6 +615,7 @@ mod tests {
         assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "-1"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "101"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-average-option-volume", "-1"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--max-option-spread", "-1"]).is_err());
     }
 
     #[test]
@@ -492,7 +637,7 @@ mod tests {
         assert_eq!(subscription.instrument, "STK");
         assert_eq!(subscription.scan_code, "TOP_PERC_GAIN");
         assert_eq!(subscription.location_code.as_deref(), Some("STK.US.MAJOR"));
-        assert_eq!(subscription.number_of_rows, Some(7));
+        assert_eq!(subscription.number_of_rows, Some(21));
         assert_eq!(
             subscription.filter_options,
             vec![
@@ -518,6 +663,93 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn scan_for_at_most_as_many_candidates_as_ibkr_returns() {
+        // Confirm the extra candidates don't push a scan past IBKR's limit.
+        let subscription = scanner_subscription(
+            "TOP_PERC_GAIN",
+            &Args {
+                count: 50,
+                ..Args::default()
+            },
+        );
+
+        assert_eq!(subscription.number_of_rows, Some(50));
+    }
+
+    #[tokio::test]
+    async fn select_movers_in_rank_order_until_enough_qualify() {
+        // Offer 12 candidates, of which the first 3 don't qualify, recording which are checked.
+        let candidates = (0_i32..12_i32)
+            .map(|rank| Contract::stock(format!("S{rank}")).build())
+            .collect::<Vec<_>>();
+        let checked = RefCell::new(Vec::new());
+        let check = |contract: Contract| {
+            let symbol = contract.symbol.to_string();
+            checked.borrow_mut().push(symbol.clone());
+            ready(if ["S0", "S1", "S2"].contains(&symbol.as_str()) {
+                Err(SkippedMover {
+                    symbol: contract.symbol,
+                    reason: "too wide".to_owned(),
+                })
+            } else {
+                Ok(mover(&symbol, None, None, None))
+            })
+        };
+        let (movers, skipped) = select_movers(candidates.clone(), 3, check).await;
+
+        // Confirm the highest-ranked candidates that qualify are kept, the rest of the second batch
+        // is dropped without being called skipped, and the third batch isn't checked.
+        assert_eq!(
+            movers
+                .iter()
+                .map(|mover| mover.contract.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["S3", "S4", "S5"],
+        );
+        assert_eq!(
+            skipped
+                .iter()
+                .map(|skip| skip.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["S0", "S1", "S2"],
+        );
+        assert_eq!(checked.borrow().len(), 10);
+
+        // Confirm a shorter list is returned when the candidates run out.
+        let (movers, skipped) = select_movers(candidates, 50, check).await;
+        assert_eq!((movers.len(), skipped.len()), (9, 3));
+    }
+
+    #[test]
+    fn skip_wide_spreads() {
+        // Confirm a spread at the maximum is accepted and a wider one is described.
+        let option = quoted_put("NVDA", 3.0_f64, 5.0_f64);
+        assert_eq!(
+            require_tight_spread(option.clone(), 50.0_f64),
+            Ok(option.clone()),
+        );
+        assert_eq!(
+            require_tight_spread(option, 12.5_f64),
+            Err("the 2026-12-18 $110 put has a 50.0% spread, over the 12.5% maximum".to_owned()),
+        );
+    }
+
+    #[test]
+    fn format_skipped_movers() {
+        // Confirm each skipped stock is listed with why, and an empty list says so.
+        let skipped = [SkippedMover {
+            symbol: "SLS".into(),
+            reason: "no options expire 4 to 11 days out".to_owned(),
+        }];
+
+        assert_eq!(
+            format_skipped(&skipped),
+            "Skipped:\n  SLS: no options expire 4 to 11 days out\n",
+        );
+        assert_eq!(format_skipped(&[]), "Skipped:\n  None\n");
     }
 
     #[test]
@@ -551,6 +783,7 @@ mod tests {
             Mover {
                 contract: Contract::stock("AAPL").build(),
                 quote: None,
+                option: quoted_put("AAPL", 1.0_f64, 3.0_f64),
             },
         ];
 
@@ -558,9 +791,12 @@ mod tests {
             format_movers("Gainers:", &movers),
             concat!(
                 "Gainers:\n",
-                "  Symbol         Last  Prev. close    Change         Volume\n",
-                "  NVDA         112.00       100.00   +12.00%        1234567\n",
-                "  AAPL              -            -         -              -\n",
+                "  Symbol         Last  Prev. close    Change         Volume",
+                "  Option                  Spread\n",
+                "  NVDA         112.00       100.00   +12.00%        1234567",
+                "  2026-12-18 $110 put      10.0%\n",
+                "  AAPL              -            -         -              -",
+                "  2026-12-18 $110 put     100.0%\n",
             ),
         );
         assert_eq!(format_movers("Losers:", &[]), "Losers:\n  None\n");
@@ -572,6 +808,7 @@ mod tests {
         let mover = |symbol| Mover {
             contract: Contract::stock(symbol).build(),
             quote: None,
+            option: quoted_put(symbol, 1.9_f64, 2.1_f64),
         };
         let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));
 

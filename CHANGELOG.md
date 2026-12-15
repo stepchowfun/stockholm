@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-15
+
+### Added
+
+- The screener checks the bid-ask spread of the option that bets against each move, which is a put on a gainer or a call on a loser, 4 to 11 days from expiring and at about the stock's price. If several expirations qualify, it uses the one with the tightest spread. It skips stocks whose spread is over 10% of the midpoint, or that have no such option with a bid and an ask, and moves on to the next biggest movers, considering up to 3 times as many stocks as it was asked to list. Use `--max-option-spread` to change the maximum.
+- The `screen` subcommand and the status page show each mover's option and its spread, and list the stocks skipped with why. Every spread checked is logged.
+
 ## [0.3.1] - 2026-12-14
 
 ### Changed

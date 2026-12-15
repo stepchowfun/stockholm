@@ -301,7 +301,7 @@ mod tests {
     use super::{
         Args, Assessment, Confidence, Effort, SCHEMA, Verdict, assessment_request, parse_assessment,
     };
-    use crate::screen::Mover;
+    use crate::{options::tests::quoted_put, screen::Mover};
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
     use jiff::Timestamp;
@@ -353,6 +353,7 @@ mod tests {
         let mover = Mover {
             contract: Contract::stock("NVDA").build(),
             quote: Some(quote),
+            option: quoted_put("NVDA", 1.9_f64, 2.1_f64),
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
@@ -370,6 +371,7 @@ mod tests {
         let mover = Mover {
             contract: Contract::stock("AAPL").build(),
             quote: None,
+            option: quoted_put("AAPL", 1.9_f64, 2.1_f64),
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 

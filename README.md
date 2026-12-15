@@ -49,6 +49,8 @@ Use the `screen` subcommand to list the biggest movers since the last market clo
 stockholm screen
 ```
 
+The screener skips stocks whose options have a wide bid-ask spread, so run it while the options market is open. Use `--max-option-spread` to set the widest spread to accept, as a percentage of the option's price.
+
 The `--assess` flag tells the screener to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted. This feature needs an API key in the `OPENAI_API_KEY` environment variable.
 
 ```sh

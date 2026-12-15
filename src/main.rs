@@ -4,6 +4,7 @@ mod count;
 mod daily_screen;
 mod gateway_watchdog;
 mod market_hours;
+mod options;
 mod run;
 mod screen;
 mod state;
