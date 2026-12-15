@@ -72,7 +72,7 @@ impl Default for Args {
 
 // This is everything the bot keeps in memory for one connection to Interactive Brokers. Dropping
 // it, as when the connection ends, cancels its background tasks.
-struct RuntimeState {
+struct ConnectionState {
     // The data also used by the streams, the background tasks, and the status page
     shared: Arc<RwLock<SharedState>>,
 
@@ -276,7 +276,7 @@ async fn run_with_connection(
     shared_state_sender.send_replace(Arc::downgrade(&shared_state));
 
     // Start without any background tasks, which the control steps add.
-    let mut runtime_state = RuntimeState {
+    let mut connection_state = ConnectionState {
         shared: shared_state.clone(),
         daily_screen: JoinSet::new(),
         quote_streams: JoinSet::new(),
@@ -300,7 +300,7 @@ async fn run_with_connection(
                     openai,
                     &screen_args,
                     daily_screen,
-                    &mut runtime_state,
+                    &mut connection_state,
                 )
                 .await
                 {
@@ -387,11 +387,11 @@ async fn run_control_step(
     openai: &OpenAIClient<OpenAIConfig>,
     screen_args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
-    runtime_state: &mut RuntimeState,
+    connection_state: &mut ConnectionState,
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
     {
-        let state = runtime_state.shared.read().await;
+        let state = connection_state.shared.read().await;
         let broker = &state.broker;
         info!(
             "Equity: {}; initial margin requirement: {}; open orders: {}",
@@ -406,24 +406,24 @@ async fn run_control_step(
     }
 
     // Keep a quote stream for every contract held.
-    reconcile_quote_streams(client, runtime_state).await?;
+    reconcile_quote_streams(client, connection_state).await?;
 
     // Collect the daily screen if it has finished. It records its own result for the status page,
     // so only a panic needs handling, and it fails the step.
-    while let Some(result) = runtime_state.daily_screen.try_join_next() {
+    while let Some(result) = connection_state.daily_screen.try_join_next() {
         result?;
     }
 
     // Start the daily screen in the background if it's due and one isn't already in progress, so a
     // slow screen never holds up a step.
-    if runtime_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+    if connection_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
         let (client, openai, screen_args, daily_screen) = (
             client.clone(),
             openai.clone(),
             screen_args.clone(),
             daily_screen.clone(),
         );
-        runtime_state.daily_screen.spawn(async move {
+        connection_state.daily_screen.spawn(async move {
             daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
         });
     }
@@ -571,25 +571,27 @@ async fn stream_positions(
 // that ended. A stream that ended unexpectedly starts again after a delay, if it's still needed.
 async fn reconcile_quote_streams(
     client: &Arc<Client>,
-    runtime_state: &mut RuntimeState,
+    connection_state: &mut ConnectionState,
 ) -> Result<(), Box<dyn Error>> {
     // Collect the streams that ended, ignoring those cancelled in earlier steps, and record when
     // they failed. A panic fails the step.
     let now = Timestamp::now();
     let mut ended = Vec::new();
-    while let Some(result) = runtime_state.quote_streams.try_join_next_with_id() {
+    while let Some(result) = connection_state.quote_streams.try_join_next_with_id() {
         let (task_id, (contract_id, reason)) = match result {
             Ok(ended) => ended,
             Err(error) if error.is_cancelled() => continue,
             Err(error) => return Err(error.into()),
         };
-        if runtime_state
+        if connection_state
             .quote_stream_handles
             .get(&contract_id)
             .is_some_and(|handle| handle.id() == task_id)
         {
-            runtime_state.quote_stream_handles.remove(&contract_id);
-            runtime_state.quote_stream_failures.insert(contract_id, now);
+            connection_state.quote_stream_handles.remove(&contract_id);
+            connection_state
+                .quote_stream_failures
+                .insert(contract_id, now);
             ended.push(contract_id);
             warn!(
                 "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
@@ -600,7 +602,7 @@ async fn reconcile_quote_streams(
     }
 
     // Forget failures old enough to retry.
-    runtime_state
+    connection_state
         .quote_stream_failures
         .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
 
@@ -608,15 +610,19 @@ async fn reconcile_quote_streams(
     // and stop, and update the quotes to match. Each new stream gets an empty quote for it to fill
     // in.
     let (to_start, to_stop) = {
-        let mut state = runtime_state.shared.write().await;
+        let mut state = connection_state.shared.write().await;
         let broker = &mut state.broker;
         for contract_id in ended {
             broker.quotes.remove(&contract_id);
         }
         let (to_start, to_stop) = plan_quote_streams(
             &quote_contracts(broker.positions.as_ref()),
-            &runtime_state.quote_stream_handles.keys().copied().collect(),
-            &runtime_state.quote_stream_failures,
+            &connection_state
+                .quote_stream_handles
+                .keys()
+                .copied()
+                .collect(),
+            &connection_state.quote_stream_failures,
         );
         for contract_id in &to_stop {
             broker.quotes.remove(contract_id);
@@ -636,7 +642,7 @@ async fn reconcile_quote_streams(
 
     // Stop the streams no longer needed.
     for contract_id in to_stop {
-        if let Some(handle) = runtime_state.quote_stream_handles.remove(&contract_id) {
+        if let Some(handle) = connection_state.quote_stream_handles.remove(&contract_id) {
             handle.abort();
         }
         debug!("Stopped the quote stream for contract {contract_id}.");
@@ -645,15 +651,15 @@ async fn reconcile_quote_streams(
     // Start the streams newly needed.
     for contract in to_start {
         let contract_id = contract.contract_id;
-        let (client, shared_state) = (client.clone(), runtime_state.shared.clone());
-        let handle = runtime_state.quote_streams.spawn(async move {
+        let (client, shared_state) = (client.clone(), connection_state.shared.clone());
+        let handle = connection_state.quote_streams.spawn(async move {
             let reason = match stream_quotes(&client, &contract, &shared_state).await {
                 Ok(()) => "The stream ended.".to_string(),
                 Err(error) => error.to_string(),
             };
             (contract_id, reason)
         });
-        runtime_state
+        connection_state
             .quote_stream_handles
             .insert(contract_id, handle);
     }
