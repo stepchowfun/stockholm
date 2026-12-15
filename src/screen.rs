@@ -49,7 +49,7 @@ const CANDIDATES_PER_MOVER: u16 = 3;
 const CANDIDATES_PER_BATCH: usize = 5;
 
 // These timeouts bound the waits for scan results and market data snapshots. IBKR completes a
-// snapshot within 11 seconds.
+// snapshot in about 11 seconds.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -136,7 +136,7 @@ pub struct Screen {
     // The stocks that fell the most
     pub losers: Vec<Mover>,
 
-    // The stocks that moved enough to be listed but were skipped for their options
+    // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
 }
 
@@ -146,8 +146,8 @@ pub struct Mover {
     // The stock, routed through the smart router so it can be quoted and traded
     pub contract: Contract,
 
-    // A snapshot of its market data, or `None` if IBKR didn't provide one
-    pub quote: Option<Quote>,
+    // A snapshot of its market data
+    pub quote: Quote,
 
     // The option that bets against its move
     pub option: QuotedOption,
@@ -157,12 +157,12 @@ pub struct Mover {
 impl Mover {
     // Compute the percentage change from the previous close to the last trade, if both are known.
     pub fn change_percent(&self) -> Option<f64> {
-        let quote = self.quote.as_ref()?;
-        change_percent(quote.close?, quote.last?)
+        change_percent(self.quote.close?, self.quote.last?)
     }
 }
 
-// This stock passed the scan, but not the check of the option that bets against its move.
+// This stock passed the scan, but its market data or the option that bets against its move ruled it
+// out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkippedMover {
     // The stock's symbol
@@ -411,7 +411,7 @@ async fn find_mover(
 
     Ok(Mover {
         contract: contract.clone(),
-        quote: Some(quote),
+        quote,
         option,
     })
 }
@@ -452,23 +452,18 @@ fn format_movers(heading: &str, movers: &[Mover]) -> String {
             "Spread",
         ));
         for mover in movers {
-            let quote = mover.quote.as_ref();
             let price = |price: Option<f64>| figure(price.map(|price| format!("{price:.2}")));
             lines.push(format!(
                 "  {:<8} {:>10} {:>12} {:>9} {:>14}  {:<22} {:>7}",
                 mover.contract.symbol.to_string(),
-                price(quote.and_then(|quote| quote.last)),
-                price(quote.and_then(|quote| quote.close)),
+                price(mover.quote.last),
+                price(mover.quote.close),
                 figure(
                     mover
                         .change_percent()
                         .map(|change| format!("{change:+.2}%")),
                 ),
-                figure(
-                    quote
-                        .and_then(|quote| quote.volume)
-                        .map(|volume| format!("{volume:.0}")),
-                ),
+                figure(mover.quote.volume.map(|volume| format!("{volume:.0}"))),
                 mover.option.name(),
                 format!("{:.1}%", mover.option.spread_percent()),
             ));
@@ -483,7 +478,7 @@ fn change_percent(previous_close: f64, price: f64) -> Option<f64> {
     (previous_close > 0.0_f64).then(|| (price / previous_close - 1.0_f64) * 100.0_f64)
 }
 
-// Format the stocks skipped for their options, each with why.
+// Format the stocks skipped, each with why.
 fn format_skipped(skipped: &[SkippedMover]) -> String {
     let mut lines = vec!["Skipped:".to_owned()];
     if skipped.is_empty() {
@@ -570,7 +565,7 @@ mod tests {
         quote.volume = volume;
         Mover {
             contract: Contract::stock(symbol).build(),
-            quote: Some(quote),
+            quote,
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
         }
     }
@@ -781,7 +776,7 @@ mod tests {
             ),
             Mover {
                 contract: Contract::stock("AAPL").build(),
-                quote: None,
+                quote: Quote::default(),
                 option: quoted_put("AAPL", 1.0_f64, 3.0_f64),
             },
         ];
@@ -839,7 +834,7 @@ mod tests {
         // Confirm each verdict is listed with its explanation and sources, and a failure with why.
         let mover = |symbol| Mover {
             contract: Contract::stock(symbol).build(),
-            quote: None,
+            quote: Quote::default(),
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
         };
         let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));

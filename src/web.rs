@@ -114,7 +114,7 @@ pub struct ConnectionHistory {
     pub last_gateway_restart: Option<GatewayRestart>,
 }
 
-// This error ended a connection or prevented one.
+// This error ended a connection, prevented one, or made a daily screen fail.
 #[derive(Clone)]
 pub struct Failure {
     // When the error happened
@@ -560,14 +560,13 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
         movers
             .iter()
             .map(|assessed| {
-                let quote = assessed.mover.quote.as_ref();
                 let price = |price: Option<f64>| {
                     price.map_or_else(|| "Unknown".to_string(), |price| format!("{price:.2}"))
                 };
                 vec![
                     escape(assessed.mover.contract.symbol.as_str()),
-                    price(quote.and_then(|quote| quote.last)),
-                    price(quote.and_then(|quote| quote.close)),
+                    price(assessed.mover.quote.last),
+                    price(assessed.mover.quote.close),
                     assessed
                         .mover
                         .change_percent()
@@ -583,7 +582,7 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
     )
 }
 
-// Build a table of the movers skipped for their options, with why.
+// Build a table of the movers skipped, with why.
 fn render_skipped_movers(skipped: &[SkippedMover]) -> String {
     render_table(
         &["Symbol", "Reason"],
@@ -787,7 +786,7 @@ mod tests {
         AssessedMover {
             mover: Mover {
                 contract: Contract::stock("A&B").build(),
-                quote: Some(quote),
+                quote,
                 option: quoted_put("A&B", 1.9_f64, 2.1_f64),
             },
             assessment: Assessment {

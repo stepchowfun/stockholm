@@ -26,7 +26,7 @@ const STRIKES_TO_TRY: usize = 5;
 const NO_CONTRACT_CODE: i32 = 200;
 
 // These timeouts bound the waits for a stock's option listings and for an option's market data.
-// IBKR completes a snapshot within 12 seconds.
+// IBKR completes a snapshot in about 11 seconds.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -63,7 +63,7 @@ impl QuotedOption {
     }
 }
 
-// This is why a stock or its options couldn't be checked.
+// This is why no option to trade was found for a stock.
 #[derive(Debug, PartialEq)]
 pub enum Failure {
     // IBKR's answer rules the stock out, for this reason

@@ -55,7 +55,7 @@ pub struct ScreenResult {
     // The stocks that fell the most, starting with the biggest move
     pub losers: Vec<AssessedMover>,
 
-    // The stocks that moved enough to be listed but were skipped for their options
+    // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
 }
 
