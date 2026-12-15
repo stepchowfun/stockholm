@@ -11,6 +11,14 @@ use tempfile::NamedTempFile;
 #[cfg(unix)]
 use std::fs::File;
 
+// This program state is persisted by the run subcommand.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentState {
+    // The open orders currently managed by Stockholm
+    pub open_orders: Vec<OpenOrder>,
+}
+
 // This open order is managed by Stockholm.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,25 +36,6 @@ pub struct OpenOrder {
     // The most recent cancellation attempt, persisted as a Unix timestamp when present
     #[serde(default, with = "jiff::fmt::serde::timestamp::second::optional")]
     pub last_cancelled_at: Option<Timestamp>,
-}
-
-// This program state is persisted by the run subcommand.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersistentState {
-    // The open orders currently managed by Stockholm
-    pub open_orders: Vec<OpenOrder>,
-}
-
-// Locate the platform-specific file where the program state is persisted.
-fn path() -> Option<PathBuf> {
-    // [tag:state_path_has_parent]
-    dirs::data_local_dir()
-        .or_else(|| {
-            // Fall back to `LOCALAPPDATA` when the platform data directory is unavailable.
-            env::var("LOCALAPPDATA").ok().map(Into::into)
-        })
-        .map(|path| path.join("stockholm/state.yml"))
 }
 
 // Return the state in which the program starts if no state was loaded from disk.
@@ -117,6 +106,17 @@ pub fn save(persistent_state: &PersistentState) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+// Locate the platform-specific file where the program state is persisted.
+fn path() -> Option<PathBuf> {
+    // [tag:state_path_has_parent]
+    dirs::data_local_dir()
+        .or_else(|| {
+            // Fall back to `LOCALAPPDATA` when the platform data directory is unavailable.
+            env::var("LOCALAPPDATA").ok().map(Into::into)
+        })
+        .map(|path| path.join("stockholm/state.yml"))
 }
 
 #[cfg(test)]

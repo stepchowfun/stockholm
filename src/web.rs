@@ -114,7 +114,7 @@ pub struct ConnectionHistory {
     pub last_gateway_restart: Option<GatewayRestart>,
 }
 
-// This error ended a connection or prevented one.
+// This error ended a connection, prevented one, or made a daily screen fail.
 #[derive(Clone)]
 pub struct Failure {
     // When the error happened
@@ -451,6 +451,33 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     )
 }
 
+// Name a contract by its local symbol, which tells options apart, or by its symbol without one.
+fn contract_name(contract: &Contract) -> &str {
+    if contract.local_symbol.is_empty() {
+        contract.symbol.as_str()
+    } else {
+        &contract.local_symbol
+    }
+}
+
+// Format a quoted price, which is absent while there's no quote for it.
+fn format_price(price: Option<f64>) -> String {
+    price.map_or_else(|| "None".to_string(), |price| format!("{price:.2}"))
+}
+
+// Format an instant in the page's time zone, with how long ago it was.
+fn format_past_timestamp(timestamp: Timestamp, now: &ZonedDateTime) -> String {
+    format_past_time(&timestamp.to_zoned_datetime(now.time_zone().clone()), now)
+}
+
+// Format an account amount, which is absent until Interactive Brokers reports it.
+fn format_amount(amount: Option<f64>) -> String {
+    amount.map_or_else(
+        || "Not reported yet".to_string(),
+        |amount| format!("{amount:.2}"),
+    )
+}
+
 // Build the HTML for the daily screens: when the last one succeeded, since when one has been in
 // progress if one is, the last error if there's been one, and the movers the last success found and
 // skipped, with each one's assessment. Everything the model wrote is escaped.
@@ -533,14 +560,13 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
         movers
             .iter()
             .map(|assessed| {
-                let quote = assessed.mover.quote.as_ref();
                 let price = |price: Option<f64>| {
                     price.map_or_else(|| "Unknown".to_string(), |price| format!("{price:.2}"))
                 };
                 vec![
                     escape(assessed.mover.contract.symbol.as_str()),
-                    price(quote.and_then(|quote| quote.last)),
-                    price(quote.and_then(|quote| quote.close)),
+                    price(assessed.mover.quote.last),
+                    price(assessed.mover.quote.close),
                     assessed
                         .mover
                         .change_percent()
@@ -556,7 +582,7 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
     )
 }
 
-// Build a table of the movers skipped for their options, with why.
+// Build a table of the movers skipped, with why.
 fn render_skipped_movers(skipped: &[SkippedMover]) -> String {
     render_table(
         &["Symbol", "Reason"],
@@ -565,6 +591,30 @@ fn render_skipped_movers(skipped: &[SkippedMover]) -> String {
             .map(|skip| vec![escape(skip.symbol.as_str()), escape(&skip.reason)])
             .collect(),
     )
+}
+
+// Build the HTML for a table, or say there's nothing to list. The cells must already be safe to
+// include in HTML.
+fn render_table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
+    if rows.is_empty() {
+        return "<p>None</p>".to_string();
+    }
+
+    // Writing to a `String` can't fail, so the results of `write!` are ignored below.
+    let mut html = "<table>\n      <thead>\n        <tr>\n".to_string();
+    for header in headers {
+        let _ = writeln!(html, "          <th>{header}</th>");
+    }
+    html.push_str("        </tr>\n      </thead>\n      <tbody>\n");
+    for row in rows {
+        html.push_str("        <tr>\n");
+        for cell in row {
+            let _ = writeln!(html, "          <td>{cell}</td>");
+        }
+        html.push_str("        </tr>\n");
+    }
+    html.push_str("      </tbody>\n    </table>");
+    html
 }
 
 // Build a collapsible explanation of one mover's assessment, one paragraph per block of text, with
@@ -603,61 +653,10 @@ fn render_assessment(assessed: &AssessedMover) -> String {
     html
 }
 
-// Format an account amount, which is absent until Interactive Brokers reports it.
-fn format_amount(amount: Option<f64>) -> String {
-    amount.map_or_else(
-        || "Not reported yet".to_string(),
-        |amount| format!("{amount:.2}"),
-    )
-}
-
-// Format a quoted price, which is absent while there's no quote for it.
-fn format_price(price: Option<f64>) -> String {
-    price.map_or_else(|| "None".to_string(), |price| format!("{price:.2}"))
-}
-
-// Name a contract by its local symbol, which tells options apart, or by its symbol without one.
-fn contract_name(contract: &Contract) -> &str {
-    if contract.local_symbol.is_empty() {
-        contract.symbol.as_str()
-    } else {
-        &contract.local_symbol
-    }
-}
-
-// Build the HTML for a table, or say there's nothing to list. The cells must already be safe to
-// include in HTML.
-fn render_table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
-    if rows.is_empty() {
-        return "<p>None</p>".to_string();
-    }
-
-    // Writing to a `String` can't fail, so the results of `write!` are ignored below.
-    let mut html = "<table>\n      <thead>\n        <tr>\n".to_string();
-    for header in headers {
-        let _ = writeln!(html, "          <th>{header}</th>");
-    }
-    html.push_str("        </tr>\n      </thead>\n      <tbody>\n");
-    for row in rows {
-        html.push_str("        <tr>\n");
-        for cell in row {
-            let _ = writeln!(html, "          <td>{cell}</td>");
-        }
-        html.push_str("        </tr>\n");
-    }
-    html.push_str("      </tbody>\n    </table>");
-    html
-}
-
 // Format a past time along with how long ago it was, to the second.
 fn format_past_time(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
     let elapsed = SignedDuration::from_secs(now.duration_since(time).as_secs());
     format!("{} ({elapsed:#} ago)", time.strftime(TIMESTAMP_FORMAT))
-}
-
-// Format an instant in the page's time zone, with how long ago it was.
-fn format_past_timestamp(timestamp: Timestamp, now: &ZonedDateTime) -> String {
-    format_past_time(&timestamp.to_zoned_datetime(now.time_zone().clone()), now)
 }
 
 // Escape text for use in HTML.
@@ -778,6 +777,31 @@ mod tests {
         )
     }
 
+    // Build an assessed mover whose symbol and model-written text need escaping, with one web
+    // source and one source that isn't a web address.
+    fn example_assessed_mover() -> AssessedMover {
+        let mut quote = MarketQuote::default();
+        quote.close = Some(100.0_f64);
+        quote.last = Some(112.0_f64);
+        AssessedMover {
+            mover: Mover {
+                contract: Contract::stock("A&B").build(),
+                quote,
+                option: quoted_put("A&B", 1.9_f64, 2.1_f64),
+            },
+            assessment: Assessment {
+                verdict: Verdict::Overreacted,
+                confidence: Confidence::Medium,
+                explanation: "Earnings <beat>.\n\nGuidance was \"in line\".".to_string(),
+                closing_price_target: 105.5_f64,
+                sources: vec![
+                    "https://a.example/?q=1&r=2".to_string(),
+                    "javascript:alert(1)".to_string(),
+                ],
+            },
+        }
+    }
+
     // Build the shared status for a server test, with channels for the state and history.
     fn example_status() -> (
         Arc<Status>,
@@ -814,6 +838,100 @@ mod tests {
     // Send a bare HTTP request to the address and return the raw response.
     fn request(address: SocketAddr, path: &str) -> String {
         try_request(address, path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serve_status_page() {
+        // Serve the page on an ephemeral port while connected.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (status, shared_state_sender, _history_sender) = example_status();
+        let shared_state = Arc::new(RwLock::new(example_state()));
+        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
+        tokio::spawn(serve_on(listener, status));
+
+        // Confirm the root path serves the page with the source's details.
+        let (root, missing) = tokio::task::spawn_blocking(move || {
+            (request(address, "/"), request(address, "/missing"))
+        })
+        .await
+        .unwrap();
+
+        assert!(root.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(root.contains("content-type: text/html; charset=utf-8\r\n"));
+        assert!(root.contains("2026-12-12 09:30:00 -05:00"));
+        assert!(root.contains("<td>A&lt;B&gt;</td>"));
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_until_address_is_free() {
+        // Occupy a port so the first attempt to bind it fails. The paused clock skips ahead through
+        // the delay between attempts whenever nothing else is happening.
+        let blocker = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = blocker.local_addr().unwrap();
+        let (_shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
+        let (_history_sender, history_receiver) = watch::channel(ConnectionHistory::default());
+        let (_daily_screen_sender, daily_screen_receiver) = watch::channel(DailyScreen::default());
+        tokio::spawn(serve(
+            address.to_string(),
+            time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
+            shared_state_receiver,
+            history_receiver,
+            daily_screen_receiver,
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // Free the port, then fetch the page until a later attempt to bind the port serves it. Once
+        // freed, the port can briefly be taken by something else, such as another test's server or
+        // a connection to itself, so only this server's page counts.
+        drop(blocker);
+        let response = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let response = tokio::task::spawn_blocking(move || try_request(address, "/"))
+                    .await
+                    .unwrap();
+                if let Ok(response) = response
+                    && response.contains("<dd>Not connected yet</dd>")
+                {
+                    return response;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Confirm the page is served.
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[tokio::test]
+    async fn status_page_follows_state_lifetime() {
+        // Confirm the page shows no connection before any state is registered.
+        let (status, shared_state_sender, history_sender) = example_status();
+        let page = async || status_page(State(status.clone())).await.0;
+        assert!(page().await.contains("<dd>Not connected yet</dd>"));
+
+        // Register a connection's state and confirm the page shows it.
+        let shared_state = Arc::new(RwLock::new(example_state()));
+        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
+        assert!(page().await.contains("<h2>Open orders</h2>"));
+
+        // Drop the state, as when a connection ends, and confirm the page shows no connection, even
+        // before the end of the connection is recorded.
+        drop(shared_state);
+        assert!(!page().await.contains("<h2>Open orders</h2>"));
+
+        // Record an error, and confirm the page shows it.
+        history_sender.send_modify(|history| {
+            history.last_error = Some(Failure {
+                at: time("2026-12-12T10:00:00-05:00[-05:00]"),
+                reason: "Connection reset".to_string(),
+            });
+        });
+        assert!(page().await.contains("Connection reset"));
     }
 
     #[test]
@@ -876,6 +994,123 @@ mod tests {
         );
 
         assert!(html.contains("<dd>Dry run: orders and cancellations are only logged</dd>"));
+    }
+
+    #[test]
+    fn render_disconnected() {
+        // Render the page some time after a connection ended and a later attempt failed.
+        let html = render(
+            &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
+            None,
+            &ConnectionHistory {
+                connected_at: Some(time("2026-12-12T09:45:00-05:00[-05:00]")),
+                disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
+                last_error: Some(Failure {
+                    at: time("2026-12-12T10:05:00-05:00[-05:00]"),
+                    reason: "Can't <connect>".to_string(),
+                }),
+                last_gateway_restart: None,
+            },
+            &DailyScreen::default(),
+            &time("2026-12-12T10:06:30-05:00[-05:00]"),
+        );
+
+        // Confirm the page says when the connection ended and what went wrong, and shows no
+        // connection details.
+        assert!(
+            html.contains("<dd>Not connected since 2026-12-12 10:00:00 -05:00 (6m 30s ago)</dd>"),
+        );
+        assert!(html.contains(
+            "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
+        ));
+        assert!(!html.contains("<dt>Connected since</dt>"));
+        assert!(!html.contains("<h2>Account</h2>"));
+    }
+
+    #[test]
+    fn render_reconnected() {
+        // Render the page for a connection made after an earlier one ended with an error.
+        let mut history = connected_history();
+        history.disconnected_at = Some(time("2026-12-12T09:58:00-05:00[-05:00]"));
+        history.last_error = Some(Failure {
+            at: time("2026-12-12T09:58:00-05:00[-05:00]"),
+            reason: "Connection reset".to_string(),
+        });
+        let html = render(
+            &time("2026-12-12T09:30:00-05:00[-05:00]"),
+            false,
+            Some(&example_state()),
+            &history,
+            &DailyScreen::default(),
+            &time("2026-12-12T10:00:00-05:00[-05:00]"),
+        );
+
+        // Confirm the page shows the connection, plus when the previous one ended and why.
+        assert!(html.contains(concat!(
+            "<dt>Connected since</dt>\n",
+            "      <dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>",
+        )));
+        assert!(html.contains(concat!(
+            "<dt>Previous connection ended</dt>\n",
+            "      <dd>2026-12-12 09:58:00 -05:00 (2m ago)</dd>",
+        )));
+        assert!(html.contains("<dd>2026-12-12 09:58:00 -05:00 (2m ago): Connection reset</dd>"));
+        assert!(html.contains("<h2>Open orders</h2>"));
+        assert!(!html.contains("Not connected"));
+    }
+
+    #[test]
+    fn render_never_connected() {
+        // Confirm the page says there hasn't been a connection yet, without an error to report.
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &DailyScreen::default(),
+            &now,
+        );
+
+        assert!(html.contains("<dd>Not connected yet</dd>"));
+        assert!(!html.contains("Last error"));
+        assert!(!html.contains("Previous connection ended"));
+        assert!(!html.contains("Last gateway restart"));
+    }
+
+    #[test]
+    fn render_gateway_restarts() {
+        // Render the page after a successful restart, then after a failed one.
+        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
+        let render_restart = |error: Option<&str>| {
+            render(
+                &time("2026-12-12T09:00:00-05:00[-05:00]"),
+                false,
+                None,
+                &ConnectionHistory {
+                    last_gateway_restart: Some(GatewayRestart {
+                        at: time("2026-12-12T09:30:00-05:00[-05:00]"),
+                        error: error.map(str::to_string),
+                    }),
+                    ..ConnectionHistory::default()
+                },
+                &DailyScreen::default(),
+                &now,
+            )
+        };
+
+        // Confirm the page says when each restart happened and how it went, escaping the error.
+        let succeeded = render_restart(None);
+        let failed = render_restart(Some("Unit <ib-gateway> not found"));
+        assert!(succeeded.contains(concat!(
+            "<dt>Last gateway restart</dt>\n",
+            "      <dd>2026-12-12 09:30:00 -05:00 (30m ago): Succeeded</dd>",
+        )));
+        assert!(failed.contains(concat!(
+            "<dd>2026-12-12 09:30:00 -05:00 (30m ago): ",
+            "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
+        )));
     }
 
     #[test]
@@ -1001,148 +1236,6 @@ mod tests {
 
         assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
-    }
-
-    #[test]
-    fn render_disconnected() {
-        // Render the page some time after a connection ended and a later attempt failed.
-        let html = render(
-            &time("2026-12-12T09:30:00-05:00[-05:00]"),
-            false,
-            None,
-            &ConnectionHistory {
-                connected_at: Some(time("2026-12-12T09:45:00-05:00[-05:00]")),
-                disconnected_at: Some(time("2026-12-12T10:00:00-05:00[-05:00]")),
-                last_error: Some(Failure {
-                    at: time("2026-12-12T10:05:00-05:00[-05:00]"),
-                    reason: "Can't <connect>".to_string(),
-                }),
-                last_gateway_restart: None,
-            },
-            &DailyScreen::default(),
-            &time("2026-12-12T10:06:30-05:00[-05:00]"),
-        );
-
-        // Confirm the page says when the connection ended and what went wrong, and shows no
-        // connection details.
-        assert!(
-            html.contains("<dd>Not connected since 2026-12-12 10:00:00 -05:00 (6m 30s ago)</dd>"),
-        );
-        assert!(html.contains(
-            "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
-        ));
-        assert!(!html.contains("<dt>Connected since</dt>"));
-        assert!(!html.contains("<h2>Account</h2>"));
-    }
-
-    #[test]
-    fn render_reconnected() {
-        // Render the page for a connection made after an earlier one ended with an error.
-        let mut history = connected_history();
-        history.disconnected_at = Some(time("2026-12-12T09:58:00-05:00[-05:00]"));
-        history.last_error = Some(Failure {
-            at: time("2026-12-12T09:58:00-05:00[-05:00]"),
-            reason: "Connection reset".to_string(),
-        });
-        let html = render(
-            &time("2026-12-12T09:30:00-05:00[-05:00]"),
-            false,
-            Some(&example_state()),
-            &history,
-            &DailyScreen::default(),
-            &time("2026-12-12T10:00:00-05:00[-05:00]"),
-        );
-
-        // Confirm the page shows the connection, plus when the previous one ended and why.
-        assert!(html.contains(concat!(
-            "<dt>Connected since</dt>\n",
-            "      <dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>",
-        )));
-        assert!(html.contains(concat!(
-            "<dt>Previous connection ended</dt>\n",
-            "      <dd>2026-12-12 09:58:00 -05:00 (2m ago)</dd>",
-        )));
-        assert!(html.contains("<dd>2026-12-12 09:58:00 -05:00 (2m ago): Connection reset</dd>"));
-        assert!(html.contains("<h2>Open orders</h2>"));
-        assert!(!html.contains("Not connected"));
-    }
-
-    #[test]
-    fn render_never_connected() {
-        // Confirm the page says there hasn't been a connection yet, without an error to report.
-        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let html = render(
-            &now,
-            false,
-            None,
-            &ConnectionHistory::default(),
-            &DailyScreen::default(),
-            &now,
-        );
-
-        assert!(html.contains("<dd>Not connected yet</dd>"));
-        assert!(!html.contains("Last error"));
-        assert!(!html.contains("Previous connection ended"));
-        assert!(!html.contains("Last gateway restart"));
-    }
-
-    #[test]
-    fn render_gateway_restarts() {
-        // Render the page after a successful restart, then after a failed one.
-        let now = time("2026-12-12T10:00:00-05:00[-05:00]");
-        let render_restart = |error: Option<&str>| {
-            render(
-                &time("2026-12-12T09:00:00-05:00[-05:00]"),
-                false,
-                None,
-                &ConnectionHistory {
-                    last_gateway_restart: Some(GatewayRestart {
-                        at: time("2026-12-12T09:30:00-05:00[-05:00]"),
-                        error: error.map(str::to_string),
-                    }),
-                    ..ConnectionHistory::default()
-                },
-                &DailyScreen::default(),
-                &now,
-            )
-        };
-
-        // Confirm the page says when each restart happened and how it went, escaping the error.
-        let succeeded = render_restart(None);
-        let failed = render_restart(Some("Unit <ib-gateway> not found"));
-        assert!(succeeded.contains(concat!(
-            "<dt>Last gateway restart</dt>\n",
-            "      <dd>2026-12-12 09:30:00 -05:00 (30m ago): Succeeded</dd>",
-        )));
-        assert!(failed.contains(concat!(
-            "<dd>2026-12-12 09:30:00 -05:00 (30m ago): ",
-            "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
-        )));
-    }
-
-    // Build an assessed mover whose symbol and model-written text need escaping, with one web
-    // source and one source that isn't a web address.
-    fn example_assessed_mover() -> AssessedMover {
-        let mut quote = MarketQuote::default();
-        quote.close = Some(100.0_f64);
-        quote.last = Some(112.0_f64);
-        AssessedMover {
-            mover: Mover {
-                contract: Contract::stock("A&B").build(),
-                quote: Some(quote),
-                option: quoted_put("A&B", 1.9_f64, 2.1_f64),
-            },
-            assessment: Assessment {
-                verdict: Verdict::Overreacted,
-                confidence: Confidence::Medium,
-                explanation: "Earnings <beat>.\n\nGuidance was \"in line\".".to_string(),
-                closing_price_target: 105.5_f64,
-                sources: vec![
-                    "https://a.example/?q=1&r=2".to_string(),
-                    "javascript:alert(1)".to_string(),
-                ],
-            },
-        }
     }
 
     #[test]
@@ -1303,99 +1396,5 @@ mod tests {
             escape("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;",
         );
-    }
-
-    #[tokio::test]
-    async fn status_page_follows_state_lifetime() {
-        // Confirm the page shows no connection before any state is registered.
-        let (status, shared_state_sender, history_sender) = example_status();
-        let page = async || status_page(State(status.clone())).await.0;
-        assert!(page().await.contains("<dd>Not connected yet</dd>"));
-
-        // Register a connection's state and confirm the page shows it.
-        let shared_state = Arc::new(RwLock::new(example_state()));
-        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
-        assert!(page().await.contains("<h2>Open orders</h2>"));
-
-        // Drop the state, as when a connection ends, and confirm the page shows no connection, even
-        // before the end of the connection is recorded.
-        drop(shared_state);
-        assert!(!page().await.contains("<h2>Open orders</h2>"));
-
-        // Record an error, and confirm the page shows it.
-        history_sender.send_modify(|history| {
-            history.last_error = Some(Failure {
-                at: time("2026-12-12T10:00:00-05:00[-05:00]"),
-                reason: "Connection reset".to_string(),
-            });
-        });
-        assert!(page().await.contains("Connection reset"));
-    }
-
-    #[tokio::test]
-    async fn serve_status_page() {
-        // Serve the page on an ephemeral port while connected.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (status, shared_state_sender, _history_sender) = example_status();
-        let shared_state = Arc::new(RwLock::new(example_state()));
-        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
-        tokio::spawn(serve_on(listener, status));
-
-        // Confirm the root path serves the page with the source's details.
-        let (root, missing) = tokio::task::spawn_blocking(move || {
-            (request(address, "/"), request(address, "/missing"))
-        })
-        .await
-        .unwrap();
-
-        assert!(root.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(root.contains("content-type: text/html; charset=utf-8\r\n"));
-        assert!(root.contains("2026-12-12 09:30:00 -05:00"));
-        assert!(root.contains("<td>A&lt;B&gt;</td>"));
-        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_until_address_is_free() {
-        // Occupy a port so the first attempt to bind it fails. The paused clock skips ahead through
-        // the delay between attempts whenever nothing else is happening.
-        let blocker = net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = blocker.local_addr().unwrap();
-        let (_shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
-        let (_history_sender, history_receiver) = watch::channel(ConnectionHistory::default());
-        let (_daily_screen_sender, daily_screen_receiver) = watch::channel(DailyScreen::default());
-        tokio::spawn(serve(
-            address.to_string(),
-            time("2026-12-12T09:30:00-05:00[-05:00]"),
-            false,
-            shared_state_receiver,
-            history_receiver,
-            daily_screen_receiver,
-        ));
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // Free the port, then fetch the page until a later attempt to bind the port serves it. Once
-        // freed, the port can briefly be taken by something else, such as another test's server or
-        // a connection to itself, so only this server's page counts.
-        drop(blocker);
-        let response = tokio::time::timeout(Duration::from_mins(1), async {
-            loop {
-                let response = tokio::task::spawn_blocking(move || try_request(address, "/"))
-                    .await
-                    .unwrap();
-                if let Ok(response) = response
-                    && response.contains("<dd>Not connected yet</dd>")
-                {
-                    return response;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        // Confirm the page is served.
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     }
 }

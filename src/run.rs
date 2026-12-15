@@ -27,14 +27,10 @@ use tokio::sync::{RwLock, watch};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
-// These constants configure timing, order lifetimes, and failure recovery.
+// These constants configure timing, the status page, and how the bot marks its orders.
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
-const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
-const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
-const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
 const QUOTE_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
-const CANCEL_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
 const ORDER_REF_PREFIX: &str = "stockholm:";
 
 // Orders that include the EARLY session need this server version, matching ibapi's
@@ -182,26 +178,6 @@ pub struct QuotedContract {
     pub updated_at: Option<Timestamp>,
 }
 
-// Save the persistent state, except in a dry run, which must not disturb a live instance's file.
-fn save_state(shared_state: &SharedState) -> io::Result<()> {
-    if shared_state.dry_run {
-        Ok(())
-    } else {
-        persistent_state::save(&shared_state.persistent)
-    }
-}
-
-// Construct empty broker state before any reports arrive.
-pub fn initial_broker_state() -> BrokerState {
-    BrokerState {
-        open_orders: BTreeMap::new(),
-        positions: None,
-        equity_with_loan_value: None,
-        init_margin_req: None,
-        quotes: BTreeMap::new(),
-    }
-}
-
 // Run the trading bot, reconnecting to IB Gateway whenever the connection ends.
 pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
@@ -322,51 +298,96 @@ fn require_early_session_support(server_version: i32) -> io::Result<()> {
     Ok(())
 }
 
-// Look up a contract's IBKR contract ID, which quotes and orders need.
-#[expect(dead_code, reason = "Kept for the options strategy.")]
-async fn resolve_contract(client: &Client, contract: &mut Contract) -> Result<(), Box<dyn Error>> {
-    let matches = client
-        .contract_details(contract)
-        .subscribe()
-        .await?
-        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
-        .await?;
-    contract.contract_id = resolve_contract_id(contract, &matches)?;
-    info!(
-        "Resolved {} to IBKR contract ID {}.",
-        contract.symbol,
-        contract.contract_id,
-    );
-
-    Ok(())
+// Construct empty broker state before any reports arrive.
+pub fn initial_broker_state() -> BrokerState {
+    BrokerState {
+        open_orders: BTreeMap::new(),
+        positions: None,
+        equity_with_loan_value: None,
+        init_margin_req: None,
+        quotes: BTreeMap::new(),
+    }
 }
 
-// Accept one positive instrument ID even when IBKR returns it for multiple venues.
-fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::Result<i32> {
-    // Report empty results separately so invalid and ambiguous matches are easy to diagnose.
-    let Some(first_match) = matches.first() else {
-        return Err(io::Error::other(format!(
-            "IBKR returned no contract for {} on {}.",
-            contract.symbol,
-            contract.exchange,
-        )));
-    };
+// Reconcile current open orders placed by Stockholm.
+async fn fetch_orders(
+    client: &Client,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    // Mark the start of the request before collecting its results.
+    debug!("Requesting Stockholm open orders…");
 
-    // Reject invalid IDs or any result that points to a different instrument.
-    let contract_id = first_match.contract.contract_id;
-    if contract_id <= 0_i32
-        || matches
-            .iter()
-            .any(|details| details.contract.contract_id != contract_id)
-    {
-        return Err(io::Error::other(format!(
-            "IBKR returned invalid or ambiguous contract IDs for {} on {}.",
-            contract.symbol,
-            contract.exchange,
-        )));
+    // Request every current open order across associated accounts and API clients.
+    let mut orders = client.all_open_orders().await?;
+    let mut order_count: usize = 0;
+    let mut open_order_refs = HashSet::new();
+    let mut highest_own_order_id = None;
+
+    // Process the complete snapshot of open orders.
+    while let Some(item) = orders.next().await {
+        // Refuse an incomplete snapshot, which would prune orders that are still open.
+        let Some(order) = data_or_resync(item?, "open orders")? else {
+            continue;
+        };
+        match order {
+            Orders::OpenOrder(data) => {
+                // Note this client's highest order ID, since IBKR refuses new IDs at or below it.
+                if data.order.client_id == client.client_id() {
+                    highest_own_order_id = highest_own_order_id.max(Some(data.order.order_id));
+                }
+
+                // Track only orders carrying Stockholm's reference prefix.
+                if data.order.order_ref.starts_with(ORDER_REF_PREFIX) {
+                    order_count += 1;
+                    open_order_refs.insert(data.order.order_ref.clone());
+                    update_open_order(shared_state, &data).await?;
+                    debug!("Stockholm open order: {data:?}");
+                }
+            }
+            Orders::OrderStatus(status) => {
+                update_order_status(shared_state, &status).await?;
+            }
+        }
     }
 
-    Ok(contract_id)
+    // Move past this client's surviving order IDs, which a restarted gateway may suggest reusing.
+    if let Some(highest_own_order_id) = highest_own_order_id {
+        let mut skipped: usize = 0;
+        while client.next_order_id() <= highest_own_order_id {
+            skipped += 1;
+        }
+        if skipped > 0 {
+            info!("Skipped {skipped} order IDs to stay above open order {highest_own_order_id}.");
+        }
+    }
+
+    // Prune both representations together using IB's complete open-order snapshot.
+    {
+        let mut shared_state = shared_state.write().await;
+        let previous_len = shared_state.persistent.open_orders.len();
+        shared_state
+            .persistent
+            .open_orders
+            .retain(|order| open_order_refs.contains(&order.order_ref));
+        shared_state
+            .broker
+            .open_orders
+            .retain(|_, order| open_order_refs.contains(&order.order_ref));
+        if shared_state.persistent.open_orders.len() != previous_len {
+            save_state(&shared_state)?;
+        }
+    }
+
+    // Confirm that the complete response arrived even when it contained no orders.
+    if order_count == 0 {
+        debug!("No Stockholm open orders found.");
+    } else if order_count == 1 {
+        debug!("Finished listing 1 Stockholm open order.");
+    } else {
+        debug!("Finished listing {order_count} Stockholm open orders.");
+    }
+
+    Ok(())
 }
 
 // Run one control-loop step: log the bot's status, stream quotes for every contract held, and
@@ -424,140 +445,26 @@ async fn run_control_step(
     Ok(())
 }
 
-// Stream account summary updates across all accessible accounts.
-async fn stream_account_summary(
-    client: &Client,
-    shared_state: &RwLock<SharedState>,
-) -> Result<(), Box<dyn Error>> {
-    // Mark the start of the request before collecting its results.
-    debug!("Requesting account summary…");
+// Format open orders consistently for the control-loop status log.
+fn format_open_orders(open_orders: &BTreeMap<i32, BrokerOrder>) -> String {
+    // Include the execution progress needed to understand reserved cash and quantities, in order ID
+    // order so repeated status lines remain easy to compare.
+    let open_orders = open_orders
+        .values()
+        .map(|order| {
+            format!(
+                "{} {} @ ${:.2} ({} filled, {} remaining)",
+                order.side,
+                order.contract.symbol,
+                order.price,
+                order.filled_quantity,
+                order.remaining_quantity,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
 
-    // Request every supported summary field across all accessible accounts.
-    let mut summaries = client
-        .account_summary("All", AccountSummaryTags::ALL)
-        .await?;
-
-    // Log the initial summary and subsequent updates for the life of the connection.
-    while let Some(item) = summaries.next().await {
-        let Some(update) = data_or_resync(item?, "account summary updates")? else {
-            continue;
-        };
-        match update {
-            AccountSummaryResult::Summary(summary) => {
-                // Retain valid account metrics for the control steps and the status page.
-                update_account_metric(shared_state, &summary.tag, &summary.value).await?;
-
-                if summary.currency.is_empty() {
-                    debug!(
-                        "Account summary for {}: {} = {}",
-                        summary.account,
-                        summary.tag,
-                        summary.value,
-                    );
-                } else {
-                    debug!(
-                        "Account summary for {}: {} = {} {}",
-                        summary.account,
-                        summary.tag,
-                        summary.value,
-                        summary.currency,
-                    );
-                }
-            }
-            AccountSummaryResult::End => {
-                debug!("Finished listing initial account summary.");
-            }
-        }
-    }
-
-    Err(ibapi::Error::UnexpectedEndOfStream.into())
-}
-
-// Stream order updates for the life of the connection.
-async fn stream_order_updates(
-    mut updates: Subscription<OrderUpdate>,
-    shared_state: &RwLock<SharedState>,
-) -> Result<(), Box<dyn Error>> {
-    // Log the start of the stream subscribed before the initial order reconciliation.
-    debug!("Streaming order updates…");
-
-    // Process and log every order-related event while propagating stream failures.
-    while let Some(item) = updates.next().await {
-        // Stop tracking an order that IBKR rejected or reports it doesn't have.
-        if let Ok(SubscriptionItem::Notice(notice)) = &item
-            && let Some(order_id) = notice.request_id
-            && forget_missing_order(shared_state, order_id, notice).await?
-        {
-            warn!("Stopped tracking order {order_id}, which IBKR doesn't have: {notice}");
-        }
-
-        // Skip notices and resynchronize after lost updates.
-        let Some(update) = data_or_resync(item?, "order updates")? else {
-            continue;
-        };
-
-        // Keep persistent identities and broker details synchronized for managed orders.
-        match &update {
-            OrderUpdate::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
-                update_open_order(shared_state, data).await?;
-            }
-            OrderUpdate::OrderStatus(status) => {
-                update_order_status(shared_state, status).await?;
-            }
-            OrderUpdate::OpenOrder(_)
-            | OrderUpdate::OrderBound(_)
-            | OrderUpdate::ExecutionData(_)
-            | OrderUpdate::CommissionAndFeesReport(_) => {}
-        }
-
-        debug!("Order update: {update:?}");
-    }
-
-    Err(ibapi::Error::UnexpectedEndOfStream.into())
-}
-
-// Stream positions in every contract for the life of the connection.
-async fn stream_positions(
-    client: &Client,
-    shared_state: &RwLock<SharedState>,
-) -> Result<(), Box<dyn Error>> {
-    // Subscribe to an initial snapshot followed by incremental position updates.
-    let mut updates = client.positions().await?;
-    debug!("Streaming positions…");
-
-    // Collect the initial snapshot locally and publish it once complete, then apply later updates
-    // directly.
-    let mut snapshot = BTreeMap::new();
-    while let Some(item) = updates.next().await {
-        let Some(update) = data_or_resync(item?, "position updates")? else {
-            continue;
-        };
-        let mut shared_state = shared_state.write().await;
-        match update {
-            PositionUpdate::Position(position) => {
-                shared_state
-                    .broker
-                    .positions
-                    .as_mut()
-                    .unwrap_or(&mut snapshot)
-                    .insert(
-                        position.contract.contract_id,
-                        Holding {
-                            contract: position.contract,
-                            quantity: position.position,
-                        },
-                    );
-            }
-            PositionUpdate::End => {
-                shared_state
-                    .broker
-                    .positions
-                    .get_or_insert_with(|| mem::take(&mut snapshot));
-            }
-        }
-    }
-
-    Err(ibapi::Error::UnexpectedEndOfStream.into())
+    format!("[{open_orders}]")
 }
 
 // Start and stop quote streams so there's one for every contract held, after collecting the streams
@@ -723,237 +630,53 @@ async fn stream_quotes(
     Err(ibapi::Error::UnexpectedEndOfStream.into())
 }
 
-// Unwrap a subscription item, logging notices and reporting lost items as an error so the
-// connection loop reconnects and rebuilds state from fresh snapshots.
-fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Option<T>> {
-    match item {
-        SubscriptionItem::Data(data) => Ok(Some(data)),
-        SubscriptionItem::Notice(notice) => {
-            debug!("Notice on {stream}: {notice}");
-            Ok(None)
-        }
-        SubscriptionItem::Gap(gap) => Err(io::Error::other(format!(
-            "Lost {stream} ({gap}). Reconnecting to resynchronize.",
-        ))),
-    }
-}
-
-// Format open orders consistently for the control-loop status log.
-fn format_open_orders(open_orders: &BTreeMap<i32, BrokerOrder>) -> String {
-    // Include the execution progress needed to understand reserved cash and quantities, in order ID
-    // order so repeated status lines remain easy to compare.
-    let open_orders = open_orders
-        .values()
-        .map(|order| {
-            format!(
-                "{} {} @ ${:.2} ({} filled, {} remaining)",
-                order.side,
-                order.contract.symbol,
-                order.price,
-                order.filled_quantity,
-                order.remaining_quantity,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    format!("[{open_orders}]")
-}
-
-// Cancel expired orders whose most recent cancellation attempt is old enough to retry.
-#[expect(dead_code, reason = "Kept for the options strategy.")]
-async fn cancel_expired_orders(
-    client: &Client,
-    shared_state: &RwLock<SharedState>,
-) -> Result<(), Box<dyn Error>> {
-    // Join order representations and persist cancellation attempts under one state guard.
-    let (cancellation_attempts, dry_run) = {
-        let mut shared_state = shared_state.write().await;
-        let broker_orders = shared_state
-            .broker
-            .open_orders
-            .iter()
-            .map(|(&order_id, order)| (order.order_ref.clone(), (order_id, order.side)))
-            .collect::<HashMap<_, _>>();
-        let mut attempts = Vec::new();
-        for order in &mut shared_state.persistent.open_orders {
-            let Some((order_id, side)) = broker_orders.get(&order.order_ref) else {
-                continue;
-            };
-            if cancellation_due(order, *side) {
-                order.last_cancelled_at = Some(Timestamp::now());
-                attempts.push((*order_id, order.order_ref.clone()));
-            }
-        }
-        if !attempts.is_empty() {
-            save_state(&shared_state)?;
-        }
-        (attempts, shared_state.dry_run)
-    };
-
-    // Send every due cancellation and leave resources reserved until terminal updates arrive or
-    // IBKR reports that it has no such order. A dry run only logs the cancellations.
-    for (order_id, order_ref) in cancellation_attempts {
-        if dry_run {
-            info!("Dry run: would cancel expired order {order_id} ({order_ref}).");
-        } else {
-            info!("Cancelling expired order {order_id} ({order_ref})…");
-            let _subscription = client.cancel_order(order_id).await?;
-        }
-    }
-
-    Ok(())
-}
-
-// Place a limit order to buy or sell the requested quantity.
-#[expect(dead_code, reason = "Kept for the options strategy.")]
-async fn place_limit_order(
-    client: &Client,
-    contract: &Contract,
-    side: Side,
-    quantity: f64,
-    limit: f64,
-    shared_state: &RwLock<SharedState>,
-) -> Result<(), Box<dyn Error>> {
-    // Build an order eligible for every trading session, with a stable Stockholm-generated
-    // correlation reference.
-    let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
-    let builder = client.order(contract);
-    let mut order = match side {
-        Side::Buy => builder.buy(quantity),
-        Side::Sell => builder.sell(quantity),
-    }
-    .limit(limit)
-    .outside_rth()
-    .order_ref(&order_ref)
-    .build()?;
-    order.include_early = true;
-
-    // Log the order instead of recording and submitting it during a dry run.
-    if shared_state.read().await.dry_run {
-        info!(
-            "Dry run: would submit limit {side} ({order_ref}): {quantity} {} @ ${limit:.2}",
-            contract.symbol,
-        );
-        return Ok(());
-    }
-
-    // Record both representations and persist the pending order before submitting it.
-    let order_id = client.next_order_id();
-    {
-        let mut shared_state = shared_state.write().await;
-        shared_state
-            .persistent
-            .open_orders
-            .push(persistent_state::OpenOrder {
-                order_ref: order_ref.clone(),
-                perm_id: None,
-                created_at: Timestamp::now(),
-                last_cancelled_at: None,
-            });
-        shared_state.broker.open_orders.insert(
-            order_id,
-            BrokerOrder {
-                order_ref: order_ref.clone(),
-                contract: contract.clone(),
-                price: limit,
-                side,
-                filled_quantity: 0.0_f64,
-                remaining_quantity: quantity,
-            },
-        );
-        save_state(&shared_state)?;
-    }
-
-    // Submit the order only after its state has been safely persisted.
-    client.submit_order(order_id, contract, &order).await?;
-    info!(
-        "Submitted limit {side} {order_id} ({order_ref}): {quantity} {} @ ${limit:.2}",
-        contract.symbol,
-    );
-
-    Ok(())
-}
-
-// Reconcile current open orders placed by Stockholm.
-async fn fetch_orders(
+// Stream account summary updates across all accessible accounts.
+async fn stream_account_summary(
     client: &Client,
     shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Mark the start of the request before collecting its results.
-    debug!("Requesting Stockholm open orders…");
+    debug!("Requesting account summary…");
 
-    // Request every current open order across associated accounts and API clients.
-    let mut orders = client.all_open_orders().await?;
-    let mut order_count: usize = 0;
-    let mut open_order_refs = HashSet::new();
-    let mut highest_own_order_id = None;
+    // Request every supported summary field across all accessible accounts.
+    let mut summaries = client
+        .account_summary("All", AccountSummaryTags::ALL)
+        .await?;
 
-    // Process the complete snapshot of open orders.
-    while let Some(item) = orders.next().await {
-        // Refuse an incomplete snapshot, which would prune orders that are still open.
-        let Some(order) = data_or_resync(item?, "open orders")? else {
+    // Log the initial summary and subsequent updates for the life of the connection.
+    while let Some(item) = summaries.next().await {
+        let Some(update) = data_or_resync(item?, "account summary updates")? else {
             continue;
         };
-        match order {
-            Orders::OpenOrder(data) => {
-                // Note this client's highest order ID, since IBKR refuses new IDs at or below it.
-                if data.order.client_id == client.client_id() {
-                    highest_own_order_id = highest_own_order_id.max(Some(data.order.order_id));
-                }
+        match update {
+            AccountSummaryResult::Summary(summary) => {
+                // Retain valid account metrics for the control steps and the status page.
+                update_account_metric(shared_state, &summary.tag, &summary.value).await?;
 
-                // Track only orders carrying Stockholm's reference prefix.
-                if data.order.order_ref.starts_with(ORDER_REF_PREFIX) {
-                    order_count += 1;
-                    open_order_refs.insert(data.order.order_ref.clone());
-                    update_open_order(shared_state, &data).await?;
-                    debug!("Stockholm open order: {data:?}");
+                if summary.currency.is_empty() {
+                    debug!(
+                        "Account summary for {}: {} = {}",
+                        summary.account,
+                        summary.tag,
+                        summary.value,
+                    );
+                } else {
+                    debug!(
+                        "Account summary for {}: {} = {} {}",
+                        summary.account,
+                        summary.tag,
+                        summary.value,
+                        summary.currency,
+                    );
                 }
             }
-            Orders::OrderStatus(status) => {
-                update_order_status(shared_state, &status).await?;
+            AccountSummaryResult::End => {
+                debug!("Finished listing initial account summary.");
             }
         }
     }
 
-    // Move past this client's surviving order IDs, which a restarted gateway may suggest reusing.
-    if let Some(highest_own_order_id) = highest_own_order_id {
-        let mut skipped: usize = 0;
-        while client.next_order_id() <= highest_own_order_id {
-            skipped += 1;
-        }
-        if skipped > 0 {
-            info!("Skipped {skipped} order IDs to stay above open order {highest_own_order_id}.");
-        }
-    }
-
-    // Prune both representations together using IB's complete open-order snapshot.
-    {
-        let mut shared_state = shared_state.write().await;
-        let previous_len = shared_state.persistent.open_orders.len();
-        shared_state
-            .persistent
-            .open_orders
-            .retain(|order| open_order_refs.contains(&order.order_ref));
-        shared_state
-            .broker
-            .open_orders
-            .retain(|_, order| open_order_refs.contains(&order.order_ref));
-        if shared_state.persistent.open_orders.len() != previous_len {
-            save_state(&shared_state)?;
-        }
-    }
-
-    // Confirm that the complete response arrived even when it contained no orders.
-    if order_count == 0 {
-        debug!("No Stockholm open orders found.");
-    } else if order_count == 1 {
-        debug!("Finished listing 1 Stockholm open order.");
-    } else {
-        debug!("Finished listing {order_count} Stockholm open orders.");
-    }
-
-    Ok(())
+    Err(ibapi::Error::UnexpectedEndOfStream.into())
 }
 
 // Update tracked metrics from matching account-summary fields.
@@ -981,6 +704,89 @@ async fn update_account_metric(
     }
 
     Ok(())
+}
+
+// Stream order updates for the life of the connection.
+async fn stream_order_updates(
+    mut updates: Subscription<OrderUpdate>,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    // Log the start of the stream subscribed before the initial order reconciliation.
+    debug!("Streaming order updates…");
+
+    // Process and log every order-related event while propagating stream failures.
+    while let Some(item) = updates.next().await {
+        // Stop tracking an order that IBKR rejected or reports it doesn't have.
+        if let Ok(SubscriptionItem::Notice(notice)) = &item
+            && let Some(order_id) = notice.request_id
+            && forget_missing_order(shared_state, order_id, notice).await?
+        {
+            warn!("Stopped tracking order {order_id}, which IBKR doesn't have: {notice}");
+        }
+
+        // Skip notices and resynchronize after lost updates.
+        let Some(update) = data_or_resync(item?, "order updates")? else {
+            continue;
+        };
+
+        // Keep persistent identities and broker details synchronized for managed orders.
+        match &update {
+            OrderUpdate::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
+                update_open_order(shared_state, data).await?;
+            }
+            OrderUpdate::OrderStatus(status) => {
+                update_order_status(shared_state, status).await?;
+            }
+            OrderUpdate::OpenOrder(_)
+            | OrderUpdate::OrderBound(_)
+            | OrderUpdate::ExecutionData(_)
+            | OrderUpdate::CommissionAndFeesReport(_) => {}
+        }
+
+        debug!("Order update: {update:?}");
+    }
+
+    Err(ibapi::Error::UnexpectedEndOfStream.into())
+}
+
+// Stop tracking an order when a notice shows IBKR doesn't have it, and report whether it stopped.
+async fn forget_missing_order(
+    shared_state: &RwLock<SharedState>,
+    order_id: i32,
+    notice: &Notice,
+) -> io::Result<bool> {
+    // Consider only orders tracked on this connection, noting whether IBKR has acknowledged them.
+    let mut shared_state = shared_state.write().await;
+    let Some(order_ref) = shared_state
+        .broker
+        .open_orders
+        .get(&order_id)
+        .map(|order| order.order_ref.clone())
+    else {
+        return Ok(false);
+    };
+    let acknowledged = shared_state
+        .persistent
+        .open_orders
+        .iter()
+        .any(|order| order.order_ref == order_ref && order.perm_id.is_some());
+    if !order_missing_at_ibkr(notice, acknowledged) {
+        return Ok(false);
+    }
+
+    // Remove both representations and persist the removal under one state guard.
+    if remove_open_order(&mut shared_state, order_id, None) {
+        save_state(&shared_state)?;
+    }
+
+    Ok(true)
+}
+
+// Decide whether an order notice means IBKR doesn't have the order: a cancellation found no such
+// order, or an error arrived before IBKR acknowledged the order, which means IBKR refused it.
+fn order_missing_at_ibkr(notice: &Notice, acknowledged: bool) -> bool {
+    notice.cancel_reply() == Some(CancelReply::NotFound)
+        || (!acknowledged && notice.is_error() && !notice.is_order_change_rejection())
 }
 
 // Record the latest details for an open Stockholm order.
@@ -1076,46 +882,6 @@ async fn update_order_status(
     Ok(())
 }
 
-// Stop tracking an order when a notice shows IBKR doesn't have it, and report whether it stopped.
-async fn forget_missing_order(
-    shared_state: &RwLock<SharedState>,
-    order_id: i32,
-    notice: &Notice,
-) -> io::Result<bool> {
-    // Consider only orders tracked on this connection, noting whether IBKR has acknowledged them.
-    let mut shared_state = shared_state.write().await;
-    let Some(order_ref) = shared_state
-        .broker
-        .open_orders
-        .get(&order_id)
-        .map(|order| order.order_ref.clone())
-    else {
-        return Ok(false);
-    };
-    let acknowledged = shared_state
-        .persistent
-        .open_orders
-        .iter()
-        .any(|order| order.order_ref == order_ref && order.perm_id.is_some());
-    if !order_missing_at_ibkr(notice, acknowledged) {
-        return Ok(false);
-    }
-
-    // Remove both representations and persist the removal under one state guard.
-    if remove_open_order(&mut shared_state, order_id, None) {
-        save_state(&shared_state)?;
-    }
-
-    Ok(true)
-}
-
-// Decide whether an order notice means IBKR doesn't have the order: a cancellation found no such
-// order, or an error arrived before IBKR acknowledged the order, which means IBKR refused it.
-fn order_missing_at_ibkr(notice: &Notice, acknowledged: bool) -> bool {
-    notice.cancel_reply() == Some(CancelReply::NotFound)
-        || (!acknowledged && notice.is_error() && !notice.is_order_change_rejection())
-}
-
 // Remove an order from both representations, reporting whether persistent state changed.
 fn remove_open_order(shared_state: &mut SharedState, order_id: i32, perm_id: Option<i64>) -> bool {
     // Match by the connection's order ID, or by permanent ID for orders without local details.
@@ -1138,6 +904,128 @@ fn remove_open_order(shared_state: &mut SharedState, order_id: i32, perm_id: Opt
     }
 
     shared_state.persistent.open_orders.len() != previous_len
+}
+
+// Save the persistent state, except in a dry run, which must not disturb a live instance's file.
+fn save_state(shared_state: &SharedState) -> io::Result<()> {
+    if shared_state.dry_run {
+        Ok(())
+    } else {
+        persistent_state::save(&shared_state.persistent)
+    }
+}
+
+// Stream positions in every contract for the life of the connection.
+async fn stream_positions(
+    client: &Client,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    // Subscribe to an initial snapshot followed by incremental position updates.
+    let mut updates = client.positions().await?;
+    debug!("Streaming positions…");
+
+    // Collect the initial snapshot locally and publish it once complete, then apply later updates
+    // directly.
+    let mut snapshot = BTreeMap::new();
+    while let Some(item) = updates.next().await {
+        let Some(update) = data_or_resync(item?, "position updates")? else {
+            continue;
+        };
+        let mut shared_state = shared_state.write().await;
+        match update {
+            PositionUpdate::Position(position) => {
+                shared_state
+                    .broker
+                    .positions
+                    .as_mut()
+                    .unwrap_or(&mut snapshot)
+                    .insert(
+                        position.contract.contract_id,
+                        Holding {
+                            contract: position.contract,
+                            quantity: position.position,
+                        },
+                    );
+            }
+            PositionUpdate::End => {
+                shared_state
+                    .broker
+                    .positions
+                    .get_or_insert_with(|| mem::take(&mut snapshot));
+            }
+        }
+    }
+
+    Err(ibapi::Error::UnexpectedEndOfStream.into())
+}
+
+// Unwrap a subscription item, logging notices and reporting lost items as an error so the
+// connection loop reconnects and rebuilds state from fresh snapshots.
+fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Option<T>> {
+    match item {
+        SubscriptionItem::Data(data) => Ok(Some(data)),
+        SubscriptionItem::Notice(notice) => {
+            debug!("Notice on {stream}: {notice}");
+            Ok(None)
+        }
+        SubscriptionItem::Gap(gap) => Err(io::Error::other(format!(
+            "Lost {stream} ({gap}). Reconnecting to resynchronize.",
+        ))),
+    }
+}
+
+// Everything from here to the tests is kept for the options strategy and isn't used yet. These
+// constants configure contract lookups, order lifetimes, and cancellation retries.
+const CONTRACT_DETAILS_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+const BUY_ORDER_TTL: SignedDuration = SignedDuration::from_secs(5);
+const SELL_ORDER_TTL: SignedDuration = SignedDuration::from_secs(120);
+const CANCEL_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
+
+// Look up a contract's IBKR contract ID, which quotes and orders need.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
+async fn resolve_contract(client: &Client, contract: &mut Contract) -> Result<(), Box<dyn Error>> {
+    let matches = client
+        .contract_details(contract)
+        .subscribe()
+        .await?
+        .collect_to_end_within(CONTRACT_DETAILS_TIMEOUT)
+        .await?;
+    contract.contract_id = resolve_contract_id(contract, &matches)?;
+    info!(
+        "Resolved {} to IBKR contract ID {}.",
+        contract.symbol,
+        contract.contract_id,
+    );
+
+    Ok(())
+}
+
+// Accept one positive instrument ID even when IBKR returns it for multiple venues.
+fn resolve_contract_id(contract: &Contract, matches: &[ContractDetails]) -> io::Result<i32> {
+    // Report empty results separately so invalid and ambiguous matches are easy to diagnose.
+    let Some(first_match) = matches.first() else {
+        return Err(io::Error::other(format!(
+            "IBKR returned no contract for {} on {}.",
+            contract.symbol,
+            contract.exchange,
+        )));
+    };
+
+    // Reject invalid IDs or any result that points to a different instrument.
+    let contract_id = first_match.contract.contract_id;
+    if contract_id <= 0_i32
+        || matches
+            .iter()
+            .any(|details| details.contract.contract_id != contract_id)
+    {
+        return Err(io::Error::other(format!(
+            "IBKR returned invalid or ambiguous contract IDs for {} on {}.",
+            contract.symbol,
+            contract.exchange,
+        )));
+    }
+
+    Ok(contract_id)
 }
 
 // Total the notional still reserved by active buy orders.
@@ -1173,21 +1061,6 @@ fn calculate_open_sell_quantity(
         .sum()
 }
 
-// Determine whether an open order has expired and is eligible for another cancellation attempt.
-fn cancellation_due(order: &persistent_state::OpenOrder, side: Side) -> bool {
-    // Apply the side-specific lifetime.
-    let time_to_live = match side {
-        Side::Buy => BUY_ORDER_TTL,
-        Side::Sell => SELL_ORDER_TTL,
-    };
-
-    // Space repeated cancellation requests even after the order has expired.
-    Timestamp::now() >= order.created_at + time_to_live
-        && order.last_cancelled_at.is_none_or(|last_cancelled_at| {
-            Timestamp::now() >= last_cancelled_at + CANCEL_RETRY_DELAY
-        })
-}
-
 // Calculate buffered buying power and round it down to the nearest cent.
 #[cfg_attr(
     not(test),
@@ -1220,6 +1093,136 @@ fn round_down_to_cent(price: f64) -> f64 {
 )]
 fn round_up_to_cent(price: f64) -> f64 {
     (price * 100.0_f64).ceil() / 100.0_f64
+}
+
+// Place a limit order to buy or sell the requested quantity.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
+async fn place_limit_order(
+    client: &Client,
+    contract: &Contract,
+    side: Side,
+    quantity: f64,
+    limit: f64,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    // Build an order eligible for every trading session, with a stable Stockholm-generated
+    // correlation reference.
+    let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
+    let builder = client.order(contract);
+    let mut order = match side {
+        Side::Buy => builder.buy(quantity),
+        Side::Sell => builder.sell(quantity),
+    }
+    .limit(limit)
+    .outside_rth()
+    .order_ref(&order_ref)
+    .build()?;
+    order.include_early = true;
+
+    // Log the order instead of recording and submitting it during a dry run.
+    if shared_state.read().await.dry_run {
+        info!(
+            "Dry run: would submit limit {side} ({order_ref}): {quantity} {} @ ${limit:.2}",
+            contract.symbol,
+        );
+        return Ok(());
+    }
+
+    // Record both representations and persist the pending order before submitting it.
+    let order_id = client.next_order_id();
+    {
+        let mut shared_state = shared_state.write().await;
+        shared_state
+            .persistent
+            .open_orders
+            .push(persistent_state::OpenOrder {
+                order_ref: order_ref.clone(),
+                perm_id: None,
+                created_at: Timestamp::now(),
+                last_cancelled_at: None,
+            });
+        shared_state.broker.open_orders.insert(
+            order_id,
+            BrokerOrder {
+                order_ref: order_ref.clone(),
+                contract: contract.clone(),
+                price: limit,
+                side,
+                filled_quantity: 0.0_f64,
+                remaining_quantity: quantity,
+            },
+        );
+        save_state(&shared_state)?;
+    }
+
+    // Submit the order only after its state has been safely persisted.
+    client.submit_order(order_id, contract, &order).await?;
+    info!(
+        "Submitted limit {side} {order_id} ({order_ref}): {quantity} {} @ ${limit:.2}",
+        contract.symbol,
+    );
+
+    Ok(())
+}
+
+// Cancel expired orders whose most recent cancellation attempt is old enough to retry.
+#[expect(dead_code, reason = "Kept for the options strategy.")]
+async fn cancel_expired_orders(
+    client: &Client,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    // Join order representations and persist cancellation attempts under one state guard.
+    let (cancellation_attempts, dry_run) = {
+        let mut shared_state = shared_state.write().await;
+        let broker_orders = shared_state
+            .broker
+            .open_orders
+            .iter()
+            .map(|(&order_id, order)| (order.order_ref.clone(), (order_id, order.side)))
+            .collect::<HashMap<_, _>>();
+        let mut attempts = Vec::new();
+        for order in &mut shared_state.persistent.open_orders {
+            let Some((order_id, side)) = broker_orders.get(&order.order_ref) else {
+                continue;
+            };
+            if cancellation_due(order, *side) {
+                order.last_cancelled_at = Some(Timestamp::now());
+                attempts.push((*order_id, order.order_ref.clone()));
+            }
+        }
+        if !attempts.is_empty() {
+            save_state(&shared_state)?;
+        }
+        (attempts, shared_state.dry_run)
+    };
+
+    // Send every due cancellation and leave resources reserved until terminal updates arrive or
+    // IBKR reports that it has no such order. A dry run only logs the cancellations.
+    for (order_id, order_ref) in cancellation_attempts {
+        if dry_run {
+            info!("Dry run: would cancel expired order {order_id} ({order_ref}).");
+        } else {
+            info!("Cancelling expired order {order_id} ({order_ref})…");
+            let _subscription = client.cancel_order(order_id).await?;
+        }
+    }
+
+    Ok(())
+}
+
+// Determine whether an open order has expired and is eligible for another cancellation attempt.
+fn cancellation_due(order: &persistent_state::OpenOrder, side: Side) -> bool {
+    // Apply the side-specific lifetime.
+    let time_to_live = match side {
+        Side::Buy => BUY_ORDER_TTL,
+        Side::Sell => SELL_ORDER_TTL,
+    };
+
+    // Space repeated cancellation requests even after the order has expired.
+    Timestamp::now() >= order.created_at + time_to_live
+        && order.last_cancelled_at.is_none_or(|last_cancelled_at| {
+            Timestamp::now() >= last_cancelled_at + CANCEL_RETRY_DELAY
+        })
 }
 
 #[cfg(test)]
@@ -1268,55 +1271,130 @@ mod tests {
     }
 
     #[test]
-    fn buffer_and_round_down_buying_power() {
-        // Apply the equity buffer before the margin formula and floor the result to cents.
-        let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 0.0);
-
-        assert!((buying_power - 933.33_f64).abs() < f64::EPSILON);
+    fn require_early_session_server_version() {
+        // Accept the first server version that supports EARLY-session orders and reject older ones.
+        assert!(require_early_session_support(228_i32).is_ok());
+        assert!(require_early_session_support(229_i32).is_ok());
+        assert!(require_early_session_support(227_i32).is_err());
     }
 
     #[test]
-    fn clamp_negative_buying_power() {
-        // Report zero once existing margin exceeds the buffered margin budget.
-        let buying_power = calculate_buying_power(1_000.0, 900.0, 20.0, 75.0, 0.0);
+    fn format_open_orders_by_order_id() {
+        // Describe a buy and a sell, inserted out of order.
+        let mut open_orders = BTreeMap::new();
+        for (order_id, side, price) in [(9_i32, Side::Sell, 10.5_f64), (3_i32, Side::Buy, 9.25_f64)]
+        {
+            open_orders.insert(
+                order_id,
+                BrokerOrder {
+                    order_ref: format!("stockholm:{order_id}"),
+                    contract: Contract::stock("AAPL").build(),
+                    price,
+                    side,
+                    filled_quantity: 1.0,
+                    remaining_quantity: 2.0,
+                },
+            );
+        }
 
-        assert!(buying_power.abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn reserve_open_buy_order_margin() {
-        // Deduct the unfilled buy notional after converting it to required margin.
-        let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 200.0);
-
-        assert!((buying_power - 733.33_f64).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn resynchronize_only_after_lost_items() {
-        // Pass data through, skip notices, and reject gaps so the connection loop reconnects.
-        let notice = Notice {
-            request_id: None,
-            code: 2104,
-            message: "Market data farm connection is OK".to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        };
-
+        // Confirm each order is described in order ID order with its side in lowercase.
         assert_eq!(
-            data_or_resync(SubscriptionItem::Data(7_i32), "test updates").unwrap(),
-            Some(7_i32),
+            format_open_orders(&open_orders),
+            concat!(
+                "[buy AAPL @ $9.25 (1 filled, 2 remaining), ",
+                "sell AAPL @ $10.50 (1 filled, 2 remaining)]",
+            ),
         );
+    }
+
+    #[test]
+    fn quote_every_contract_held() {
+        // Quote nothing before the initial snapshot completes.
+        assert!(quote_contracts(None).is_empty());
+
+        // Quote long and short positions, but not closed ones, through the smart router.
+        let holding = |symbol: &str, contract_id, quantity| {
+            let contract = Contract {
+                contract_id,
+                symbol: symbol.into(),
+                exchange: "".into(),
+                ..Contract::default()
+            };
+            (contract_id, Holding { contract, quantity })
+        };
+        let positions = BTreeMap::from([
+            holding("AAPL", 101_i32, 10.0_f64),
+            holding("VGT", 102_i32, 0.0_f64),
+            holding("MSFT", 103_i32, -2.0_f64),
+        ]);
+        let contracts = quote_contracts(Some(&positions));
         assert_eq!(
-            data_or_resync(SubscriptionItem::<i32>::Notice(notice), "test updates").unwrap(),
-            None,
+            contracts.keys().copied().collect::<Vec<_>>(),
+            vec![101_i32, 103_i32],
         );
         assert!(
-            data_or_resync(
-                SubscriptionItem::<i32>::Gap(Gap::Lagged { skipped: 3 }),
-                "test updates",
-            )
-            .is_err(),
+            contracts
+                .values()
+                .all(|contract| contract.exchange == "SMART"),
         );
+    }
+
+    #[test]
+    fn plan_quote_streams_from_differences() {
+        // Need three contracts, one of whose streams recently failed, while streaming one of them
+        // and two others.
+        let contract = |contract_id| Contract {
+            contract_id,
+            ..Contract::default()
+        };
+        let needed = BTreeMap::from([
+            (101_i32, contract(101_i32)),
+            (102_i32, contract(102_i32)),
+            (103_i32, contract(103_i32)),
+        ]);
+        let streamed = HashSet::from([101_i32, 105_i32, 104_i32]);
+        let failures = BTreeMap::from([(103_i32, Timestamp::UNIX_EPOCH)]);
+
+        // Start only the missing stream that isn't waiting to retry, and stop the others in order.
+        let (to_start, to_stop) = plan_quote_streams(&needed, &streamed, &failures);
+        assert_eq!(
+            to_start
+                .iter()
+                .map(|contract| contract.contract_id)
+                .collect::<Vec<_>>(),
+            vec![102_i32],
+        );
+        assert_eq!(to_stop, vec![104_i32, 105_i32]);
+    }
+
+    #[tokio::test]
+    async fn retain_only_valid_account_metrics() {
+        // Confirm only finite numeric tracked summaries update the broker state.
+        let shared_state = RwLock::new(SharedState {
+            persistent: persistent_state::initial(),
+            broker: initial_broker_state(),
+            dry_run: false,
+        });
+        update_account_metric(
+            &shared_state,
+            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
+            "1234.5",
+        )
+        .await
+        .unwrap();
+        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "234.5")
+            .await
+            .unwrap();
+        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "NaN")
+            .await
+            .unwrap();
+        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "9999")
+            .await
+            .unwrap();
+
+        let shared_state = shared_state.read().await;
+        assert_eq!(shared_state.broker.equity_with_loan_value, Some(1234.5_f64));
+        assert_eq!(shared_state.broker.init_margin_req, Some(234.5_f64));
     }
 
     #[test]
@@ -1397,11 +1475,31 @@ mod tests {
     }
 
     #[test]
-    fn require_early_session_server_version() {
-        // Accept the first server version that supports EARLY-session orders and reject older ones.
-        assert!(require_early_session_support(228_i32).is_ok());
-        assert!(require_early_session_support(229_i32).is_ok());
-        assert!(require_early_session_support(227_i32).is_err());
+    fn resynchronize_only_after_lost_items() {
+        // Pass data through, skip notices, and reject gaps so the connection loop reconnects.
+        let notice = Notice {
+            request_id: None,
+            code: 2104,
+            message: "Market data farm connection is OK".to_string(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+
+        assert_eq!(
+            data_or_resync(SubscriptionItem::Data(7_i32), "test updates").unwrap(),
+            Some(7_i32),
+        );
+        assert_eq!(
+            data_or_resync(SubscriptionItem::<i32>::Notice(notice), "test updates").unwrap(),
+            None,
+        );
+        assert!(
+            data_or_resync(
+                SubscriptionItem::<i32>::Gap(Gap::Lagged { skipped: 3 }),
+                "test updates",
+            )
+            .is_err(),
+        );
     }
 
     #[test]
@@ -1474,63 +1572,27 @@ mod tests {
     }
 
     #[test]
-    fn quote_every_contract_held() {
-        // Quote nothing before the initial snapshot completes.
-        assert!(quote_contracts(None).is_empty());
+    fn buffer_and_round_down_buying_power() {
+        // Apply the equity buffer before the margin formula and floor the result to cents.
+        let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 0.0);
 
-        // Quote long and short positions, but not closed ones, through the smart router.
-        let holding = |symbol: &str, contract_id, quantity| {
-            let contract = Contract {
-                contract_id,
-                symbol: symbol.into(),
-                exchange: "".into(),
-                ..Contract::default()
-            };
-            (contract_id, Holding { contract, quantity })
-        };
-        let positions = BTreeMap::from([
-            holding("AAPL", 101_i32, 10.0_f64),
-            holding("VGT", 102_i32, 0.0_f64),
-            holding("MSFT", 103_i32, -2.0_f64),
-        ]);
-        let contracts = quote_contracts(Some(&positions));
-        assert_eq!(
-            contracts.keys().copied().collect::<Vec<_>>(),
-            vec![101_i32, 103_i32],
-        );
-        assert!(
-            contracts
-                .values()
-                .all(|contract| contract.exchange == "SMART"),
-        );
+        assert!((buying_power - 933.33_f64).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn plan_quote_streams_from_differences() {
-        // Need three contracts, one of whose streams recently failed, while streaming one of them
-        // and two others.
-        let contract = |contract_id| Contract {
-            contract_id,
-            ..Contract::default()
-        };
-        let needed = BTreeMap::from([
-            (101_i32, contract(101_i32)),
-            (102_i32, contract(102_i32)),
-            (103_i32, contract(103_i32)),
-        ]);
-        let streamed = HashSet::from([101_i32, 105_i32, 104_i32]);
-        let failures = BTreeMap::from([(103_i32, Timestamp::UNIX_EPOCH)]);
+    fn clamp_negative_buying_power() {
+        // Report zero once existing margin exceeds the buffered margin budget.
+        let buying_power = calculate_buying_power(1_000.0, 900.0, 20.0, 75.0, 0.0);
 
-        // Start only the missing stream that isn't waiting to retry, and stop the others in order.
-        let (to_start, to_stop) = plan_quote_streams(&needed, &streamed, &failures);
-        assert_eq!(
-            to_start
-                .iter()
-                .map(|contract| contract.contract_id)
-                .collect::<Vec<_>>(),
-            vec![102_i32],
-        );
-        assert_eq!(to_stop, vec![104_i32, 105_i32]);
+        assert!(buying_power.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn reserve_open_buy_order_margin() {
+        // Deduct the unfilled buy notional after converting it to required margin.
+        let buying_power = calculate_buying_power(1_000.0, 100.0, 20.0, 75.0, 200.0);
+
+        assert!((buying_power - 733.33_f64).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1538,64 +1600,5 @@ mod tests {
         // Keep buys below and sells above fractional-cent strategy prices.
         assert!((round_down_to_cent(10.129_f64) - 10.12_f64).abs() < f64::EPSILON);
         assert!((round_up_to_cent(10.121_f64) - 10.13_f64).abs() < f64::EPSILON);
-    }
-
-    #[tokio::test]
-    async fn retain_only_valid_account_metrics() {
-        // Confirm only finite numeric tracked summaries update the broker state.
-        let shared_state = RwLock::new(SharedState {
-            persistent: persistent_state::initial(),
-            broker: initial_broker_state(),
-            dry_run: false,
-        });
-        update_account_metric(
-            &shared_state,
-            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
-            "1234.5",
-        )
-        .await
-        .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "234.5")
-            .await
-            .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "NaN")
-            .await
-            .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "9999")
-            .await
-            .unwrap();
-
-        let shared_state = shared_state.read().await;
-        assert_eq!(shared_state.broker.equity_with_loan_value, Some(1234.5_f64));
-        assert_eq!(shared_state.broker.init_margin_req, Some(234.5_f64));
-    }
-
-    #[test]
-    fn format_open_orders_by_order_id() {
-        // Describe a buy and a sell, inserted out of order.
-        let mut open_orders = BTreeMap::new();
-        for (order_id, side, price) in [(9_i32, Side::Sell, 10.5_f64), (3_i32, Side::Buy, 9.25_f64)]
-        {
-            open_orders.insert(
-                order_id,
-                BrokerOrder {
-                    order_ref: format!("stockholm:{order_id}"),
-                    contract: Contract::stock("AAPL").build(),
-                    price,
-                    side,
-                    filled_quantity: 1.0,
-                    remaining_quantity: 2.0,
-                },
-            );
-        }
-
-        // Confirm each order is described in order ID order with its side in lowercase.
-        assert_eq!(
-            format_open_orders(&open_orders),
-            concat!(
-                "[buy AAPL @ $9.25 (1 filled, 2 remaining), ",
-                "sell AAPL @ $10.50 (1 filled, 2 remaining)]",
-            ),
-        );
     }
 }
