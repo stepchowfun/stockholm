@@ -2,6 +2,7 @@ use crate::{
     TIMESTAMP_FORMAT,
     daily_screen::{AssessedMover, DailyScreen},
     run::RuntimeState,
+    screen::SkippedMover,
 };
 use axum::{Router, extract::State, response::Html, routing::get};
 use ibapi::contracts::Contract;
@@ -449,8 +450,8 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
 }
 
 // Build the HTML for the daily screens: when the last one succeeded, since when one has been in
-// progress if one is, the last error if there's been one, and the movers the last success found,
-// with each one's assessment. Everything the model wrote is escaped.
+// progress if one is, the last error if there's been one, and the movers the last success found and
+// skipped, with each one's assessment. Everything the model wrote is escaped.
 fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
@@ -485,13 +486,21 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     }
     html.push_str("    </dl>\n");
 
-    // List the movers the last success found, then explain each one's assessment.
+    // List the movers the last success found and skipped, then explain each one's assessment.
     if let Some(result) = &daily_screen.last_success {
         let _ = write!(
             html,
-            "    <h3>Gainers</h3>\n    {}\n    <h3>Losers</h3>\n    {}\n    <h3>Assessments</h3>\n",
+            "    <h3>Gainers</h3>
+    {}
+    <h3>Losers</h3>
+    {}
+    <h3>Skipped</h3>
+    {}
+    <h3>Assessments</h3>
+",
             render_assessed_movers(&result.gainers),
             render_assessed_movers(&result.losers),
+            render_skipped_movers(&result.skipped),
         );
         for assessed in result.gainers.iter().chain(&result.losers) {
             html.push_str(&render_assessment(assessed));
@@ -500,7 +509,8 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     html
 }
 
-// Build a table of assessed movers, with their prices, change, and the model's judgment.
+// Build a table of assessed movers, with their prices, change, the option that bets against the
+// move, its spread, and the model's judgment.
 fn render_assessed_movers(movers: &[AssessedMover]) -> String {
     render_table(
         &[
@@ -508,6 +518,8 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
             "Last",
             "Prev. close",
             "Change",
+            "Option",
+            "Spread",
             "Verdict",
             "Confidence",
             "Closing price target",
@@ -527,11 +539,24 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
                         .mover
                         .change_percent()
                         .map_or_else(|| "Unknown".to_string(), |change| format!("{change:+.2}%")),
+                    escape(&assessed.mover.option.name()),
+                    format!("{:.1}%", assessed.mover.option.spread_percent()),
                     assessed.assessment.verdict.to_string(),
                     assessed.assessment.confidence.to_string(),
                     format!("{:.2}", assessed.assessment.closing_price_target),
                 ]
             })
+            .collect(),
+    )
+}
+
+// Build a table of the movers skipped for their options, with why.
+fn render_skipped_movers(skipped: &[SkippedMover]) -> String {
+    render_table(
+        &["Symbol", "Reason"],
+        skipped
+            .iter()
+            .map(|skip| vec![escape(skip.symbol.as_str()), escape(&skip.reason)])
             .collect(),
     )
 }
@@ -647,8 +672,9 @@ mod tests {
     use crate::{
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
+        options::tests::quoted_put,
         run::{Holding, QuotedContract, RuntimeState, Side, VolatileOrder, initial_volatile_state},
-        screen::Mover,
+        screen::{Mover, SkippedMover},
         state,
     };
     use axum::extract::State;
@@ -1089,6 +1115,7 @@ mod tests {
             mover: Mover {
                 contract: Contract::stock("A&B").build(),
                 quote: Some(quote),
+                option: quoted_put("A&B", 1.9_f64, 2.1_f64),
             },
             assessment: Assessment {
                 verdict: Verdict::Overreacted,
@@ -1132,6 +1159,10 @@ mod tests {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
+                skipped: vec![SkippedMover {
+                    symbol: "C&D".into(),
+                    reason: "a <wide> spread".to_string(),
+                }],
             }),
             last_error: None,
             in_progress_since: None,
@@ -1152,11 +1183,16 @@ mod tests {
             "          <td>112.00</td>\n",
             "          <td>100.00</td>\n",
             "          <td>+12.00%</td>\n",
+            "          <td>2026-12-18 $110 put</td>\n",
+            "          <td>10.0%</td>\n",
             "          <td>overreacted</td>\n",
             "          <td>medium</td>\n",
             "          <td>105.50</td>",
         )));
         assert!(html.contains("<h3>Losers</h3>\n    <p>None</p>"));
+
+        // Confirm the skipped stock is listed with why, escaped.
+        assert!(html.contains("<td>C&amp;D</td>\n          <td>a &lt;wide&gt; spread</td>"));
 
         // Confirm the explanation is escaped and split into paragraphs, and only the web source
         // is a link.
@@ -1182,6 +1218,7 @@ mod tests {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
+                skipped: vec![],
             }),
             last_error: Some(Failure {
                 at: time("2026-12-15T10:35:00-05:00[-05:00]"),

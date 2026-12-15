@@ -1,7 +1,7 @@
 use crate::{
     assessment::{self, Assessment},
     market_hours::{DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time},
-    screen::{self, Mover},
+    screen::{self, Mover, SkippedMover},
     web::Failure,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
@@ -76,6 +76,9 @@ pub struct ScreenResult {
 
     // The stocks that fell the most, starting with the biggest move
     pub losers: Vec<AssessedMover>,
+
+    // The stocks that moved enough to be listed but were skipped for their options
+    pub skipped: Vec<SkippedMover>,
 }
 
 // This mover was found by the screen and assessed.
@@ -168,6 +171,7 @@ async fn screen_and_assess(
             at: ZonedDateTime::now(),
             gainers,
             losers,
+            skipped: screen.skipped,
         }),
         (gainers, losers) => {
             let failures = [gainers.err(), losers.err()]
