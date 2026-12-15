@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Assessments give the model its role as instructions and the task, including the stock to assess, as input, instead of putting everything in the instructions.
+- Assessments have the model list its sources and explain itself before it gives its closing price target, verdict, and confidence. Explanations may now contain Markdown, which is shown as is.
 
 ## [0.3.0] - 2026-12-13
 

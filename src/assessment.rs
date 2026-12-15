@@ -34,9 +34,24 @@ const SCHEMA_NAME: &str = "overreaction_assessment";
 const SCHEMA_DESCRIPTION: &str = "Whether the market overreacted to the news behind a move";
 
 // This JSON schema gives the shape of the model's answer, which strict structured outputs enforce.
+// The model writes the fields in this order, so it lays out its evidence and reasoning before it
+// commits to a verdict.
 const SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
+    "sources": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "URLs of the sources relied on"
+    },
+    "explanation": {
+      "type": "string",
+      "description": "A comprehensive explanation of the judgment"
+    },
+    "closing_price_target": {
+      "type": "number",
+      "description": "The price in dollars at which the stock is expected to close"
+    },
     "verdict": {
       "type": "string",
       "enum": ["overreacted", "did_not_overreact"],
@@ -46,22 +61,9 @@ const SCHEMA: &str = r#"{
       "type": "string",
       "enum": ["low", "medium", "high"],
       "description": "How confident the verdict is"
-    },
-    "explanation": {
-      "type": "string",
-      "description": "A comprehensive plain-text explanation, without Markdown or links"
-    },
-    "closing_price_target": {
-      "type": "number",
-      "description": "The price in dollars at which the stock is expected to close"
-    },
-    "sources": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "URLs of the sources relied on"
     }
   },
-  "required": ["verdict", "confidence", "explanation", "closing_price_target", "sources"],
+  "required": ["sources", "explanation", "closing_price_target", "verdict", "confidence"],
   "additionalProperties": false
 }"#;
 
@@ -281,12 +283,11 @@ news is likely to last.
 Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
 Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
 
-Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
-closing price target, and the URLs of the sources you relied on. Make the explanation \
+Give the URLs of the sources you relied on, an explanation, your closing price target, your \
+verdict, and how confident you are in it (low, medium, or high). Make the explanation \
 comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
 usual volatility, and its peers, and what your closing price target is based on, naming the \
-specific facts you relied on. Write it in plain text, with paragraphs separated by blank lines and \
-without Markdown, citations, or links, since the sources are listed separately.",
+specific facts you relied on.",
     )
 }
 
@@ -458,12 +459,28 @@ mod tests {
         assert_eq!(
             schema["required"],
             serde_json::json!([
-                "verdict",
-                "confidence",
+                "sources",
                 "explanation",
                 "closing_price_target",
-                "sources",
+                "verdict",
+                "confidence",
             ]),
         );
+    }
+
+    #[test]
+    fn schema_asks_for_the_verdict_after_the_explanation() {
+        // Confirm parsing the schema keeps its fields in order, since the model answers in that
+        // order.
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+        let fields = schema["properties"].as_object().unwrap().keys();
+
+        assert!(fields.eq([
+            "sources",
+            "explanation",
+            "closing_price_target",
+            "verdict",
+            "confidence",
+        ]));
     }
 }
