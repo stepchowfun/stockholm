@@ -34,9 +34,24 @@ const SCHEMA_NAME: &str = "overreaction_assessment";
 const SCHEMA_DESCRIPTION: &str = "Whether the market overreacted to the news behind a move";
 
 // This JSON schema gives the shape of the model's answer, which strict structured outputs enforce.
+// The model writes the fields in this order, so it lays out its evidence and reasoning before it
+// commits to a verdict.
 const SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
+    "sources": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "URLs of the sources relied on"
+    },
+    "explanation": {
+      "type": "string",
+      "description": "A comprehensive explanation of the judgment"
+    },
+    "closing_price_target": {
+      "type": "number",
+      "description": "The price in dollars at which the stock is expected to close"
+    },
     "verdict": {
       "type": "string",
       "enum": ["overreacted", "did_not_overreact"],
@@ -46,27 +61,16 @@ const SCHEMA: &str = r#"{
       "type": "string",
       "enum": ["low", "medium", "high"],
       "description": "How confident the verdict is"
-    },
-    "explanation": {
-      "type": "string",
-      "description": "A comprehensive plain-text explanation, without Markdown or links"
-    },
-    "closing_price_target": {
-      "type": "number",
-      "description": "The price in dollars at which the stock is expected to close"
-    },
-    "sources": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "URLs of the sources relied on"
     }
   },
-  "required": ["verdict", "confidence", "explanation", "closing_price_target", "sources"],
+  "required": ["sources", "explanation", "closing_price_target", "verdict", "confidence"],
   "additionalProperties": false
 }"#;
 
-// This input asks for the assessment that the instructions describe.
-const REQUEST: &str = "Assess this move.";
+// These instructions give the model its role. The input gives it the task.
+const INSTRUCTIONS: &str = "\
+You are a research analyst for a trader who places directional options bets on US stocks that \
+moved sharply since the previous close.";
 
 // These arguments configure the model that assesses the movers. They're flattened into the screen
 // arguments, so they don't get an argument group of their own, which would clash with that
@@ -205,8 +209,8 @@ pub async fn assess(
     // Let the model search the web as much as it needs, then require an answer in the schema.
     let request = CreateResponseArgs::default()
         .model(args.model.clone())
-        .instructions(instructions(mover, Timestamp::now()))
-        .input(REQUEST)
+        .instructions(INSTRUCTIONS)
+        .input(assessment_request(mover, Timestamp::now()))
         .tools(vec![Tool::WebSearch(WebSearchTool::default())])
         .reasoning(
             ReasoningArgs::default()
@@ -242,9 +246,9 @@ pub async fn assess(
     Ok(parse_assessment(&text)?)
 }
 
-// Tell the model what to research and how to judge the move, describing the mover and its prices
-// and saying so when a figure is unknown.
-fn instructions(mover: &Mover, now: Timestamp) -> String {
+// Ask for an assessment of a mover: describe its move, saying so when a figure is unknown, and
+// explain what to research, how to judge the move, and what to answer with.
+fn assessment_request(mover: &Mover, now: Timestamp) -> String {
     // Fill in the figures for the template.
     let quote = mover.quote.as_ref();
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
@@ -261,19 +265,17 @@ fn instructions(mover: &Mover, now: Timestamp) -> String {
 
     format!(
         "\
-You are a research analyst for a trader who places directional options bets on US stocks that \
-moved sharply since the previous close. It's {time} Eastern, and {symbol} is one such stock:
+Assess the move in {symbol}. It's {time} Eastern.
 
 Previous close: {previous_close}
 Last price: {last_price}
 Change since the previous close: {change}
 
-Use web search to find the news or events that drove the move in {symbol}, such as earnings, \
-guidance, company announcements, filings, analyst actions, or sector and macroeconomic news. Then \
-judge whether the market overreacted: whether the move is larger than the news justifies, so that \
-a partial reversal is more likely than a continuation. Weigh the size of the move against the \
-substance of the news, how much of the news was already expected, the stock's usual volatility, \
-and how its peers moved.
+Use web search to find the news or events that drove the move, such as earnings, guidance, company \
+announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
+market overreacted: whether the move is larger than the news justifies, so that a partial reversal \
+is more likely than a continuation. Weigh the size of the move against the substance of the news, \
+how much of the news was already expected, the stock's usual volatility, and how its peers moved.
 
 If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
 news is likely to last.
@@ -281,12 +283,11 @@ news is likely to last.
 Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
 Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
 
-Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
-closing price target, and the URLs of the sources you relied on. Make the explanation \
-comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
-usual volatility, and its peers, and what your closing price target is based on, naming the \
-specific facts you relied on. Write it in plain text, with paragraphs separated by blank lines and \
-without Markdown, citations, or links, since the sources are listed separately.",
+Give the URLs of the sources you relied on, an explanation, your closing price target, your \
+verdict, and how confident you are in it (low, medium, or high). In the explanation, work through \
+the evidence before you reach a conclusion. Make it comprehensive: cover the catalyst you found, \
+how the move compares with the news, the stock's usual volatility, and its peers, and what your \
+closing price target is based on, naming the specific facts you relied on.",
     )
 }
 
@@ -298,7 +299,7 @@ fn parse_assessment(text: &str) -> serde_json::Result<Assessment> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Assessment, Confidence, Effort, SCHEMA, Verdict, instructions, parse_assessment,
+        Args, Assessment, Confidence, Effort, SCHEMA, Verdict, assessment_request, parse_assessment,
     };
     use crate::screen::Mover;
     use clap::Parser;
@@ -343,9 +344,9 @@ mod tests {
     }
 
     #[test]
-    fn describe_the_move() {
-        // Confirm the instructions give the time in Eastern time, the prices, and the change since
-        // the close, and name the stock in the research request.
+    fn describe_known_figures() {
+        // Confirm the request names the stock and gives the time in Eastern time, the prices, and
+        // the change since the close.
         let mut quote = Quote::default();
         quote.last = Some(112.0_f64);
         quote.close = Some(100.0_f64);
@@ -355,15 +356,12 @@ mod tests {
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
-        let text = instructions(&mover, now);
-
-        assert!(text.contains("It's 2026-12-14 10:15 Eastern, and NVDA is one such stock:"));
-        assert!(text.contains(concat!(
+        assert!(assessment_request(&mover, now).starts_with(concat!(
+            "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
             "Previous close: $100.00\n",
             "Last price: $112.00\n",
             "Change since the previous close: +12.00%\n\n",
         )));
-        assert!(text.contains("drove the move in NVDA"));
     }
 
     #[test]
@@ -375,10 +373,8 @@ mod tests {
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 
-        let text = instructions(&mover, now);
-
-        assert!(text.contains("It's 2026-07-01 10:00 Eastern, and AAPL is one such stock:"));
-        assert!(text.contains(concat!(
+        assert!(assessment_request(&mover, now).starts_with(concat!(
+            "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
             "Previous close: unknown\n",
             "Last price: unknown\n",
             "Change since the previous close: unknown\n\n",
@@ -463,12 +459,28 @@ mod tests {
         assert_eq!(
             schema["required"],
             serde_json::json!([
-                "verdict",
-                "confidence",
+                "sources",
                 "explanation",
                 "closing_price_target",
-                "sources",
+                "verdict",
+                "confidence",
             ]),
         );
+    }
+
+    #[test]
+    fn schema_asks_for_the_verdict_after_the_explanation() {
+        // Confirm parsing the schema keeps its fields in order, since the model answers in that
+        // order.
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+        let fields = schema["properties"].as_object().unwrap().keys();
+
+        assert!(fields.eq([
+            "sources",
+            "explanation",
+            "closing_price_target",
+            "verdict",
+            "confidence",
+        ]));
     }
 }
