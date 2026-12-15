@@ -11,8 +11,8 @@ use tempfile::NamedTempFile;
 #[cfg(unix)]
 use std::fs::File;
 
-// This open order is managed by Stockholm. `Clone` is derived due to [ref:shared_state_is_clone].
-#[derive(Clone, Deserialize, Serialize)]
+// This open order is managed by Stockholm.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenOrder {
     // The stable Stockholm-generated reference attached to the order
@@ -30,9 +30,8 @@ pub struct OpenOrder {
     pub last_cancelled_at: Option<Timestamp>,
 }
 
-// This program state is persisted by the run subcommand. `Clone` is derived due to
-// [ref:shared_state_is_clone].
-#[derive(Clone, Deserialize, Serialize)]
+// This program state is persisted by the run subcommand.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistentState {
     // The open orders currently managed by Stockholm

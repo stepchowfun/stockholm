@@ -92,10 +92,8 @@ struct ConnectionState {
 }
 
 // This data is shared behind one lock, so our record of the orders and what Interactive Brokers
-// reports about them change together. Background tasks refer to it, so if it owned any, it would
-// never be dropped. Deriving `Clone` rules that out, since a `JoinSet` can't be cloned, and
-// requires every type stored here to derive it too [tag:shared_state_is_clone].
-#[derive(Clone)]
+// reports about them change together. Background tasks refer to it, so it must not own any, or it
+// would never be dropped.
 pub struct SharedState {
     // Our own record, loaded from disk for each connection and saved whenever it changes
     pub persistent: persistent_state::PersistentState,
@@ -111,8 +109,6 @@ pub struct SharedState {
 
 // This state is rebuilt from what Interactive Brokers reports on each connection. Its maps are
 // ordered by ID, which the status log and status page rely on to list entries in a stable order.
-// `Clone` is derived due to [ref:shared_state_is_clone].
-#[derive(Clone)]
 pub struct BrokerState {
     // Details for open orders, keyed by their connection-specific order identifier
     pub open_orders: BTreeMap<i32, BrokerOrder>,
@@ -132,9 +128,7 @@ pub struct BrokerState {
     pub quotes: BTreeMap<i32, QuotedContract>,
 }
 
-// These details, reported by Interactive Brokers, describe one open Stockholm order. `Clone` is
-// derived due to [ref:shared_state_is_clone].
-#[derive(Clone)]
+// These details, reported by Interactive Brokers, describe one open Stockholm order.
 pub struct BrokerOrder {
     // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
@@ -172,9 +166,7 @@ impl Display for Side {
     }
 }
 
-// This holding is the account's position in one contract. `Clone` is derived due to
-// [ref:shared_state_is_clone].
-#[derive(Clone)]
+// This holding is the account's position in one contract.
 pub struct Holding {
     // The contract held
     pub contract: Contract,
@@ -183,9 +175,7 @@ pub struct Holding {
     pub quantity: f64,
 }
 
-// This contract's quotes are streamed, and its market data is kept up to date. `Clone` is derived
-// due to [ref:shared_state_is_clone].
-#[derive(Clone)]
+// This contract's quotes are streamed, and its market data is kept up to date.
 pub struct QuotedContract {
     // The contract quoted
     pub contract: Contract,
