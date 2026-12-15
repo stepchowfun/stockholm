@@ -7,7 +7,7 @@ documentation = "https://github.com/stepchowfun/stockholm"
 readme = "README.md"
 repository = "https://github.com/stepchowfun/stockholm"
 license = "MIT"
-keywords = ["algorithmic-trading", "interactive-brokers", "stock-screener", "market-data", "trading-bot"]
+keywords = ["algorithmic-trading", "interactive-brokers", "market-data", "stock-screener", "trading-bot"]
 
 [dependencies]
 async-openai = { version = "0.43.0", features = ["responses"] }
