@@ -284,10 +284,10 @@ Also estimate the price at which {symbol} will close at the end of the regular s
 Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
 
 Give the URLs of the sources you relied on, an explanation, your closing price target, your \
-verdict, and how confident you are in it (low, medium, or high). Make the explanation \
-comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
-usual volatility, and its peers, and what your closing price target is based on, naming the \
-specific facts you relied on.",
+verdict, and how confident you are in it (low, medium, or high). In the explanation, work through \
+the evidence before you reach a conclusion. Make it comprehensive: cover the catalyst you found, \
+how the move compares with the news, the stock's usual volatility, and its peers, and what your \
+closing price target is based on, naming the specific facts you relied on.",
     )
 }
 
