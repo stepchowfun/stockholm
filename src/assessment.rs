@@ -250,13 +250,12 @@ pub async fn assess(
 // explain what to research, how to judge the move, and what to answer with.
 fn assessment_request(mover: &Mover, now: Timestamp) -> String {
     // Fill in the figures for the template.
-    let quote = mover.quote.as_ref();
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
     let symbol = &mover.contract.symbol;
     let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
-    let previous_close = price(quote.and_then(|quote| quote.close));
-    let last_price = price(quote.and_then(|quote| quote.last));
+    let previous_close = price(mover.quote.close);
+    let last_price = price(mover.quote.last);
     let change = figure(
         mover
             .change_percent()
@@ -352,7 +351,7 @@ mod tests {
         quote.close = Some(100.0_f64);
         let mover = Mover {
             contract: Contract::stock("NVDA").build(),
-            quote: Some(quote),
+            quote,
             option: quoted_put("NVDA", 1.9_f64, 2.1_f64),
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
@@ -370,7 +369,7 @@ mod tests {
         // Confirm figures missing from the quote are called unknown rather than left out.
         let mover = Mover {
             contract: Contract::stock("AAPL").build(),
-            quote: None,
+            quote: Quote::default(),
             option: quoted_put("AAPL", 1.9_f64, 2.1_f64),
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();

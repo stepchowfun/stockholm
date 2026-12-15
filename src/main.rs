@@ -26,32 +26,6 @@ const SMART_EXCHANGE: &str = "SMART";
 // This format is used for timestamps shown to operators.
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S %:z";
 
-// Set up timestamped, leveled logging for operational output.
-fn set_up_logging() {
-    Builder::new()
-        .filter_module(
-            module_path!(),
-            LevelFilter::from_str(
-                &env::var("LOG_LEVEL").unwrap_or_else(|_| DEFAULT_LOG_LEVEL.to_string()),
-            )
-            .unwrap_or(DEFAULT_LOG_LEVEL),
-        )
-        .format(|buf, record| {
-            let style = buf
-                .default_level_style(record.level())
-                .effects(Effects::BOLD);
-
-            writeln!(
-                buf,
-                "{style}[{} {}]{style:#} {}",
-                ZonedDateTime::now().strftime(TIMESTAMP_FORMAT),
-                record.level(),
-                record.args(),
-            )
-        })
-        .init();
-}
-
 // This struct represents the command-line arguments.
 #[derive(Parser)]
 #[command(
@@ -106,6 +80,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Subcommand::Screen(args)) => screen::run(&cli.address, cli.client_id, &args).await,
         None => run::run(&cli.address, cli.client_id, &run::Args::default()).await,
     }
+}
+
+// Set up timestamped, leveled logging for operational output.
+fn set_up_logging() {
+    Builder::new()
+        .filter_module(
+            module_path!(),
+            LevelFilter::from_str(
+                &env::var("LOG_LEVEL").unwrap_or_else(|_| DEFAULT_LOG_LEVEL.to_string()),
+            )
+            .unwrap_or(DEFAULT_LOG_LEVEL),
+        )
+        .format(|buf, record| {
+            let style = buf
+                .default_level_style(record.level())
+                .effects(Effects::BOLD);
+
+            writeln!(
+                buf,
+                "{style}[{} {}]{style:#} {}",
+                ZonedDateTime::now().strftime(TIMESTAMP_FORMAT),
+                record.level(),
+                record.args(),
+            )
+        })
+        .init();
 }
 
 #[cfg(test)]

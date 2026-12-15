@@ -26,32 +26,9 @@ const STRIKES_TO_TRY: usize = 5;
 const NO_CONTRACT_CODE: i32 = 200;
 
 // These timeouts bound the waits for a stock's option listings and for an option's market data.
-// IBKR completes a snapshot within 12 seconds.
+// IBKR completes a snapshot in about 11 seconds.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-
-// This is why a stock or its options couldn't be checked.
-#[derive(Debug, PartialEq)]
-pub enum Failure {
-    // IBKR's answer rules the stock out, for this reason
-    Unsuitable(String),
-
-    // IBKR didn't answer, for this reason, so nothing is known about the stock
-    Unanswered(String),
-}
-
-// Classify a failed request, given a description of what failed. IBKR answers a request it rejects
-// with a notice. Any other error, such as a timeout or a lost connection, means there's no answer.
-impl Failure {
-    pub fn new(description: &str, error: &ibapi::Error) -> Self {
-        let reason = format!("{description}: {error}");
-        if matches!(error, ibapi::Error::Notice(_)) {
-            Self::Unsuitable(reason)
-        } else {
-            Self::Unanswered(reason)
-        }
-    }
-}
 
 // This option has both a bid and an ask.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +60,29 @@ impl QuotedOption {
     // Describe the option by its expiration, strike, and type, such as "2026-12-18 $225 put".
     pub fn name(&self) -> String {
         option_name(&self.contract)
+    }
+}
+
+// This is why no option to trade was found for a stock.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    // IBKR's answer rules the stock out, for this reason
+    Unsuitable(String),
+
+    // IBKR didn't answer, for this reason, so nothing is known about the stock
+    Unanswered(String),
+}
+
+// Classify a failed request, given a description of what failed. IBKR answers a request it rejects
+// with a notice. Any other error, such as a timeout or a lost connection, means there's no answer.
+impl Failure {
+    pub fn new(description: &str, error: &ibapi::Error) -> Self {
+        let reason = format!("{description}: {error}");
+        if matches!(error, ibapi::Error::Notice(_)) {
+            Self::Unsuitable(reason)
+        } else {
+            Self::Unanswered(reason)
+        }
     }
 }
 
@@ -129,6 +129,38 @@ pub async fn find_option(
     .await;
 
     tightest(quoted)
+}
+
+// Pick the smart-routed chain of standard options. Adjusted options have chains of their own, with
+// fewer strikes.
+fn standard_chain(chains: &[OptionChain]) -> Option<&OptionChain> {
+    chains
+        .iter()
+        .filter(|chain| {
+            chain.exchange == crate::SMART_EXCHANGE && chain.multiplier == STANDARD_MULTIPLIER
+        })
+        .max_by_key(|chain| chain.strikes.len())
+}
+
+// Keep the expirations about a week from today.
+fn expirations_in_range(expirations: &[Expiry], today: Date) -> Vec<ExpirationDate> {
+    expirations
+        .iter()
+        .filter_map(Expiry::date)
+        .filter(|expiration| {
+            civil_date(*expiration)
+                .and_then(|date| today.until(date).ok())
+                .is_some_and(|span| DAYS_TO_EXPIRATION.contains(&span.get_days()))
+        })
+        .collect()
+}
+
+// Pick the strikes to try, starting with the closest to the stock's price.
+fn closest_strikes(strikes: &[f64], price: f64) -> Vec<f64> {
+    let mut strikes = strikes.to_vec();
+    strikes.sort_by(|left, right| (left - price).abs().total_cmp(&(right - price).abs()));
+    strikes.truncate(STRIKES_TO_TRY);
+    strikes
 }
 
 // Quote the option of the given type and expiration with the first of the given strikes that's
@@ -203,67 +235,6 @@ async fn within_listing_timeout<T>(
         .map_err(|error| Failure::new("unable to list the options", &error))
 }
 
-// Pick the smart-routed chain of standard options. Adjusted options have chains of their own, with
-// fewer strikes.
-fn standard_chain(chains: &[OptionChain]) -> Option<&OptionChain> {
-    chains
-        .iter()
-        .filter(|chain| {
-            chain.exchange == crate::SMART_EXCHANGE && chain.multiplier == STANDARD_MULTIPLIER
-        })
-        .max_by_key(|chain| chain.strikes.len())
-}
-
-// Keep the expirations about a week from today.
-fn expirations_in_range(expirations: &[Expiry], today: Date) -> Vec<ExpirationDate> {
-    expirations
-        .iter()
-        .filter_map(Expiry::date)
-        .filter(|expiration| {
-            civil_date(*expiration)
-                .and_then(|date| today.until(date).ok())
-                .is_some_and(|span| DAYS_TO_EXPIRATION.contains(&span.get_days()))
-        })
-        .collect()
-}
-
-// Convert an expiration to a civil date, which it always is in practice.
-fn civil_date(expiration: ExpirationDate) -> Option<Date> {
-    Date::new(
-        i16::try_from(expiration.year()).ok()?,
-        i8::try_from(expiration.month()).ok()?,
-        i8::try_from(expiration.day()).ok()?,
-    )
-    .ok()
-}
-
-// Pick the strikes to try, starting with the closest to the stock's price.
-fn closest_strikes(strikes: &[f64], price: f64) -> Vec<f64> {
-    let mut strikes = strikes.to_vec();
-    strikes.sort_by(|left, right| (left - price).abs().total_cmp(&(right - price).abs()));
-    strikes.truncate(STRIKES_TO_TRY);
-    strikes
-}
-
-// Pick the option with the tightest spread, or say why none is suitable. If IBKR didn't answer for
-// one of them, it might have been the tightest, so that's returned instead.
-fn tightest(quoted: Vec<Result<QuotedOption, Failure>>) -> Result<QuotedOption, Failure> {
-    let mut options = Vec::new();
-    let mut reasons = Vec::new();
-    for option in quoted {
-        match option {
-            Ok(option) => options.push(option),
-            Err(Failure::Unsuitable(reason)) => reasons.push(reason),
-            Err(failure @ Failure::Unanswered(_)) => return Err(failure),
-        }
-    }
-
-    options
-        .into_iter()
-        .min_by(|left, right| left.spread_percent().total_cmp(&right.spread_percent()))
-        .ok_or_else(|| Failure::Unsuitable(reasons.join("; ")))
-}
-
 // Describe an option by its expiration, strike, and type, leaving out anything unknown.
 fn option_name(contract: &Contract) -> String {
     let expiration = contract
@@ -285,12 +256,41 @@ fn option_name(contract: &Contract) -> String {
         .join(" ")
 }
 
+// Convert an expiration to a civil date, which it always is in practice.
+fn civil_date(expiration: ExpirationDate) -> Option<Date> {
+    Date::new(
+        i16::try_from(expiration.year()).ok()?,
+        i8::try_from(expiration.month()).ok()?,
+        i8::try_from(expiration.day()).ok()?,
+    )
+    .ok()
+}
+
 // Name an option's type.
 fn right_name(right: OptionRight) -> &'static str {
     match right {
         OptionRight::Call => "call",
         OptionRight::Put => "put",
     }
+}
+
+// Pick the option with the tightest spread, or say why none is suitable. If IBKR didn't answer for
+// one of them, it might have been the tightest, so that's returned instead.
+fn tightest(quoted: Vec<Result<QuotedOption, Failure>>) -> Result<QuotedOption, Failure> {
+    let mut options = Vec::new();
+    let mut reasons = Vec::new();
+    for option in quoted {
+        match option {
+            Ok(option) => options.push(option),
+            Err(Failure::Unsuitable(reason)) => reasons.push(reason),
+            Err(failure @ Failure::Unanswered(_)) => return Err(failure),
+        }
+    }
+
+    options
+        .into_iter()
+        .min_by(|left, right| left.spread_percent().total_cmp(&right.spread_percent()))
+        .ok_or_else(|| Failure::Unsuitable(reasons.join("; ")))
 }
 
 #[cfg(test)]
@@ -326,6 +326,31 @@ pub mod tests {
     }
 
     #[test]
+    fn require_a_usable_bid_and_ask() {
+        // Confirm a missing side, a zero bid, IBKR's placeholder of -1, and a crossed market are
+        // unusable.
+        let quote = |bid, ask| {
+            let mut quote = Quote::default();
+            quote.bid = bid;
+            quote.ask = ask;
+            QuotedOption::new(option("A", 110.0_f64, OptionRight::Put), &quote)
+        };
+        assert!(quote(Some(1.9_f64), Some(2.1_f64)).is_some());
+        assert!(quote(None, Some(2.1_f64)).is_none());
+        assert!(quote(Some(1.9_f64), None).is_none());
+        assert!(quote(Some(0.0_f64), Some(2.1_f64)).is_none());
+        assert!(quote(Some(-1.0_f64), Some(-1.0_f64)).is_none());
+        assert!(quote(Some(2.2_f64), Some(2.1_f64)).is_none());
+    }
+
+    #[test]
+    fn compute_spread_as_a_percentage_of_the_midpoint() {
+        // Confirm a $0.20 spread around $2.00 is 10%, and a locked market has no spread.
+        assert!((quoted_put("A", 1.9_f64, 2.1_f64).spread_percent() - 10.0_f64).abs() < 1e-9_f64);
+        assert!(quoted_put("A", 2.0_f64, 2.0_f64).spread_percent().abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn tell_rejected_requests_from_unanswered_ones() {
         // Confirm a notice from IBKR rules a stock out, but a timeout and a lost connection don't.
         let notice = ibapi::Error::Notice(Notice {
@@ -350,42 +375,25 @@ pub mod tests {
     }
 
     #[test]
-    fn compute_spread_as_a_percentage_of_the_midpoint() {
-        // Confirm a $0.20 spread around $2.00 is 10%, and a locked market has no spread.
-        assert!((quoted_put("A", 1.9_f64, 2.1_f64).spread_percent() - 10.0_f64).abs() < 1e-9_f64);
-        assert!(quoted_put("A", 2.0_f64, 2.0_f64).spread_percent().abs() < f64::EPSILON);
-    }
+    fn choose_the_standard_smart_chain() {
+        // Confirm other exchanges, other multipliers, and adjusted options with fewer strikes lose.
+        let chain =
+            |trading_class: &str, exchange: &str, multiplier: &str, strikes: usize| OptionChain {
+                trading_class: trading_class.to_owned(),
+                exchange: exchange.to_owned(),
+                multiplier: multiplier.to_owned(),
+                strikes: vec![100.0_f64; strikes],
+                ..OptionChain::default()
+            };
+        let chains = [
+            chain("CBOE", "CBOE", "100", 9),
+            chain("2A", "SMART", "100", 2),
+            chain("A", "SMART", "100", 5),
+            chain("MINI", "SMART", "10", 9),
+        ];
 
-    #[test]
-    fn require_a_usable_bid_and_ask() {
-        // Confirm a missing side, a zero bid, IBKR's placeholder of -1, and a crossed market are
-        // unusable.
-        let quote = |bid, ask| {
-            let mut quote = Quote::default();
-            quote.bid = bid;
-            quote.ask = ask;
-            QuotedOption::new(option("A", 110.0_f64, OptionRight::Put), &quote)
-        };
-        assert!(quote(Some(1.9_f64), Some(2.1_f64)).is_some());
-        assert!(quote(None, Some(2.1_f64)).is_none());
-        assert!(quote(Some(1.9_f64), None).is_none());
-        assert!(quote(Some(0.0_f64), Some(2.1_f64)).is_none());
-        assert!(quote(Some(-1.0_f64), Some(-1.0_f64)).is_none());
-        assert!(quote(Some(2.2_f64), Some(2.1_f64)).is_none());
-    }
-
-    #[test]
-    fn name_options() {
-        // Confirm whole and fractional strikes, and that a stock has none of the parts.
-        assert_eq!(
-            option_name(&option("TTWO", 225.0_f64, OptionRight::Call)),
-            "2026-12-18 $225 call",
-        );
-        assert_eq!(
-            option_name(&option("HIMS", 12.5_f64, OptionRight::Put)),
-            "2026-12-18 $12.5 put",
-        );
-        assert_eq!(option_name(&Contract::stock("A").build()), "");
+        assert_eq!(standard_chain(&chains).unwrap().trading_class, "A");
+        assert!(standard_chain(&chains[..1]).is_none());
     }
 
     #[test]
@@ -421,28 +429,6 @@ pub mod tests {
     }
 
     #[test]
-    fn choose_the_standard_smart_chain() {
-        // Confirm other exchanges, other multipliers, and adjusted options with fewer strikes lose.
-        let chain =
-            |trading_class: &str, exchange: &str, multiplier: &str, strikes: usize| OptionChain {
-                trading_class: trading_class.to_owned(),
-                exchange: exchange.to_owned(),
-                multiplier: multiplier.to_owned(),
-                strikes: vec![100.0_f64; strikes],
-                ..OptionChain::default()
-            };
-        let chains = [
-            chain("CBOE", "CBOE", "100", 9),
-            chain("2A", "SMART", "100", 2),
-            chain("A", "SMART", "100", 5),
-            chain("MINI", "SMART", "10", 9),
-        ];
-
-        assert_eq!(standard_chain(&chains).unwrap().trading_class, "A");
-        assert!(standard_chain(&chains[..1]).is_none());
-    }
-
-    #[test]
     fn try_the_closest_strikes_first() {
         // Confirm strikes on both sides of the price are tried, closest first, up to the limit.
         let strikes = [
@@ -454,6 +440,20 @@ pub mod tests {
             [225.0_f64, 220.0_f64, 230.0_f64, 215.0_f64, 235.0_f64],
         );
         assert_eq!(closest_strikes(&strikes[..1], 223.78_f64), [210.0_f64]);
+    }
+
+    #[test]
+    fn name_options() {
+        // Confirm whole and fractional strikes, and that a stock has none of the parts.
+        assert_eq!(
+            option_name(&option("TTWO", 225.0_f64, OptionRight::Call)),
+            "2026-12-18 $225 call",
+        );
+        assert_eq!(
+            option_name(&option("HIMS", 12.5_f64, OptionRight::Put)),
+            "2026-12-18 $12.5 put",
+        );
+        assert_eq!(option_name(&Contract::stock("A").build()), "");
     }
 
     #[test]

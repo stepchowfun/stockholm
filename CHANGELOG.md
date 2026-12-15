@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-15
+
+### Changed
+
+- Reorganize each source file so constants come first, then types, then functions, with callers before the functions they call. Code kept for the options strategy but not used yet is now together at the end of its file. Nothing behaves differently.
+
 ## [0.3.5] - 2026-12-15
 
 ### Fixed
