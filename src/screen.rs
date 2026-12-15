@@ -54,12 +54,12 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // These defaults list five gainers and five losers, excluding penny stocks, thin trading, options
-// that are expensive for the stock, thinly traded options, and options with wide spreads.
+// that are unusually expensive for the stock, thinly traded options, and options with wide spreads.
 const DEFAULT_COUNT: u16 = 5;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
-const DEFAULT_MAX_IV_RANK: f64 = 40.0_f64;
-const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 10_000;
+const DEFAULT_MAX_IV_RANK: f64 = 80.0_f64;
+const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 50_000;
 const DEFAULT_MAX_OPTION_SPREAD: f64 = 10.0_f64;
 
 // These arguments say how many movers to find in each direction and which stocks qualify.
@@ -579,8 +579,8 @@ mod tests {
         assert_eq!(cli.args.count, 5);
         assert!((cli.args.min_price - 10.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_volume, 1_000_000);
-        assert!((cli.args.max_iv_rank - 40.0_f64).abs() < f64::EPSILON);
-        assert_eq!(cli.args.min_average_option_volume, 10_000);
+        assert!((cli.args.max_iv_rank - 80.0_f64).abs() < f64::EPSILON);
+        assert_eq!(cli.args.min_average_option_volume, 50_000);
         assert!((cli.args.max_option_spread - 10.0_f64).abs() < f64::EPSILON);
         assert!(!cli.args.assess);
     }
