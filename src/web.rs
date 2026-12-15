@@ -486,7 +486,8 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     }
     html.push_str("    </dl>\n");
 
-    // List the movers the last success found and skipped, then explain each one's assessment.
+    // List the movers the last success found and skipped, then explain each one's assessment, if
+    // there are any.
     if let Some(result) = &daily_screen.last_success {
         let _ = write!(
             html,
@@ -502,6 +503,9 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
             render_assessed_movers(&result.losers),
             render_skipped_movers(&result.skipped),
         );
+        if result.gainers.is_empty() && result.losers.is_empty() {
+            html.push_str("    <p>None</p>\n");
+        }
         for assessed in result.gainers.iter().chain(&result.losers) {
             html.push_str(&render_assessment(assessed));
         }
@@ -1206,6 +1210,35 @@ mod tests {
         )));
         assert!(html.contains("<li>javascript:alert(1)</li>"));
         assert!(!html.contains("href=\"javascript"));
+    }
+
+    #[test]
+    fn render_daily_screen_without_movers() {
+        // Render the page after a successful screen that found and skipped nothing.
+        let now = time("2026-12-14T11:00:00-05:00[-05:00]");
+        let daily_screen = DailyScreen {
+            last_success: Some(ScreenResult {
+                at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                gainers: vec![],
+                losers: vec![],
+                skipped: vec![],
+            }),
+            last_error: None,
+            in_progress_since: None,
+        };
+        let html = render(
+            &now,
+            false,
+            None,
+            &ConnectionHistory::default(),
+            &daily_screen,
+            &now,
+        );
+
+        // Confirm every list is shown as empty.
+        for heading in ["Gainers", "Losers", "Skipped", "Assessments"] {
+            assert!(html.contains(&format!("<h3>{heading}</h3>\n    <p>None</p>\n")));
+        }
     }
 
     #[test]
