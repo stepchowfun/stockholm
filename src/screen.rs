@@ -6,7 +6,7 @@ use crate::{
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
-use futures::future::join_all;
+use futures::future::try_join_all;
 use ibapi::{
     Client,
     contracts::{Contract, OptionRight, Symbol, TagValue},
@@ -233,14 +233,15 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
         scan(client, LOSERS_SCAN_CODE, args),
     )?;
 
-    // Keep the biggest movers in each direction whose options qualify.
+    // Keep the biggest movers in each direction whose options qualify. A lost connection fails the
+    // screen, since the stocks not yet checked would all be skipped.
     let count = usize::from(args.count);
     let check =
         |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
-    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::join!(
+    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
         select_movers(gainers, count, check(OptionRight::Put)),
         select_movers(losers, count, check(OptionRight::Call)),
-    );
+    )?;
 
     Ok(Screen {
         gainers,
@@ -334,12 +335,12 @@ async fn first_batch(
 }
 
 // Check candidates in rank order, a batch at a time, until enough qualify. Return those, along with
-// every one that didn't.
-async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
+// every one that didn't, or the first error that kept a candidate from being checked.
+async fn select_movers<E, F: Future<Output = Result<Result<Mover, SkippedMover>, E>>>(
     candidates: Vec<Contract>,
     count: usize,
     check: impl Fn(Contract) -> F,
-) -> (Vec<Mover>, Vec<SkippedMover>) {
+) -> Result<(Vec<Mover>, Vec<SkippedMover>), E> {
     // Stop as soon as a batch brings the number of movers up to the count.
     let mut movers = Vec::new();
     let mut skipped = Vec::new();
@@ -352,7 +353,7 @@ async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
         if batch.is_empty() {
             break;
         }
-        for result in join_all(batch.into_iter().map(&check)).await {
+        for result in try_join_all(batch.into_iter().map(&check)).await? {
             match result {
                 Ok(mover) => movers.push(mover),
                 Err(skip) => skipped.push(skip),
@@ -362,27 +363,29 @@ async fn select_movers<F: Future<Output = Result<Mover, SkippedMover>>>(
 
     // Drop the lowest-ranked movers if the last batch brought too many.
     movers.truncate(count);
-    (movers, skipped)
+    Ok((movers, skipped))
 }
 
 // Snapshot a candidate's market data and check that the option that bets against its move has a
-// tight enough spread.
+// tight enough spread. This only fails if the connection was lost.
 async fn check_candidate(
     client: &Client,
     contract: Contract,
     right: OptionRight,
     max_option_spread: f64,
-) -> Result<Mover, SkippedMover> {
+) -> Result<Result<Mover, SkippedMover>, ibapi::Error> {
     // Choosing a strike takes the stock's price.
-    let quote = snapshot(client, &contract).await;
+    let quote = snapshot(client, &contract).await?;
     let option = match quote.as_ref().and_then(|quote| quote.last) {
-        Some(price) => options::find_option(client, &contract, price, right)
-            .await
-            .and_then(|option| require_tight_spread(option, max_option_spread)),
+        Some(price) => match options::find_option(client, &contract, price, right).await {
+            Ok(option) => require_tight_spread(option, max_option_spread),
+            Err(options::Failure::Unavailable(reason)) => Err(reason),
+            Err(options::Failure::ConnectionLost(error)) => return Err(error),
+        },
         None => Err("its price is unknown".to_owned()),
     };
 
-    match option {
+    Ok(match option {
         Ok(option) => Ok(Mover {
             contract,
             quote,
@@ -392,7 +395,7 @@ async fn check_candidate(
             symbol: contract.symbol,
             reason,
         }),
-    }
+    })
 }
 
 // Accept an option if its spread is at most the maximum, or say how wide it is.
@@ -411,20 +414,22 @@ fn require_tight_spread(
     }
 }
 
-// Snapshot one stock's market data, logging any failure.
-async fn snapshot(client: &Client, contract: &Contract) -> Option<Quote> {
+// Snapshot one stock's market data, logging any failure except a lost connection, which is
+// returned.
+async fn snapshot(client: &Client, contract: &Contract) -> Result<Option<Quote>, ibapi::Error> {
     match client
         .market_data(contract)
         .fetch_snapshot(SNAPSHOT_TIMEOUT)
         .await
     {
-        Ok(ticks) => Some(Quote::from_ticks(&ticks)),
+        Ok(ticks) => Ok(Some(Quote::from_ticks(&ticks))),
+        Err(error) if connection::is_lost(&error) => Err(error),
         Err(error) => {
             warn!(
                 "Unable to snapshot market data for {}: {error}",
                 contract.symbol,
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -546,7 +551,11 @@ mod tests {
         contracts::{Contract, TagValue},
         market_data::realtime::Quote,
     };
-    use std::{cell::RefCell, future::ready};
+    use std::{
+        cell::{Cell, RefCell},
+        convert::Infallible,
+        future::ready,
+    };
 
     // This parser exposes the screener arguments for focused tests.
     #[derive(Parser)]
@@ -689,16 +698,18 @@ mod tests {
         let check = |contract: Contract| {
             let symbol = contract.symbol.to_string();
             checked.borrow_mut().push(symbol.clone());
-            ready(if ["S0", "S1", "S2"].contains(&symbol.as_str()) {
-                Err(SkippedMover {
-                    symbol: contract.symbol,
-                    reason: "too wide".to_owned(),
-                })
-            } else {
-                Ok(mover(&symbol, None, None, None))
-            })
+            ready(Ok::<_, Infallible>(
+                if ["S0", "S1", "S2"].contains(&symbol.as_str()) {
+                    Err(SkippedMover {
+                        symbol: contract.symbol,
+                        reason: "too wide".to_owned(),
+                    })
+                } else {
+                    Ok(mover(&symbol, None, None, None))
+                },
+            ))
         };
-        let (movers, skipped) = select_movers(candidates.clone(), 3, check).await;
+        let (movers, skipped) = select_movers(candidates.clone(), 3, check).await.unwrap();
 
         // Confirm the highest-ranked candidates that qualify are kept, the rest of the second batch
         // is dropped without being called skipped, and the third batch isn't checked.
@@ -719,8 +730,35 @@ mod tests {
         assert_eq!(checked.borrow().len(), 10);
 
         // Confirm a shorter list is returned when the candidates run out.
-        let (movers, skipped) = select_movers(candidates, 50, check).await;
+        let (movers, skipped) = select_movers(candidates, 50, check).await.unwrap();
         assert_eq!((movers.len(), skipped.len()), (9, 3));
+    }
+
+    #[tokio::test]
+    async fn stop_selecting_movers_when_a_check_fails() {
+        // Offer 12 candidates and lose the connection while checking the 7th, counting how many
+        // are checked.
+        let candidates = (0_i32..12_i32)
+            .map(|rank| Contract::stock(format!("S{rank}")).build())
+            .collect::<Vec<_>>();
+        let checked = Cell::new(0_i32);
+        let check = |contract: Contract| {
+            checked.set(checked.get() + 1_i32);
+            let symbol = contract.symbol.to_string();
+            ready(if symbol == "S6" {
+                Err("connection reset")
+            } else {
+                Ok(Ok(mover(&symbol, None, None, None)))
+            })
+        };
+
+        // Confirm the error is returned instead of the movers found so far, and the third batch
+        // isn't checked.
+        assert_eq!(
+            select_movers(candidates, 50, check).await,
+            Err("connection reset"),
+        );
+        assert_eq!(checked.get(), 10_i32);
     }
 
     #[test]

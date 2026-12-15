@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-15
+
+### Fixed
+
+- A screen fails if the connection to IB Gateway is lost partway through, so the bot retries the daily screen. Previously, every stock not yet checked was skipped, and the daily screen usually counted as a success with few or no stocks, so it wasn't run again that day.
+
 ## [0.3.4] - 2026-12-15
 
 ### Changed

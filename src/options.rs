@@ -1,4 +1,4 @@
-use crate::market_hours::eastern_time;
+use crate::{connection, market_hours::eastern_time};
 use futures::future::join_all;
 use ibapi::{
     Client,
@@ -29,6 +29,33 @@ const NO_CONTRACT_CODE: i32 = 200;
 // IBKR completes a snapshot within 12 seconds.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// This is why no option could be found for a stock.
+pub enum Failure {
+    // The stock has no suitable option, or IBKR didn't provide one, for this reason
+    Unavailable(String),
+
+    // The connection was lost, so no other stock's options could be found either
+    ConnectionLost(ibapi::Error),
+}
+
+// Let a description of what's wrong with a stock's options be returned with `?`.
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
+    }
+}
+
+// Classify a failed request, describing what it was for if only that request failed.
+impl Failure {
+    fn new(error: ibapi::Error, description: &str) -> Self {
+        if connection::is_lost(&error) {
+            Self::ConnectionLost(error)
+        } else {
+            Self::Unavailable(format!("{description}: {error}"))
+        }
+    }
+}
 
 // This option has both a bid and an ask.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +98,7 @@ pub async fn find_option(
     stock: &Contract,
     price: f64,
     right: OptionRight,
-) -> Result<QuotedOption, String> {
+) -> Result<QuotedOption, Failure> {
     // Choose the expirations to compare.
     let chains = within_listing_timeout(
         client
@@ -105,7 +132,17 @@ pub async fn find_option(
     }))
     .await;
 
-    tightest(quoted)
+    // Set aside the expirations without a usable quote, unless the connection was lost.
+    let quoted = quoted
+        .into_iter()
+        .map(|result| match result {
+            Ok(option) => Ok(Ok(option)),
+            Err(Failure::Unavailable(reason)) => Ok(Err(reason)),
+            Err(failure) => Err(failure),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(tightest(quoted)?)
 }
 
 // Quote the option of the given type and expiration with the first of the given strikes that's
@@ -117,7 +154,7 @@ async fn quote_option(
     expiration: ExpirationDate,
     right: OptionRight,
     strikes: &[f64],
-) -> Result<QuotedOption, String> {
+) -> Result<QuotedOption, Failure> {
     // Look up one strike at a time, since IBKR takes several seconds to list every strike of an
     // expiration and lists one expiration at a time.
     let mut contract = None;
@@ -151,7 +188,7 @@ async fn quote_option(
         .market_data(&contract)
         .fetch_snapshot(SNAPSHOT_TIMEOUT)
         .await
-        .map_err(|error| format!("unable to quote the {name}: {error}"))?;
+        .map_err(|error| Failure::new(error, &format!("unable to quote the {name}")))?;
     let option = QuotedOption::new(contract, &Quote::from_ticks(&ticks))
         .ok_or_else(|| format!("the {name} has no bid or no ask"))?;
     info!(
@@ -168,7 +205,7 @@ async fn quote_option(
 // Wait for a stock's option listings, describing what went wrong if they don't arrive.
 async fn within_listing_timeout<T>(
     request: impl Future<Output = Result<T, ibapi::Error>>,
-) -> Result<T, String> {
+) -> Result<T, Failure> {
     time::timeout(LISTING_TIMEOUT, request)
         .await
         .map_err(|_| {
@@ -177,7 +214,7 @@ async fn within_listing_timeout<T>(
                 LISTING_TIMEOUT.as_secs(),
             )
         })?
-        .map_err(|error| format!("unable to list the options: {error}"))
+        .map_err(|error| Failure::new(error, "unable to list the options"))
 }
 
 // Pick the smart-routed chain of standard options. Adjusted options have chains of their own, with

@@ -110,9 +110,19 @@ pub async fn run(
     }
 }
 
+// Say whether an error means the connection to IB Gateway is gone, so every other request on it
+// fails too, rather than that one request failed.
+pub fn is_lost(error: &ibapi::Error) -> bool {
+    error.is_connection_lost()
+        || matches!(
+            error,
+            ibapi::Error::ConnectionFailed | ibapi::Error::Shutdown,
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, is_lost};
     use clap::Parser;
 
     // This parser exposes the connection arguments for focused tests.
@@ -129,6 +139,16 @@ mod tests {
 
         assert!(cli.args.gateway_restart_command.is_none());
         assert_eq!(cli.args.gateway_restart_after, 30);
+    }
+
+    #[test]
+    fn tell_lost_connections_from_failed_requests() {
+        // Confirm the errors seen while the connection drops, and after the client gives up on it,
+        // count as lost, but not one request timing out.
+        assert!(is_lost(&ibapi::Error::ConnectionReset));
+        assert!(is_lost(&ibapi::Error::Reconnecting));
+        assert!(is_lost(&ibapi::Error::ConnectionFailed));
+        assert!(!is_lost(&ibapi::Error::Timeout));
     }
 
     #[test]
