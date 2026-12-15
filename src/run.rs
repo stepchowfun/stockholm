@@ -397,8 +397,8 @@ async fn run_control_step(
     // Keep a quote stream for every contract held.
     reconcile_quote_streams(client, connection_state).await?;
 
-    // If the daily screen has finished, make room for the next one. Awaiting it returns immediately
-    // and only fails if it panicked, which fails the step. It records its own result.
+    // If the daily screen has finished, make room for the next one. The task handles its own errors,
+    // so awaiting it returns immediately and only fails if the task panicked, which fails the step.
     if let Some(task) = connection_state
         .daily_screen
         .take_if(|task| task.is_finished())
