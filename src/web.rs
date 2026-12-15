@@ -1,7 +1,7 @@
 use crate::{
     TIMESTAMP_FORMAT,
     daily_screen::{AssessedMover, DailyScreen},
-    run::RuntimeState,
+    run::SharedState,
     screen::SkippedMover,
 };
 use axum::{Router, extract::State, response::Html, routing::get};
@@ -144,7 +144,7 @@ struct Status {
 
     // This weak reference to the current connection's state stops being readable as soon as its
     // connection ends.
-    state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
+    shared_state: watch::Receiver<Weak<RwLock<SharedState>>>,
 
     // What happened to the bot's connections and attempts to make them
     history: watch::Receiver<ConnectionHistory>,
@@ -159,14 +159,14 @@ pub async fn serve(
     address: String,
     started_at: ZonedDateTime,
     dry_run: bool,
-    state: watch::Receiver<Weak<RwLock<RuntimeState>>>,
+    shared_state: watch::Receiver<Weak<RwLock<SharedState>>>,
     history: watch::Receiver<ConnectionHistory>,
     daily_screen: watch::Receiver<DailyScreen>,
 ) {
     let status = Arc::new(Status {
         started_at,
         dry_run,
-        state,
+        shared_state,
         history,
         daily_screen,
     });
@@ -202,19 +202,19 @@ async fn serve_on(listener: TcpListener, status: Arc<Status>) -> io::Result<()> 
 // Respond with the status page, reporting on the connection as of this request.
 async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
     // Copy what's needed out of the channels, releasing them before waiting for the state.
-    let state = status.state.borrow().upgrade();
+    let shared_state = status.shared_state.borrow().upgrade();
     let history = status.history.borrow().clone();
     let daily_screen = status.daily_screen.borrow().clone();
 
     // Render the page, reading the current connection's state if it's still alive.
-    let state = match &state {
-        Some(state) => Some(state.read().await),
+    let shared_state = match &shared_state {
+        Some(shared_state) => Some(shared_state.read().await),
         None => None,
     };
     Html(render(
         &status.started_at,
         status.dry_run,
-        state.as_deref(),
+        shared_state.as_deref(),
         &history,
         &daily_screen,
         &ZonedDateTime::now(),
@@ -226,12 +226,14 @@ async fn status_page(State(status): State<Arc<Status>>) -> Html<String> {
 fn render(
     started_at: &ZonedDateTime,
     dry_run: bool,
-    state: Option<&RuntimeState>,
+    shared_state: Option<&SharedState>,
     history: &ConnectionHistory,
     daily_screen: &DailyScreen,
     now: &ZonedDateTime,
 ) -> String {
-    let details = state.map_or_else(String::new, |state| render_connection_details(state, now));
+    let details = shared_state.map_or_else(String::new, |shared_state| {
+        render_connection_details(shared_state, now)
+    });
     let daily_screen = render_daily_screen(daily_screen, now);
     format!(
         "\
@@ -264,7 +266,7 @@ fn render(
             "Live"
         },
         format_past_time(started_at, now),
-        render_summary(state.is_some(), history, now),
+        render_summary(shared_state.is_some(), history, now),
     )
 }
 
@@ -333,11 +335,11 @@ fn render_summary(connected: bool, history: &ConnectionHistory, now: &ZonedDateT
     clippy::too_many_lines,
     reason = "The tables are built side by side so the page's sections read in order."
 )]
-fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> String {
+fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) -> String {
     // List the positions, which are unknown until the initial snapshot completes. Text that comes
     // from outside the program, such as symbols, is escaped in every table.
-    let volatile = &state.volatile;
-    let positions = match &volatile.positions {
+    let broker_state = &shared_state.broker;
+    let positions = match &broker_state.positions {
         Some(positions) => render_table(
             &["Symbol", "Quantity"],
             positions
@@ -357,7 +359,7 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     // latest update arrived.
     let quotes = render_table(
         &["Symbol", "Bid", "Ask", "Spread", "Last", "Updated"],
-        volatile
+        broker_state
             .quotes
             .values()
             .map(|quoted| {
@@ -394,31 +396,31 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
             "Last cancellation attempt",
             "Reference",
         ],
-        volatile
+        broker_state
             .open_orders
             .iter()
             .map(|(order_id, order)| {
-                let persistent = state
+                let persistent_order = shared_state
                     .persistent
                     .open_orders
                     .iter()
-                    .find(|persistent| persistent.order_ref == order.order_ref);
+                    .find(|persistent_order| persistent_order.order_ref == order.order_ref);
                 vec![
                     order_id.to_string(),
-                    persistent
-                        .and_then(|persistent| persistent.perm_id)
+                    persistent_order
+                        .and_then(|persistent_order| persistent_order.perm_id)
                         .map_or_else(|| "Not assigned".to_string(), |perm_id| perm_id.to_string()),
                     order.side.to_string(),
                     escape(contract_name(&order.contract)),
                     format!("{:.2}", order.price),
                     order.filled_quantity.to_string(),
                     order.remaining_quantity.to_string(),
-                    persistent.map_or_else(
+                    persistent_order.map_or_else(
                         || "Unknown".to_string(),
-                        |persistent| format_past_timestamp(persistent.created_at, now),
+                        |persistent_order| format_past_timestamp(persistent_order.created_at, now),
                     ),
-                    persistent
-                        .and_then(|persistent| persistent.last_cancelled_at)
+                    persistent_order
+                        .and_then(|persistent_order| persistent_order.last_cancelled_at)
                         .map_or_else(
                             || "Never".to_string(),
                             |cancelled_at| format_past_timestamp(cancelled_at, now),
@@ -444,8 +446,8 @@ fn render_connection_details(state: &RuntimeState, now: &ZonedDateTime) -> Strin
     <h2>Open orders</h2>
     {orders}
 ",
-        format_amount(volatile.equity_with_loan_value),
-        format_amount(volatile.init_margin_req),
+        format_amount(broker_state.equity_with_loan_value),
+        format_amount(broker_state.init_margin_req),
     )
 }
 
@@ -677,9 +679,9 @@ mod tests {
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         options::tests::quoted_put,
-        run::{Holding, QuotedContract, RuntimeState, Side, VolatileOrder, initial_volatile_state},
+        persistent_state,
+        run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
         screen::{Mover, SkippedMover},
-        state,
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
@@ -704,25 +706,28 @@ mod tests {
     // Build a connection's state with every detail present: a position and a one-sided quote for
     // a streamed contract, whose symbol needs escaping, and an open order whose text needs
     // escaping.
-    fn example_state() -> RuntimeState {
+    fn example_state() -> SharedState {
         let mut contract = Contract::stock("P&Q").build();
         contract.contract_id = 102_i32;
         let order_ref = "stockholm:\"x\"&'y'".to_string();
-        let mut state = RuntimeState {
-            persistent: state::initial(),
-            volatile: initial_volatile_state(),
+        let mut shared_state = SharedState {
+            persistent: persistent_state::initial(),
+            broker: initial_broker_state(),
             dry_run: false,
         };
-        state.persistent.open_orders.push(state::OpenOrder {
-            order_ref: order_ref.clone(),
-            perm_id: Some(42_i64),
-            created_at: "2026-12-12T15:20:00Z".parse().unwrap(),
-            last_cancelled_at: None,
-        });
-        let volatile = &mut state.volatile;
-        volatile.equity_with_loan_value = Some(1_234.5_f64);
-        volatile.init_margin_req = Some(67.891_f64);
-        volatile.positions = Some(BTreeMap::from([(
+        shared_state
+            .persistent
+            .open_orders
+            .push(persistent_state::OpenOrder {
+                order_ref: order_ref.clone(),
+                perm_id: Some(42_i64),
+                created_at: "2026-12-12T15:20:00Z".parse().unwrap(),
+                last_cancelled_at: None,
+            });
+        let broker_state = &mut shared_state.broker;
+        broker_state.equity_with_loan_value = Some(1_234.5_f64);
+        broker_state.init_margin_req = Some(67.891_f64);
+        broker_state.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
                 contract: contract.clone(),
@@ -731,7 +736,7 @@ mod tests {
         )]));
         let mut quote = MarketQuote::default();
         quote.bid = Some(99.5_f64);
-        volatile.quotes = BTreeMap::from([(
+        broker_state.quotes = BTreeMap::from([(
             102_i32,
             QuotedContract {
                 contract,
@@ -739,9 +744,9 @@ mod tests {
                 updated_at: Some("2026-12-12T15:31:00Z".parse().unwrap()),
             },
         )]);
-        volatile.open_orders = BTreeMap::from([(
+        broker_state.open_orders = BTreeMap::from([(
             7_i32,
-            VolatileOrder {
+            BrokerOrder {
                 order_ref,
                 contract: Contract::stock("A<B>").build(),
                 price: 123.4,
@@ -750,7 +755,7 @@ mod tests {
                 remaining_quantity: 2.0,
             },
         )]);
-        state
+        shared_state
     }
 
     // Describe a connection made at 10:00 with no history of disconnects or errors.
@@ -762,11 +767,11 @@ mod tests {
     }
 
     // Render the page while connected with the given state, starting and rendering at `now`.
-    fn render_with_state(state: &RuntimeState, now: &ZonedDateTime) -> String {
+    fn render_with_state(shared_state: &SharedState, now: &ZonedDateTime) -> String {
         render(
             now,
             false,
-            Some(state),
+            Some(shared_state),
             &connected_history(),
             &DailyScreen::default(),
             now,
@@ -776,20 +781,20 @@ mod tests {
     // Build the shared status for a server test, with channels for the state and history.
     fn example_status() -> (
         Arc<Status>,
-        watch::Sender<Weak<RwLock<RuntimeState>>>,
+        watch::Sender<Weak<RwLock<SharedState>>>,
         watch::Sender<ConnectionHistory>,
     ) {
-        let (state, state_receiver) = watch::channel(Weak::new());
+        let (shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
         let (history, history_receiver) = watch::channel(ConnectionHistory::default());
         let (_daily_screen, daily_screen_receiver) = watch::channel(DailyScreen::default());
         let status = Arc::new(Status {
             started_at: time("2026-12-12T09:30:00-05:00[-05:00]"),
             dry_run: false,
-            state: state_receiver,
+            shared_state: shared_state_receiver,
             history: history_receiver,
             daily_screen: daily_screen_receiver,
         });
-        (status, state, history)
+        (status, shared_state_sender, history)
     }
 
     // Send a bare HTTP request to the address and return the raw response, giving up on a response
@@ -876,9 +881,15 @@ mod tests {
     #[test]
     fn render_spread() {
         // Confirm a two-sided quote shows its spread.
-        let mut state = example_state();
-        state.volatile.quotes.get_mut(&102_i32).unwrap().quote.ask = Some(99.75_f64);
-        let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
+        let mut shared_state = example_state();
+        shared_state
+            .broker
+            .quotes
+            .get_mut(&102_i32)
+            .unwrap()
+            .quote
+            .ask = Some(99.75_f64);
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
         assert!(html.contains(concat!("<td>99.75</td>\n", "          <td>0.25</td>")));
     }
@@ -886,10 +897,10 @@ mod tests {
     #[test]
     fn render_cancellation_attempt() {
         // Confirm an order's most recent cancellation attempt is shown.
-        let mut state = example_state();
-        state.persistent.open_orders[0].last_cancelled_at =
+        let mut shared_state = example_state();
+        shared_state.persistent.open_orders[0].last_cancelled_at =
             Some("2026-12-12T15:30:00Z".parse().unwrap());
-        let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
         assert!(html.contains(concat!(
             "<td>2026-12-12 10:20:00 -05:00 (12m ago)</td>\n",
@@ -900,9 +911,9 @@ mod tests {
     #[test]
     fn render_unassigned_perm_id() {
         // Confirm an order without a permanent ID says so.
-        let mut state = example_state();
-        state.persistent.open_orders[0].perm_id = None;
-        let html = render_with_state(&state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
+        let mut shared_state = example_state();
+        shared_state.persistent.open_orders[0].perm_id = None;
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
         assert!(html.contains("<td>Not assigned</td>"));
     }
@@ -910,9 +921,9 @@ mod tests {
     #[test]
     fn render_untracked_order() {
         // Confirm an order missing from the persistent state has no permanent ID or known times.
-        let mut state = example_state();
-        state.persistent.open_orders.clear();
-        let html = render_with_state(&state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
+        let mut shared_state = example_state();
+        shared_state.persistent.open_orders.clear();
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
         assert!(html.contains("<td>Not assigned</td>"));
         assert!(html.contains(concat!("<td>Unknown</td>\n", "          <td>Never</td>")));
@@ -922,11 +933,11 @@ mod tests {
     fn render_rows_in_id_order() {
         // Add a position and an ask for a contract with a lower ID than the streamed contract, and
         // an order with a lower ID than the existing one.
-        let mut state = example_state();
-        let volatile = &mut state.volatile;
+        let mut shared_state = example_state();
+        let broker_state = &mut shared_state.broker;
         let mut other_contract = Contract::stock("VGT").build();
         other_contract.contract_id = 101_i32;
-        volatile.positions.as_mut().unwrap().insert(
+        broker_state.positions.as_mut().unwrap().insert(
             101_i32,
             Holding {
                 contract: other_contract.clone(),
@@ -935,7 +946,7 @@ mod tests {
         );
         let mut quote = MarketQuote::default();
         quote.ask = Some(10.1_f64);
-        volatile.quotes.insert(
+        broker_state.quotes.insert(
             101_i32,
             QuotedContract {
                 contract: other_contract.clone(),
@@ -943,9 +954,9 @@ mod tests {
                 updated_at: None,
             },
         );
-        volatile.open_orders.insert(
+        broker_state.open_orders.insert(
             3_i32,
-            VolatileOrder {
+            BrokerOrder {
                 order_ref: "stockholm:3".to_string(),
                 contract: other_contract,
                 price: 10.0,
@@ -954,7 +965,7 @@ mod tests {
                 remaining_quantity: 1.0,
             },
         );
-        let html = render_with_state(&state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
         // Confirm each table lists the lower ID first, and a quote never updated says so.
         let position = |text| html.find(text).unwrap();
@@ -968,11 +979,11 @@ mod tests {
     #[test]
     fn render_empty_lists() {
         // Confirm empty positions, quotes, and orders are each shown as such.
-        let mut state = example_state();
-        state.volatile.positions = Some(BTreeMap::new());
-        state.volatile.quotes.clear();
-        state.volatile.open_orders.clear();
-        let html = render_with_state(&state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
+        let mut shared_state = example_state();
+        shared_state.broker.positions = Some(BTreeMap::new());
+        shared_state.broker.quotes.clear();
+        shared_state.broker.open_orders.clear();
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
         assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
         assert_eq!(html.matches("<p>None</p>").count(), 3_usize);
@@ -982,11 +993,11 @@ mod tests {
     #[test]
     fn render_before_reports() {
         // Confirm details Interactive Brokers hasn't reported yet are shown as such.
-        let mut state = example_state();
-        state.volatile.equity_with_loan_value = None;
-        state.volatile.init_margin_req = None;
-        state.volatile.positions = None;
-        let html = render_with_state(&state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
+        let mut shared_state = example_state();
+        shared_state.broker.equity_with_loan_value = None;
+        shared_state.broker.init_margin_req = None;
+        shared_state.broker.positions = None;
+        let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
         assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
@@ -1297,18 +1308,18 @@ mod tests {
     #[tokio::test]
     async fn status_page_follows_state_lifetime() {
         // Confirm the page shows no connection before any state is registered.
-        let (status, state_sender, history_sender) = example_status();
+        let (status, shared_state_sender, history_sender) = example_status();
         let page = async || status_page(State(status.clone())).await.0;
         assert!(page().await.contains("<dd>Not connected yet</dd>"));
 
         // Register a connection's state and confirm the page shows it.
-        let state = Arc::new(RwLock::new(example_state()));
-        state_sender.send_replace(Arc::downgrade(&state));
+        let shared_state = Arc::new(RwLock::new(example_state()));
+        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
         assert!(page().await.contains("<h2>Open orders</h2>"));
 
         // Drop the state, as when a connection ends, and confirm the page shows no connection, even
         // before the end of the connection is recorded.
-        drop(state);
+        drop(shared_state);
         assert!(!page().await.contains("<h2>Open orders</h2>"));
 
         // Record an error, and confirm the page shows it.
@@ -1326,9 +1337,9 @@ mod tests {
         // Serve the page on an ephemeral port while connected.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (status, state_sender, _history_sender) = example_status();
-        let state = Arc::new(RwLock::new(example_state()));
-        state_sender.send_replace(Arc::downgrade(&state));
+        let (status, shared_state_sender, _history_sender) = example_status();
+        let shared_state = Arc::new(RwLock::new(example_state()));
+        shared_state_sender.send_replace(Arc::downgrade(&shared_state));
         tokio::spawn(serve_on(listener, status));
 
         // Confirm the root path serves the page with the source's details.
@@ -1351,14 +1362,14 @@ mod tests {
         // the delay between attempts whenever nothing else is happening.
         let blocker = net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = blocker.local_addr().unwrap();
-        let (_state_sender, state_receiver) = watch::channel(Weak::new());
+        let (_shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
         let (_history_sender, history_receiver) = watch::channel(ConnectionHistory::default());
         let (_daily_screen_sender, daily_screen_receiver) = watch::channel(DailyScreen::default());
         tokio::spawn(serve(
             address.to_string(),
             time("2026-12-12T09:30:00-05:00[-05:00]"),
             false,
-            state_receiver,
+            shared_state_receiver,
             history_receiver,
             daily_screen_receiver,
         ));
