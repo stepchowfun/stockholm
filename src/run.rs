@@ -193,11 +193,11 @@ pub struct QuotedContract {
 }
 
 // Save the persistent state, except in a dry run, which must not disturb a live instance's file.
-fn save_state(state: &SharedState) -> io::Result<()> {
-    if state.dry_run {
+fn save_state(shared_state: &SharedState) -> io::Result<()> {
+    if shared_state.dry_run {
         Ok(())
     } else {
-        persistent_state::save(&state.persistent)
+        persistent_state::save(&shared_state.persistent)
     }
 }
 
@@ -391,17 +391,17 @@ async fn run_control_step(
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
     {
-        let state = connection_state.shared.read().await;
-        let broker = &state.broker;
+        let shared_state = connection_state.shared.read().await;
+        let broker_state = &shared_state.broker;
         info!(
             "Equity: {}; initial margin requirement: {}; open orders: {}",
-            broker
+            broker_state
                 .equity_with_loan_value
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
-            broker
+            broker_state
                 .init_margin_req
                 .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
-            format_open_orders(&broker.open_orders),
+            format_open_orders(&broker_state.open_orders),
         );
     }
 
@@ -539,10 +539,10 @@ async fn stream_positions(
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
         };
-        let mut state = shared_state.write().await;
+        let mut shared_state = shared_state.write().await;
         match update {
             PositionUpdate::Position(position) => {
-                state
+                shared_state
                     .broker
                     .positions
                     .as_mut()
@@ -556,7 +556,7 @@ async fn stream_positions(
                     );
             }
             PositionUpdate::End => {
-                state
+                shared_state
                     .broker
                     .positions
                     .get_or_insert_with(|| mem::take(&mut snapshot));
@@ -610,13 +610,13 @@ async fn reconcile_quote_streams(
     // and stop, and update the quotes to match. Each new stream gets an empty quote for it to fill
     // in.
     let (to_start, to_stop) = {
-        let mut state = connection_state.shared.write().await;
-        let broker = &mut state.broker;
+        let mut shared_state = connection_state.shared.write().await;
+        let broker_state = &mut shared_state.broker;
         for contract_id in ended {
-            broker.quotes.remove(&contract_id);
+            broker_state.quotes.remove(&contract_id);
         }
         let (to_start, to_stop) = plan_quote_streams(
-            &quote_contracts(broker.positions.as_ref()),
+            &quote_contracts(broker_state.positions.as_ref()),
             &connection_state
                 .quote_stream_handles
                 .keys()
@@ -625,10 +625,10 @@ async fn reconcile_quote_streams(
             &connection_state.quote_stream_failures,
         );
         for contract_id in &to_stop {
-            broker.quotes.remove(contract_id);
+            broker_state.quotes.remove(contract_id);
         }
         for contract in &to_start {
-            broker.quotes.insert(
+            broker_state.quotes.insert(
                 contract.contract_id,
                 QuotedContract {
                     contract: contract.clone(),
@@ -798,15 +798,15 @@ async fn cancel_expired_orders(
 ) -> Result<(), Box<dyn Error>> {
     // Join order representations and persist cancellation attempts under one state guard.
     let (cancellation_attempts, dry_run) = {
-        let mut state = shared_state.write().await;
-        let broker_orders = state
+        let mut shared_state = shared_state.write().await;
+        let broker_orders = shared_state
             .broker
             .open_orders
             .iter()
             .map(|(&order_id, order)| (order.order_ref.clone(), (order_id, order.side)))
             .collect::<HashMap<_, _>>();
         let mut attempts = Vec::new();
-        for order in &mut state.persistent.open_orders {
+        for order in &mut shared_state.persistent.open_orders {
             let Some((order_id, side)) = broker_orders.get(&order.order_ref) else {
                 continue;
             };
@@ -816,9 +816,9 @@ async fn cancel_expired_orders(
             }
         }
         if !attempts.is_empty() {
-            save_state(&state)?;
+            save_state(&shared_state)?;
         }
-        (attempts, state.dry_run)
+        (attempts, shared_state.dry_run)
     };
 
     // Send every due cancellation and leave resources reserved until terminal updates arrive or
@@ -871,8 +871,8 @@ async fn place_limit_order(
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
     {
-        let mut state = shared_state.write().await;
-        state
+        let mut shared_state = shared_state.write().await;
+        shared_state
             .persistent
             .open_orders
             .push(persistent_state::OpenOrder {
@@ -881,7 +881,7 @@ async fn place_limit_order(
                 created_at: Timestamp::now(),
                 last_cancelled_at: None,
             });
-        state.broker.open_orders.insert(
+        shared_state.broker.open_orders.insert(
             order_id,
             BrokerOrder {
                 order_ref: order_ref.clone(),
@@ -892,7 +892,7 @@ async fn place_limit_order(
                 remaining_quantity: quantity,
             },
         );
-        save_state(&state)?;
+        save_state(&shared_state)?;
     }
 
     // Submit the order only after its state has been safely persisted.
@@ -959,18 +959,18 @@ async fn fetch_orders(
 
     // Prune both representations together using IB's complete open-order snapshot.
     {
-        let mut state = shared_state.write().await;
-        let previous_len = state.persistent.open_orders.len();
-        state
+        let mut shared_state = shared_state.write().await;
+        let previous_len = shared_state.persistent.open_orders.len();
+        shared_state
             .persistent
             .open_orders
             .retain(|order| open_order_refs.contains(&order.order_ref));
-        state
+        shared_state
             .broker
             .open_orders
             .retain(|_, order| open_order_refs.contains(&order.order_ref));
-        if state.persistent.open_orders.len() != previous_len {
-            save_state(&state)?;
+        if shared_state.persistent.open_orders.len() != previous_len {
+            save_state(&shared_state)?;
         }
     }
 
@@ -1001,12 +1001,12 @@ async fn update_account_metric(
     }
 
     // Ignore unrelated fields and retain recognized metrics.
-    let mut state = shared_state.write().await;
+    let mut shared_state = shared_state.write().await;
     match tag {
         AccountSummaryTags::EQUITY_WITH_LOAN_VALUE => {
-            state.broker.equity_with_loan_value = Some(value);
+            shared_state.broker.equity_with_loan_value = Some(value);
         }
-        AccountSummaryTags::INIT_MARGIN_REQ => state.broker.init_margin_req = Some(value),
+        AccountSummaryTags::INIT_MARGIN_REQ => shared_state.broker.init_margin_req = Some(value),
         _ => {}
     }
 
@@ -1046,12 +1046,12 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
 
     // Refresh broker details and persistent identifiers under one state guard.
     let perm_id = (data.order.perm_id != 0).then_some(data.order.perm_id);
-    let mut state = shared_state.write().await;
-    state
+    let mut shared_state = shared_state.write().await;
+    shared_state
         .broker
         .open_orders
         .insert(data.order.order_id, broker_order);
-    let changed = if let Some(order) = state
+    let changed = if let Some(order) = shared_state
         .persistent
         .open_orders
         .iter_mut()
@@ -1061,7 +1061,7 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
         order.perm_id = perm_id;
         changed
     } else {
-        state
+        shared_state
             .persistent
             .open_orders
             .push(persistent_state::OpenOrder {
@@ -1073,7 +1073,7 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
         true
     };
     if changed {
-        save_state(&state)?;
+        save_state(&shared_state)?;
     }
 
     Ok(())
@@ -1085,22 +1085,22 @@ async fn update_order_status(
     status: &OrderStatus,
 ) -> io::Result<()> {
     // Keep the state guard until both representations and durable state are updated.
-    let mut state = shared_state.write().await;
+    let mut shared_state = shared_state.write().await;
     let persistent_changed = if status.status.is_terminal() {
         remove_open_order(
-            &mut state,
+            &mut shared_state,
             status.order_id,
             (status.perm_id != 0).then_some(status.perm_id),
         )
     } else {
-        if let Some(order) = state.broker.open_orders.get_mut(&status.order_id) {
+        if let Some(order) = shared_state.broker.open_orders.get_mut(&status.order_id) {
             order.filled_quantity = status.filled;
             order.remaining_quantity = status.remaining;
         }
         false
     };
     if persistent_changed {
-        save_state(&state)?;
+        save_state(&shared_state)?;
     }
 
     Ok(())
@@ -1113,8 +1113,8 @@ async fn forget_missing_order(
     notice: &Notice,
 ) -> io::Result<bool> {
     // Consider only orders tracked on this connection, noting whether IBKR has acknowledged them.
-    let mut state = shared_state.write().await;
-    let Some(order_ref) = state
+    let mut shared_state = shared_state.write().await;
+    let Some(order_ref) = shared_state
         .broker
         .open_orders
         .get(&order_id)
@@ -1122,7 +1122,7 @@ async fn forget_missing_order(
     else {
         return Ok(false);
     };
-    let acknowledged = state
+    let acknowledged = shared_state
         .persistent
         .open_orders
         .iter()
@@ -1132,8 +1132,8 @@ async fn forget_missing_order(
     }
 
     // Remove both representations and persist the removal under one state guard.
-    if remove_open_order(&mut state, order_id, None) {
-        save_state(&state)?;
+    if remove_open_order(&mut shared_state, order_id, None) {
+        save_state(&shared_state)?;
     }
 
     Ok(true)
@@ -1147,27 +1147,27 @@ fn order_missing_at_ibkr(notice: &Notice, acknowledged: bool) -> bool {
 }
 
 // Remove an order from both representations, reporting whether persistent state changed.
-fn remove_open_order(state: &mut SharedState, order_id: i32, perm_id: Option<i64>) -> bool {
+fn remove_open_order(shared_state: &mut SharedState, order_id: i32, perm_id: Option<i64>) -> bool {
     // Match by the connection's order ID, or by permanent ID for orders without local details.
-    let order_ref = state
+    let order_ref = shared_state
         .broker
         .open_orders
         .remove(&order_id)
         .map(|order| order.order_ref);
-    let previous_len = state.persistent.open_orders.len();
+    let previous_len = shared_state.persistent.open_orders.len();
     if let Some(order_ref) = order_ref {
-        state
+        shared_state
             .persistent
             .open_orders
             .retain(|order| order.order_ref != order_ref);
     } else if let Some(perm_id) = perm_id {
-        state
+        shared_state
             .persistent
             .open_orders
             .retain(|order| order.perm_id != Some(perm_id));
     }
 
-    state.persistent.open_orders.len() != previous_len
+    shared_state.persistent.open_orders.len() != previous_len
 }
 
 // Total the notional still reserved by active buy orders.
@@ -1390,13 +1390,13 @@ mod tests {
         // Track one order with connection details and one known only by its permanent ID.
         let mut aapl = Contract::stock("AAPL").build();
         aapl.contract_id = 101_i32;
-        let mut state = SharedState {
+        let mut shared_state = SharedState {
             persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
-            state
+            shared_state
                 .persistent
                 .open_orders
                 .push(persistent_state::OpenOrder {
@@ -1406,7 +1406,7 @@ mod tests {
                     last_cancelled_at: None,
                 });
         }
-        state.broker.open_orders.insert(
+        shared_state.broker.open_orders.insert(
             1_i32,
             BrokerOrder {
                 order_ref: "stockholm:local".to_string(),
@@ -1419,11 +1419,11 @@ mod tests {
         );
 
         // Remove each order through the identifier available for it, and nothing for unknown IDs.
-        assert!(!remove_open_order(&mut state, 2_i32, None));
-        assert!(remove_open_order(&mut state, 1_i32, None));
-        assert!(state.broker.open_orders.is_empty());
-        assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
-        assert!(state.persistent.open_orders.is_empty());
+        assert!(!remove_open_order(&mut shared_state, 2_i32, None));
+        assert!(remove_open_order(&mut shared_state, 1_i32, None));
+        assert!(shared_state.broker.open_orders.is_empty());
+        assert!(remove_open_order(&mut shared_state, 3_i32, Some(7_i64)));
+        assert!(shared_state.persistent.open_orders.is_empty());
     }
 
     #[test]
@@ -1573,27 +1573,31 @@ mod tests {
     #[tokio::test]
     async fn retain_only_valid_account_metrics() {
         // Confirm only finite numeric tracked summaries update the broker state.
-        let state = RwLock::new(SharedState {
+        let shared_state = RwLock::new(SharedState {
             persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         });
-        update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
+        update_account_metric(
+            &shared_state,
+            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
+            "1234.5",
+        )
+        .await
+        .unwrap();
+        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "234.5")
             .await
             .unwrap();
-        update_account_metric(&state, AccountSummaryTags::INIT_MARGIN_REQ, "234.5")
+        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "NaN")
             .await
             .unwrap();
-        update_account_metric(&state, AccountSummaryTags::INIT_MARGIN_REQ, "NaN")
-            .await
-            .unwrap();
-        update_account_metric(&state, AccountSummaryTags::NET_LIQUIDATION, "9999")
+        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "9999")
             .await
             .unwrap();
 
-        let state = state.read().await;
-        assert_eq!(state.broker.equity_with_loan_value, Some(1234.5_f64));
-        assert_eq!(state.broker.init_margin_req, Some(234.5_f64));
+        let shared_state = shared_state.read().await;
+        assert_eq!(shared_state.broker.equity_with_loan_value, Some(1234.5_f64));
+        assert_eq!(shared_state.broker.init_margin_req, Some(234.5_f64));
     }
 
     #[test]

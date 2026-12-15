@@ -68,11 +68,11 @@ pub fn load() -> io::Result<PersistentState> {
 }
 
 // Save the program state to disk atomically.
-pub fn save(state: &PersistentState) -> io::Result<()> {
+pub fn save(persistent_state: &PersistentState) -> io::Result<()> {
     // Serialize and persist the state when a platform data directory is available.
     if let Some(path) = path() {
         // The `unwrap` is safe because serialization should never fail.
-        let payload = yaml_serde::to_string(state).unwrap();
+        let payload = yaml_serde::to_string(persistent_state).unwrap();
 
         // List the state file's directory followed by its ancestors, where an empty path refers to
         // the working directory. The `unwrap` is safe due to [ref:state_path_has_parent].
@@ -127,19 +127,19 @@ mod tests {
     #[test]
     fn load_orders_without_cancellation_timestamps() {
         // Preserve compatibility with state files written before cancellation retries existed.
-        let state: PersistentState = yaml_serde::from_str(
+        let persistent_state: PersistentState = yaml_serde::from_str(
             "open_orders:\n- order_ref: stockholm:test\n  perm_id: null\n  created_at: 0\n",
         )
         .unwrap();
 
-        assert_eq!(state.open_orders.len(), 1);
-        assert_eq!(state.open_orders[0].last_cancelled_at, None);
+        assert_eq!(persistent_state.open_orders.len(), 1);
+        assert_eq!(persistent_state.open_orders[0].last_cancelled_at, None);
     }
 
     #[test]
     fn persist_timestamps_as_unix_seconds() {
         // Write both timestamps as whole seconds since the Unix epoch, as earlier versions did.
-        let state = PersistentState {
+        let persistent_state = PersistentState {
             open_orders: vec![OpenOrder {
                 order_ref: "stockholm:test".to_string(),
                 perm_id: Some(42_i64),
@@ -147,7 +147,7 @@ mod tests {
                 last_cancelled_at: Some(Timestamp::from_second(1_800_000_060_i64).unwrap()),
             }],
         };
-        let yaml = yaml_serde::to_string(&state).unwrap();
+        let yaml = yaml_serde::to_string(&persistent_state).unwrap();
         assert!(yaml.contains("created_at: 1800000000\n"));
         assert!(yaml.contains("last_cancelled_at: 1800000060\n"));
 
@@ -155,11 +155,11 @@ mod tests {
         let loaded: PersistentState = yaml_serde::from_str(&yaml).unwrap();
         assert_eq!(
             loaded.open_orders[0].created_at,
-            state.open_orders[0].created_at,
+            persistent_state.open_orders[0].created_at,
         );
         assert_eq!(
             loaded.open_orders[0].last_cancelled_at,
-            state.open_orders[0].last_cancelled_at,
+            persistent_state.open_orders[0].last_cancelled_at,
         );
     }
 }
