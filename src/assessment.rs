@@ -65,31 +65,10 @@ const SCHEMA: &str = r#"{
   "additionalProperties": false
 }"#;
 
-// These instructions tell the model what to research and how to judge a move. They're the same for
-// every stock, and the input describes the one to assess.
+// These instructions give the model its role. The input gives it the task.
 const INSTRUCTIONS: &str = "\
 You are a research analyst for a trader who places directional options bets on US stocks that \
-moved sharply since the previous close. You'll be given one such stock, its prices, and the \
-current time.
-
-Use web search to find the news or events that drove the move, such as earnings, guidance, company \
-announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
-market overreacted: whether the move is larger than the news justifies, so that a partial reversal \
-is more likely than a continuation. Weigh the size of the move against the substance of the news, \
-how much of the news was already expected, the stock's usual volatility, and how its peers moved.
-
-If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
-news is likely to last.
-
-Also estimate the price at which the stock will close at the end of the regular session (4:00 PM \
-Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
-
-Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
-closing price target, and the URLs of the sources you relied on. Make the explanation \
-comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
-usual volatility, and its peers, and what your closing price target is based on, naming the \
-specific facts you relied on. Write it in plain text, with paragraphs separated by blank lines and \
-without Markdown, citations, or links, since the sources are listed separately.";
+moved sharply since the previous close.";
 
 // These arguments configure the model that assesses the movers. They're flattened into the screen
 // arguments, so they don't get an argument group of their own, which would clash with that
@@ -229,7 +208,7 @@ pub async fn assess(
     let request = CreateResponseArgs::default()
         .model(args.model.clone())
         .instructions(INSTRUCTIONS)
-        .input(describe_move(mover, Timestamp::now()))
+        .input(assessment_request(mover, Timestamp::now()))
         .tools(vec![Tool::WebSearch(WebSearchTool::default())])
         .reasoning(
             ReasoningArgs::default()
@@ -265,9 +244,9 @@ pub async fn assess(
     Ok(parse_assessment(&text)?)
 }
 
-// Ask for an assessment of a mover, giving the time and its prices and saying so when a figure is
-// unknown.
-fn describe_move(mover: &Mover, now: Timestamp) -> String {
+// Ask for an assessment of a mover: describe its move, saying so when a figure is unknown, and
+// explain what to research, how to judge the move, and what to answer with.
+fn assessment_request(mover: &Mover, now: Timestamp) -> String {
     // Fill in the figures for the template.
     let quote = mover.quote.as_ref();
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
@@ -288,7 +267,26 @@ Assess the move in {symbol}. It's {time} Eastern.
 
 Previous close: {previous_close}
 Last price: {last_price}
-Change since the previous close: {change}",
+Change since the previous close: {change}
+
+Use web search to find the news or events that drove the move, such as earnings, guidance, company \
+announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
+market overreacted: whether the move is larger than the news justifies, so that a partial reversal \
+is more likely than a continuation. Weigh the size of the move against the substance of the news, \
+how much of the news was already expected, the stock's usual volatility, and how its peers moved.
+
+If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
+news is likely to last.
+
+Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
+Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
+
+Give your verdict, how confident you are in it (low, medium, or high), an explanation, your \
+closing price target, and the URLs of the sources you relied on. Make the explanation \
+comprehensive: cover the catalyst you found, how the move compares with the news, the stock's \
+usual volatility, and its peers, and what your closing price target is based on, naming the \
+specific facts you relied on. Write it in plain text, with paragraphs separated by blank lines and \
+without Markdown, citations, or links, since the sources are listed separately.",
     )
 }
 
@@ -300,7 +298,7 @@ fn parse_assessment(text: &str) -> serde_json::Result<Assessment> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Assessment, Confidence, Effort, SCHEMA, Verdict, describe_move, parse_assessment,
+        Args, Assessment, Confidence, Effort, SCHEMA, Verdict, assessment_request, parse_assessment,
     };
     use crate::screen::Mover;
     use clap::Parser;
@@ -346,8 +344,8 @@ mod tests {
 
     #[test]
     fn describe_known_figures() {
-        // Confirm the input names the stock and gives the time in Eastern time, the prices, and the
-        // change since the close.
+        // Confirm the request names the stock and gives the time in Eastern time, the prices, and
+        // the change since the close.
         let mut quote = Quote::default();
         quote.last = Some(112.0_f64);
         quote.close = Some(100.0_f64);
@@ -357,15 +355,12 @@ mod tests {
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
-        assert_eq!(
-            describe_move(&mover, now),
-            concat!(
-                "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
-                "Previous close: $100.00\n",
-                "Last price: $112.00\n",
-                "Change since the previous close: +12.00%",
-            ),
-        );
+        assert!(assessment_request(&mover, now).starts_with(concat!(
+            "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
+            "Previous close: $100.00\n",
+            "Last price: $112.00\n",
+            "Change since the previous close: +12.00%\n\n",
+        )));
     }
 
     #[test]
@@ -377,15 +372,12 @@ mod tests {
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 
-        assert_eq!(
-            describe_move(&mover, now),
-            concat!(
-                "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
-                "Previous close: unknown\n",
-                "Last price: unknown\n",
-                "Change since the previous close: unknown",
-            ),
-        );
+        assert!(assessment_request(&mover, now).starts_with(concat!(
+            "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
+            "Previous close: unknown\n",
+            "Last price: unknown\n",
+            "Change since the previous close: unknown\n\n",
+        )));
     }
 
     #[test]

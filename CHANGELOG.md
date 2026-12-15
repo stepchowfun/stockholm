@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Assessments give the model fixed instructions and describe the stock to assess in a separate input, instead of putting everything in the instructions.
+- Assessments give the model its role as instructions and the task, including the stock to assess, as input, instead of putting everything in the instructions.
 
 ## [0.3.0] - 2026-12-13
 
