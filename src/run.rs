@@ -23,10 +23,8 @@ use std::{
     io, mem,
     sync::{Arc, Weak},
 };
-use tokio::{
-    sync::{RwLock, watch},
-    task::{AbortHandle, JoinSet},
-};
+use tokio::sync::{RwLock, watch};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 // These constants configure timing, order lifetimes, and failure recovery.
@@ -77,14 +75,11 @@ struct ConnectionState {
     shared: Arc<RwLock<SharedState>>,
 
     // The background task running the daily screen, if there is one
-    daily_screen: JoinSet<()>,
+    daily_screen: Option<AbortOnDropHandle<()>>,
 
-    // The background tasks streaming quotes, each of which ends with its contract ID and why it
-    // ended
-    quote_streams: JoinSet<(i32, String)>,
-
-    // How to cancel each contract's quote stream, keyed by contract ID
-    quote_stream_handles: HashMap<i32, AbortHandle>,
+    // The background task streaming each contract's quotes, keyed by contract ID, which ends with
+    // why it ended
+    quote_streams: HashMap<i32, AbortOnDropHandle<String>>,
 
     // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
     // was recent enough to delay subscribing again
@@ -273,9 +268,8 @@ async fn run_with_connection(
     // Start without any background tasks, which the control steps add.
     let mut connection_state = ConnectionState {
         shared: shared_state.clone(),
-        daily_screen: JoinSet::new(),
-        quote_streams: JoinSet::new(),
-        quote_stream_handles: HashMap::new(),
+        daily_screen: None,
+        quote_streams: HashMap::new(),
         quote_stream_failures: BTreeMap::new(),
     };
 
@@ -405,22 +399,25 @@ async fn run_control_step(
 
     // Collect the daily screen if it has finished. It records its own result for the status page,
     // so only a panic needs handling, and it fails the step.
-    while let Some(result) = connection_state.daily_screen.try_join_next() {
-        result?;
+    if let Some(task) = connection_state
+        .daily_screen
+        .take_if(|task| task.is_finished())
+    {
+        task.await?;
     }
 
     // Start the daily screen in the background if it's due and one isn't already in progress, so a
     // slow screen never holds up a step.
-    if connection_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+    if connection_state.daily_screen.is_none() && daily_screen.borrow().due(Timestamp::now()) {
         let (client, openai, screen_args, daily_screen) = (
             client.clone(),
             openai.clone(),
             screen_args.clone(),
             daily_screen.clone(),
         );
-        connection_state.daily_screen.spawn(async move {
+        connection_state.daily_screen = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
-        });
+        })));
     }
 
     Ok(())
@@ -568,32 +565,22 @@ async fn reconcile_quote_streams(
     client: &Arc<Client>,
     connection_state: &mut ConnectionState,
 ) -> Result<(), Box<dyn Error>> {
-    // Collect the streams that ended, ignoring those cancelled in earlier steps, and record when
-    // they failed. A panic fails the step.
+    // Collect the streams that ended, recording when they failed. A panic fails the step.
     let now = Timestamp::now();
-    let mut ended = Vec::new();
-    while let Some(result) = connection_state.quote_streams.try_join_next_with_id() {
-        let (task_id, (contract_id, reason)) = match result {
-            Ok(ended) => ended,
-            Err(error) if error.is_cancelled() => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if connection_state
-            .quote_stream_handles
-            .get(&contract_id)
-            .is_some_and(|handle| handle.id() == task_id)
-        {
-            connection_state.quote_stream_handles.remove(&contract_id);
-            connection_state
-                .quote_stream_failures
-                .insert(contract_id, now);
-            ended.push(contract_id);
-            warn!(
-                "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
-                 still needed. Details: {reason}",
-                QUOTE_RETRY_DELAY.as_secs(),
-            );
-        }
+    let ended = connection_state
+        .quote_streams
+        .extract_if(|_, task| task.is_finished())
+        .collect::<Vec<_>>();
+    for (contract_id, task) in ended {
+        let reason = task.await?;
+        connection_state
+            .quote_stream_failures
+            .insert(contract_id, now);
+        warn!(
+            "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
+             still needed. Details: {reason}",
+            QUOTE_RETRY_DELAY.as_secs(),
+        );
     }
 
     // Forget failures old enough to retry.
@@ -601,27 +588,23 @@ async fn reconcile_quote_streams(
         .quote_stream_failures
         .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
 
-    // Under one lock, forget the quotes of the streams that ended, decide which streams to start
-    // and stop, and update the quotes to match. Each new stream gets an empty quote for it to fill
-    // in.
-    let (to_start, to_stop) = {
+    // Under one lock, decide which streams to start and stop, stop the ones no longer needed, and
+    // update the quotes to match. Each new stream gets an empty quote for it to fill in.
+    let to_start = {
         let mut shared_state = connection_state.shared.write().await;
         let broker_state = &mut shared_state.broker;
-        for contract_id in ended {
-            broker_state.quotes.remove(&contract_id);
-        }
         let (to_start, to_stop) = plan_quote_streams(
             &quote_contracts(broker_state.positions.as_ref()),
-            &connection_state
-                .quote_stream_handles
-                .keys()
-                .copied()
-                .collect(),
+            &connection_state.quote_streams.keys().copied().collect(),
             &connection_state.quote_stream_failures,
         );
-        for contract_id in &to_stop {
-            broker_state.quotes.remove(contract_id);
+        for contract_id in to_stop {
+            connection_state.quote_streams.remove(&contract_id);
+            debug!("Stopped the quote stream for contract {contract_id}.");
         }
+        broker_state
+            .quotes
+            .retain(|contract_id, _| connection_state.quote_streams.contains_key(contract_id));
         for contract in &to_start {
             broker_state.quotes.insert(
                 contract.contract_id,
@@ -632,31 +615,22 @@ async fn reconcile_quote_streams(
                 },
             );
         }
-        (to_start, to_stop)
+        to_start
     };
-
-    // Stop the streams no longer needed.
-    for contract_id in to_stop {
-        if let Some(handle) = connection_state.quote_stream_handles.remove(&contract_id) {
-            handle.abort();
-        }
-        debug!("Stopped the quote stream for contract {contract_id}.");
-    }
 
     // Start the streams newly needed.
     for contract in to_start {
         let contract_id = contract.contract_id;
         let (client, shared_state) = (client.clone(), connection_state.shared.clone());
-        let handle = connection_state.quote_streams.spawn(async move {
-            let reason = match stream_quotes(&client, &contract, &shared_state).await {
-                Ok(()) => "The stream ended.".to_string(),
-                Err(error) => error.to_string(),
-            };
-            (contract_id, reason)
-        });
-        connection_state
-            .quote_stream_handles
-            .insert(contract_id, handle);
+        connection_state.quote_streams.insert(
+            contract_id,
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                match stream_quotes(&client, &contract, &shared_state).await {
+                    Ok(()) => "The stream ended.".to_string(),
+                    Err(error) => error.to_string(),
+                }
+            })),
+        );
     }
 
     Ok(())
