@@ -70,13 +70,37 @@ impl Default for Args {
     }
 }
 
-// This runtime state keeps durable and connection-local data behind one lock.
-pub struct RuntimeState {
-    // The state serialized to disk and retained across connections
-    pub persistent: state::State,
+// This is everything the bot keeps in memory for one connection to Interactive Brokers. Dropping
+// it, as when the connection ends, cancels its background tasks.
+struct RuntimeState {
+    // The data also used by the streams, the background tasks, and the status page
+    shared: Arc<RwLock<SharedState>>,
 
-    // The state rebuilt from Interactive Brokers for each connection
-    pub volatile: VolatileState,
+    // The background task running the daily screen, if there is one
+    daily_screen: JoinSet<()>,
+
+    // The background tasks streaming quotes, each of which ends with its contract ID and why it
+    // ended
+    quote_streams: JoinSet<(i32, String)>,
+
+    // How to cancel each contract's quote stream, keyed by contract ID
+    quote_stream_handles: HashMap<i32, AbortHandle>,
+
+    // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
+    // was recent enough to delay subscribing again
+    quote_stream_failures: BTreeMap<i32, Timestamp>,
+}
+
+// This data is shared behind one lock, so our record of the orders and what Interactive Brokers
+// reports about them change together. Background tasks refer to it, so if it owned any, it would
+// never be dropped. Deriving `Clone` rules that out, since a `JoinSet` can't be cloned.
+#[derive(Clone)]
+pub struct SharedState {
+    // Our own record, loaded from disk for each connection and saved whenever it changes
+    pub persistent: state::PersistentState,
+
+    // What Interactive Brokers has reported on this connection
+    pub broker: BrokerState,
 
     // This says whether orders and cancellations are only logged and state changes stay in memory.
     // It's a setting fixed for the whole run rather than state; it lives here so every function
@@ -84,25 +108,12 @@ pub struct RuntimeState {
     pub dry_run: bool,
 }
 
-// These are the background tasks the control steps started and haven't collected yet. Dropping
-// them, as when the connection ends, cancels them.
-#[derive(Default)]
-struct ControlTasks {
-    // The daily screen, if there is one
-    daily_screen: JoinSet<()>,
-
-    // The quote streams, each of which ends with its contract ID and why it ended
-    quote_streams: JoinSet<(i32, String)>,
-
-    // How to cancel each contract's quote stream, keyed by contract ID
-    quote_stream_handles: HashMap<i32, AbortHandle>,
-}
-
-// This connection-local state tracks values that do not need to survive a restart. Its maps are
+// This state is rebuilt from what Interactive Brokers reports on each connection. Its maps are
 // ordered by ID, which the status log and status page rely on to list entries in a stable order.
-pub struct VolatileState {
+#[derive(Clone)]
+pub struct BrokerState {
     // Details for open orders, keyed by their connection-specific order identifier
-    pub open_orders: BTreeMap<i32, VolatileOrder>,
+    pub open_orders: BTreeMap<i32, BrokerOrder>,
 
     // Current positions keyed by contract ID, or `None` until the initial snapshot completes;
     // afterward, contracts absent from the map, or with a quantity of zero after a position
@@ -117,14 +128,11 @@ pub struct VolatileState {
 
     // The contracts whose quotes are streamed, keyed by contract ID
     pub quotes: BTreeMap<i32, QuotedContract>,
-
-    // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
-    // was recent enough to delay subscribing again
-    pub quote_stream_failures: BTreeMap<i32, Timestamp>,
 }
 
-// These connection-local details describe one open Stockholm order.
-pub struct VolatileOrder {
+// These details, reported by Interactive Brokers, describe one open Stockholm order.
+#[derive(Clone)]
+pub struct BrokerOrder {
     // The stable Stockholm-generated reference attached to the order
     pub order_ref: String,
 
@@ -162,6 +170,7 @@ impl Display for Side {
 }
 
 // This holding is the account's position in one contract.
+#[derive(Clone)]
 pub struct Holding {
     // The contract held
     pub contract: Contract,
@@ -171,6 +180,7 @@ pub struct Holding {
 }
 
 // This contract's quotes are streamed, and its market data is kept up to date.
+#[derive(Clone)]
 pub struct QuotedContract {
     // The contract quoted
     pub contract: Contract,
@@ -183,7 +193,7 @@ pub struct QuotedContract {
 }
 
 // Save the persistent state, except in a dry run, which must not disturb a live instance's file.
-fn save_state(state: &RuntimeState) -> io::Result<()> {
+fn save_state(state: &SharedState) -> io::Result<()> {
     if state.dry_run {
         Ok(())
     } else {
@@ -191,15 +201,14 @@ fn save_state(state: &RuntimeState) -> io::Result<()> {
     }
 }
 
-// Construct empty connection-local state before broker snapshots arrive.
-pub fn initial_volatile_state() -> VolatileState {
-    VolatileState {
+// Construct empty broker state before any reports arrive.
+pub fn initial_broker_state() -> BrokerState {
+    BrokerState {
         open_orders: BTreeMap::new(),
         positions: None,
         equity_with_loan_value: None,
         init_margin_req: None,
         quotes: BTreeMap::new(),
-        quote_stream_failures: BTreeMap::new(),
     }
 }
 
@@ -210,7 +219,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     let openai = assessment::client()?;
 
     // Serve the status page for the life of the process, independently of broker connections.
-    let (state, state_receiver) = watch::channel(Weak::new());
+    let (shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
     let (connection_history, connection_history_receiver) =
         watch::channel(web::ConnectionHistory::default());
     let (daily_screen, daily_screen_receiver) = watch::channel(DailyScreen::default());
@@ -218,7 +227,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         args.web_address.clone(),
         ZonedDateTime::now(),
         args.dry_run,
-        state_receiver,
+        shared_state_receiver,
         connection_history_receiver,
         daily_screen_receiver,
     ));
@@ -234,7 +243,9 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
         client_id,
         &args.connection,
         connection_history,
-        async |client| run_with_connection(client, &openai, args, &state, &daily_screen).await,
+        async |client| {
+            run_with_connection(client, &openai, args, &shared_state_sender, &daily_screen).await
+        },
     )
     .await
 }
@@ -244,29 +255,38 @@ async fn run_with_connection(
     client: &Arc<Client>,
     openai: &OpenAIClient<OpenAIConfig>,
     args: &Args,
-    state: &watch::Sender<Weak<RwLock<RuntimeState>>>,
+    shared_state_sender: &watch::Sender<Weak<RwLock<SharedState>>>,
     daily_screen: &watch::Sender<DailyScreen>,
 ) -> Result<(), Box<dyn Error>> {
     // Stop before trading on a gateway that ibapi would refuse to send our orders to.
     require_early_session_support(client.server_version())?;
 
-    // Load persisted state and pair it with empty state for this connection's broker details. The
+    // Load our own record and pair it with empty state for what the broker will report. The
     // status page can read it until it's dropped when this connection ends.
-    let runtime_state = Arc::new(RwLock::new(RuntimeState {
+    let shared_state = Arc::new(RwLock::new(SharedState {
         persistent: state::load().unwrap_or_else(|error| {
             warn!(
                 "Unable to load state from disk. Proceeding with initial state. Details: {error}",
             );
             state::initial()
         }),
-        volatile: initial_volatile_state(),
+        broker: initial_broker_state(),
         dry_run: args.dry_run,
     }));
-    state.send_replace(Arc::downgrade(&runtime_state));
+    shared_state_sender.send_replace(Arc::downgrade(&shared_state));
+
+    // Start without any background tasks, which the control steps add.
+    let mut runtime_state = RuntimeState {
+        shared: shared_state.clone(),
+        daily_screen: JoinSet::new(),
+        quote_streams: JoinSet::new(),
+        quote_stream_handles: HashMap::new(),
+        quote_stream_failures: BTreeMap::new(),
+    };
 
     // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
-    fetch_orders(client, &runtime_state).await?;
+    fetch_orders(client, &shared_state).await?;
 
     // Keep every operating loop alive until any one of them requires a reconnect. The daily screen
     // uses the screen command's defaults.
@@ -274,15 +294,13 @@ async fn run_with_connection(
     tokio::try_join!(
         // Run control steps until one fails.
         async {
-            let mut tasks = ControlTasks::default();
             loop {
                 if let Err(error) = run_control_step(
                     client,
                     openai,
                     &screen_args,
                     daily_screen,
-                    &runtime_state,
-                    &mut tasks,
+                    &mut runtime_state,
                 )
                 .await
                 {
@@ -291,9 +309,9 @@ async fn run_with_connection(
                 tokio::time::sleep(RUN_DELAY).await;
             }
         },
-        stream_account_summary(client, &runtime_state),
-        stream_order_updates(order_updates, &runtime_state),
-        stream_positions(client, &runtime_state),
+        stream_account_summary(client, &shared_state),
+        stream_order_updates(order_updates, &shared_state),
+        stream_positions(client, &shared_state),
     )?;
 
     Ok(())
@@ -369,44 +387,43 @@ async fn run_control_step(
     openai: &OpenAIClient<OpenAIConfig>,
     screen_args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
-    runtime_state: &Arc<RwLock<RuntimeState>>,
-    tasks: &mut ControlTasks,
+    runtime_state: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
     {
-        let state = runtime_state.read().await;
-        let state = &state.volatile;
+        let state = runtime_state.shared.read().await;
+        let broker = &state.broker;
         info!(
             "Equity: {}; initial margin requirement: {}; open orders: {}",
-            state
+            broker
                 .equity_with_loan_value
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
-            state
+            broker
                 .init_margin_req
                 .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
-            format_open_orders(&state.open_orders),
+            format_open_orders(&broker.open_orders),
         );
     }
 
     // Keep a quote stream for every contract held.
-    reconcile_quote_streams(client, runtime_state, tasks).await?;
+    reconcile_quote_streams(client, runtime_state).await?;
 
     // Collect the daily screen if it has finished. It records its own result for the status page,
     // so only a panic needs handling, and it fails the step.
-    while let Some(result) = tasks.daily_screen.try_join_next() {
+    while let Some(result) = runtime_state.daily_screen.try_join_next() {
         result?;
     }
 
     // Start the daily screen in the background if it's due and one isn't already in progress, so a
     // slow screen never holds up a step.
-    if tasks.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
+    if runtime_state.daily_screen.is_empty() && daily_screen.borrow().due(Timestamp::now()) {
         let (client, openai, screen_args, daily_screen) = (
             client.clone(),
             openai.clone(),
             screen_args.clone(),
             daily_screen.clone(),
         );
-        tasks.daily_screen.spawn(async move {
+        runtime_state.daily_screen.spawn(async move {
             daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
         });
     }
@@ -417,7 +434,7 @@ async fn run_control_step(
 // Stream account summary updates across all accessible accounts.
 async fn stream_account_summary(
     client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Mark the start of the request before collecting its results.
     debug!("Requesting account summary…");
@@ -435,7 +452,7 @@ async fn stream_account_summary(
         match update {
             AccountSummaryResult::Summary(summary) => {
                 // Retain valid account metrics for the control steps and the status page.
-                update_account_metric(runtime_state, &summary.tag, &summary.value).await?;
+                update_account_metric(shared_state, &summary.tag, &summary.value).await?;
 
                 if summary.currency.is_empty() {
                     debug!(
@@ -466,7 +483,7 @@ async fn stream_account_summary(
 // Stream order updates for the life of the connection.
 async fn stream_order_updates(
     mut updates: Subscription<OrderUpdate>,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Log the start of the stream subscribed before the initial order reconciliation.
     debug!("Streaming order updates…");
@@ -476,7 +493,7 @@ async fn stream_order_updates(
         // Stop tracking an order that IBKR rejected or reports it doesn't have.
         if let Ok(SubscriptionItem::Notice(notice)) = &item
             && let Some(order_id) = notice.request_id
-            && forget_missing_order(runtime_state, order_id, notice).await?
+            && forget_missing_order(shared_state, order_id, notice).await?
         {
             warn!("Stopped tracking order {order_id}, which IBKR doesn't have: {notice}");
         }
@@ -486,13 +503,13 @@ async fn stream_order_updates(
             continue;
         };
 
-        // Keep persistent identities and volatile details synchronized for managed orders.
+        // Keep persistent identities and broker details synchronized for managed orders.
         match &update {
             OrderUpdate::OpenOrder(data) if data.order.order_ref.starts_with(ORDER_REF_PREFIX) => {
-                update_open_order(runtime_state, data).await?;
+                update_open_order(shared_state, data).await?;
             }
             OrderUpdate::OrderStatus(status) => {
-                update_order_status(runtime_state, status).await?;
+                update_order_status(shared_state, status).await?;
             }
             OrderUpdate::OpenOrder(_)
             | OrderUpdate::OrderBound(_)
@@ -509,7 +526,7 @@ async fn stream_order_updates(
 // Stream positions in every contract for the life of the connection.
 async fn stream_positions(
     client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Subscribe to an initial snapshot followed by incremental position updates.
     let mut updates = client.positions().await?;
@@ -522,11 +539,11 @@ async fn stream_positions(
         let Some(update) = data_or_resync(item?, "position updates")? else {
             continue;
         };
-        let mut state = runtime_state.write().await;
+        let mut state = shared_state.write().await;
         match update {
             PositionUpdate::Position(position) => {
                 state
-                    .volatile
+                    .broker
                     .positions
                     .as_mut()
                     .unwrap_or(&mut snapshot)
@@ -540,7 +557,7 @@ async fn stream_positions(
             }
             PositionUpdate::End => {
                 state
-                    .volatile
+                    .broker
                     .positions
                     .get_or_insert_with(|| mem::take(&mut snapshot));
             }
@@ -554,57 +571,58 @@ async fn stream_positions(
 // that ended. A stream that ended unexpectedly starts again after a delay, if it's still needed.
 async fn reconcile_quote_streams(
     client: &Arc<Client>,
-    runtime_state: &Arc<RwLock<RuntimeState>>,
-    tasks: &mut ControlTasks,
+    runtime_state: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
-    // Collect the streams that ended, ignoring those cancelled in earlier steps. A panic fails the
-    // step.
+    // Collect the streams that ended, ignoring those cancelled in earlier steps, and record when
+    // they failed. A panic fails the step.
+    let now = Timestamp::now();
     let mut ended = Vec::new();
-    while let Some(result) = tasks.quote_streams.try_join_next_with_id() {
+    while let Some(result) = runtime_state.quote_streams.try_join_next_with_id() {
         let (task_id, (contract_id, reason)) = match result {
             Ok(ended) => ended,
             Err(error) if error.is_cancelled() => continue,
             Err(error) => return Err(error.into()),
         };
-        if tasks
+        if runtime_state
             .quote_stream_handles
             .get(&contract_id)
             .is_some_and(|handle| handle.id() == task_id)
         {
-            tasks.quote_stream_handles.remove(&contract_id);
-            ended.push((contract_id, reason));
-        }
-    }
-
-    // Under one lock, record the failures and forget their quotes, decide which streams to start
-    // and stop, forgetting failures old enough to retry, and update the quotes to match. Each new
-    // stream gets an empty quote for it to fill in.
-    let now = Timestamp::now();
-    let (to_start, to_stop) = {
-        let mut state = runtime_state.write().await;
-        let state = &mut state.volatile;
-        for (contract_id, reason) in ended {
-            state.quotes.remove(&contract_id);
-            state.quote_stream_failures.insert(contract_id, now);
+            runtime_state.quote_stream_handles.remove(&contract_id);
+            runtime_state.quote_stream_failures.insert(contract_id, now);
+            ended.push(contract_id);
             warn!(
                 "The quote stream for contract {contract_id} ended. Retrying in {} seconds if it's \
                  still needed. Details: {reason}",
                 QUOTE_RETRY_DELAY.as_secs(),
             );
         }
-        state
-            .quote_stream_failures
-            .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
+    }
+
+    // Forget failures old enough to retry.
+    runtime_state
+        .quote_stream_failures
+        .retain(|_, failed_at| now < *failed_at + QUOTE_RETRY_DELAY);
+
+    // Under one lock, forget the quotes of the streams that ended, decide which streams to start
+    // and stop, and update the quotes to match. Each new stream gets an empty quote for it to fill
+    // in.
+    let (to_start, to_stop) = {
+        let mut state = runtime_state.shared.write().await;
+        let broker = &mut state.broker;
+        for contract_id in ended {
+            broker.quotes.remove(&contract_id);
+        }
         let (to_start, to_stop) = plan_quote_streams(
-            &quote_contracts(state.positions.as_ref()),
-            &tasks.quote_stream_handles.keys().copied().collect(),
-            &state.quote_stream_failures,
+            &quote_contracts(broker.positions.as_ref()),
+            &runtime_state.quote_stream_handles.keys().copied().collect(),
+            &runtime_state.quote_stream_failures,
         );
         for contract_id in &to_stop {
-            state.quotes.remove(contract_id);
+            broker.quotes.remove(contract_id);
         }
         for contract in &to_start {
-            state.quotes.insert(
+            broker.quotes.insert(
                 contract.contract_id,
                 QuotedContract {
                     contract: contract.clone(),
@@ -618,7 +636,7 @@ async fn reconcile_quote_streams(
 
     // Stop the streams no longer needed.
     for contract_id in to_stop {
-        if let Some(handle) = tasks.quote_stream_handles.remove(&contract_id) {
+        if let Some(handle) = runtime_state.quote_stream_handles.remove(&contract_id) {
             handle.abort();
         }
         debug!("Stopped the quote stream for contract {contract_id}.");
@@ -627,15 +645,17 @@ async fn reconcile_quote_streams(
     // Start the streams newly needed.
     for contract in to_start {
         let contract_id = contract.contract_id;
-        let (client, runtime_state) = (client.clone(), runtime_state.clone());
-        let handle = tasks.quote_streams.spawn(async move {
-            let reason = match stream_quotes(&client, &contract, &runtime_state).await {
+        let (client, shared_state) = (client.clone(), runtime_state.shared.clone());
+        let handle = runtime_state.quote_streams.spawn(async move {
+            let reason = match stream_quotes(&client, &contract, &shared_state).await {
                 Ok(()) => "The stream ended.".to_string(),
                 Err(error) => error.to_string(),
             };
             (contract_id, reason)
         });
-        tasks.quote_stream_handles.insert(contract_id, handle);
+        runtime_state
+            .quote_stream_handles
+            .insert(contract_id, handle);
     }
 
     Ok(())
@@ -685,7 +705,7 @@ fn plan_quote_streams(
 async fn stream_quotes(
     client: &Client,
     contract: &Contract,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Subscribe to streaming market data, which IBKR sends whenever a price or size changes.
     let mut ticks = client.market_data(contract).subscribe().await?;
@@ -712,10 +732,10 @@ async fn stream_quotes(
                 return Err(format!("Lost quotes for {} ({gap}).", contract.symbol).into());
             }
         };
-        if let Some(quoted) = runtime_state
+        if let Some(quoted) = shared_state
             .write()
             .await
-            .volatile
+            .broker
             .quotes
             .get_mut(&contract.contract_id)
         {
@@ -743,7 +763,7 @@ fn data_or_resync<T>(item: SubscriptionItem<T>, stream: &str) -> io::Result<Opti
 }
 
 // Format open orders consistently for the control-loop status log.
-fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
+fn format_open_orders(open_orders: &BTreeMap<i32, BrokerOrder>) -> String {
     // Include the execution progress needed to understand reserved cash and quantities, in order ID
     // order so repeated status lines remain easy to compare.
     let open_orders = open_orders
@@ -768,20 +788,20 @@ fn format_open_orders(open_orders: &BTreeMap<i32, VolatileOrder>) -> String {
 #[expect(dead_code, reason = "Kept for the options strategy.")]
 async fn cancel_expired_orders(
     client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Join order representations and persist cancellation attempts under one state guard.
     let (cancellation_attempts, dry_run) = {
-        let mut state = runtime_state.write().await;
-        let volatile_orders = state
-            .volatile
+        let mut state = shared_state.write().await;
+        let broker_orders = state
+            .broker
             .open_orders
             .iter()
             .map(|(&order_id, order)| (order.order_ref.clone(), (order_id, order.side)))
             .collect::<HashMap<_, _>>();
         let mut attempts = Vec::new();
         for order in &mut state.persistent.open_orders {
-            let Some((order_id, side)) = volatile_orders.get(&order.order_ref) else {
+            let Some((order_id, side)) = broker_orders.get(&order.order_ref) else {
                 continue;
             };
             if cancellation_due(order, *side) {
@@ -817,7 +837,7 @@ async fn place_limit_order(
     side: Side,
     quantity: f64,
     limit: f64,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Build an order eligible for every trading session, with a stable Stockholm-generated
     // correlation reference.
@@ -834,7 +854,7 @@ async fn place_limit_order(
     order.include_early = true;
 
     // Log the order instead of recording and submitting it during a dry run.
-    if runtime_state.read().await.dry_run {
+    if shared_state.read().await.dry_run {
         info!(
             "Dry run: would submit limit {side} ({order_ref}): {quantity} {} @ ${limit:.2}",
             contract.symbol,
@@ -845,16 +865,16 @@ async fn place_limit_order(
     // Record both representations and persist the pending order before submitting it.
     let order_id = client.next_order_id();
     {
-        let mut state = runtime_state.write().await;
+        let mut state = shared_state.write().await;
         state.persistent.open_orders.push(state::OpenOrder {
             order_ref: order_ref.clone(),
             perm_id: None,
             created_at: Timestamp::now(),
             last_cancelled_at: None,
         });
-        state.volatile.open_orders.insert(
+        state.broker.open_orders.insert(
             order_id,
-            VolatileOrder {
+            BrokerOrder {
                 order_ref: order_ref.clone(),
                 contract: contract.clone(),
                 price: limit,
@@ -879,7 +899,7 @@ async fn place_limit_order(
 // Reconcile current open orders placed by Stockholm.
 async fn fetch_orders(
     client: &Client,
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
 ) -> Result<(), Box<dyn Error>> {
     // Mark the start of the request before collecting its results.
     debug!("Requesting Stockholm open orders…");
@@ -907,12 +927,12 @@ async fn fetch_orders(
                 if data.order.order_ref.starts_with(ORDER_REF_PREFIX) {
                     order_count += 1;
                     open_order_refs.insert(data.order.order_ref.clone());
-                    update_open_order(runtime_state, &data).await?;
+                    update_open_order(shared_state, &data).await?;
                     debug!("Stockholm open order: {data:?}");
                 }
             }
             Orders::OrderStatus(status) => {
-                update_order_status(runtime_state, &status).await?;
+                update_order_status(shared_state, &status).await?;
             }
         }
     }
@@ -930,14 +950,14 @@ async fn fetch_orders(
 
     // Prune both representations together using IB's complete open-order snapshot.
     {
-        let mut state = runtime_state.write().await;
+        let mut state = shared_state.write().await;
         let previous_len = state.persistent.open_orders.len();
         state
             .persistent
             .open_orders
             .retain(|order| open_order_refs.contains(&order.order_ref));
         state
-            .volatile
+            .broker
             .open_orders
             .retain(|_, order| open_order_refs.contains(&order.order_ref));
         if state.persistent.open_orders.len() != previous_len {
@@ -959,7 +979,7 @@ async fn fetch_orders(
 
 // Update tracked metrics from matching account-summary fields.
 async fn update_account_metric(
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
     tag: &str,
     value: &str,
 ) -> io::Result<()> {
@@ -972,12 +992,12 @@ async fn update_account_metric(
     }
 
     // Ignore unrelated fields and retain recognized metrics.
-    let mut state = runtime_state.write().await;
+    let mut state = shared_state.write().await;
     match tag {
         AccountSummaryTags::EQUITY_WITH_LOAN_VALUE => {
-            state.volatile.equity_with_loan_value = Some(value);
+            state.broker.equity_with_loan_value = Some(value);
         }
-        AccountSummaryTags::INIT_MARGIN_REQ => state.volatile.init_margin_req = Some(value),
+        AccountSummaryTags::INIT_MARGIN_REQ => state.broker.init_margin_req = Some(value),
         _ => {}
     }
 
@@ -985,10 +1005,7 @@ async fn update_account_metric(
 }
 
 // Record the latest details for an open Stockholm order.
-async fn update_open_order(
-    runtime_state: &RwLock<RuntimeState>,
-    data: &OrderData,
-) -> io::Result<()> {
+async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData) -> io::Result<()> {
     // Require a broker identity so tracked orders can be matched to the correct position.
     if data.contract.contract_id <= 0_i32 {
         return Err(io::Error::other(format!(
@@ -998,7 +1015,7 @@ async fn update_open_order(
     }
 
     // Validate connection-specific details before changing either representation.
-    let volatile_order = VolatileOrder {
+    let broker_order = BrokerOrder {
         order_ref: data.order.order_ref.clone(),
         contract: data.contract.clone(),
         price: data
@@ -1018,13 +1035,13 @@ async fn update_open_order(
         remaining_quantity: data.order.total_quantity - data.order.filled_quantity,
     };
 
-    // Refresh volatile details and persistent identifiers under one state guard.
+    // Refresh broker details and persistent identifiers under one state guard.
     let perm_id = (data.order.perm_id != 0).then_some(data.order.perm_id);
-    let mut state = runtime_state.write().await;
+    let mut state = shared_state.write().await;
     state
-        .volatile
+        .broker
         .open_orders
-        .insert(data.order.order_id, volatile_order);
+        .insert(data.order.order_id, broker_order);
     let changed = if let Some(order) = state
         .persistent
         .open_orders
@@ -1052,11 +1069,11 @@ async fn update_open_order(
 
 // Apply a status and persist any terminal removal under one state guard.
 async fn update_order_status(
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
     status: &OrderStatus,
 ) -> io::Result<()> {
     // Keep the state guard until both representations and durable state are updated.
-    let mut state = runtime_state.write().await;
+    let mut state = shared_state.write().await;
     let persistent_changed = if status.status.is_terminal() {
         remove_open_order(
             &mut state,
@@ -1064,7 +1081,7 @@ async fn update_order_status(
             (status.perm_id != 0).then_some(status.perm_id),
         )
     } else {
-        if let Some(order) = state.volatile.open_orders.get_mut(&status.order_id) {
+        if let Some(order) = state.broker.open_orders.get_mut(&status.order_id) {
             order.filled_quantity = status.filled;
             order.remaining_quantity = status.remaining;
         }
@@ -1079,14 +1096,14 @@ async fn update_order_status(
 
 // Stop tracking an order when a notice shows IBKR doesn't have it, and report whether it stopped.
 async fn forget_missing_order(
-    runtime_state: &RwLock<RuntimeState>,
+    shared_state: &RwLock<SharedState>,
     order_id: i32,
     notice: &Notice,
 ) -> io::Result<bool> {
     // Consider only orders tracked on this connection, noting whether IBKR has acknowledged them.
-    let mut state = runtime_state.write().await;
+    let mut state = shared_state.write().await;
     let Some(order_ref) = state
-        .volatile
+        .broker
         .open_orders
         .get(&order_id)
         .map(|order| order.order_ref.clone())
@@ -1118,10 +1135,10 @@ fn order_missing_at_ibkr(notice: &Notice, acknowledged: bool) -> bool {
 }
 
 // Remove an order from both representations, reporting whether persistent state changed.
-fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i64>) -> bool {
+fn remove_open_order(state: &mut SharedState, order_id: i32, perm_id: Option<i64>) -> bool {
     // Match by the connection's order ID, or by permanent ID for orders without local details.
     let order_ref = state
-        .volatile
+        .broker
         .open_orders
         .remove(&order_id)
         .map(|order| order.order_ref);
@@ -1146,7 +1163,7 @@ fn remove_open_order(state: &mut RuntimeState, order_id: i32, perm_id: Option<i6
     not(test),
     expect(dead_code, reason = "Kept for the options strategy.")
 )]
-fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) -> f64 {
+fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, BrokerOrder>) -> f64 {
     // Reserve only the unfilled notional of orders that increase the long position.
     open_orders
         .values()
@@ -1161,7 +1178,7 @@ fn calculate_open_buy_order_value(open_orders: &BTreeMap<i32, VolatileOrder>) ->
     expect(dead_code, reason = "Kept for the options strategy.")
 )]
 fn calculate_open_sell_quantity(
-    open_orders: &BTreeMap<i32, VolatileOrder>,
+    open_orders: &BTreeMap<i32, BrokerOrder>,
     contract: &Contract,
 ) -> f64 {
     // Reserve only unfilled sells for the contract whose position we track.
@@ -1226,9 +1243,9 @@ fn round_up_to_cent(price: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Holding, RuntimeState, Side, VolatileOrder, calculate_buying_power,
+        Args, BrokerOrder, Holding, SharedState, Side, calculate_buying_power,
         calculate_open_buy_order_value, calculate_open_sell_quantity, data_or_resync,
-        format_open_orders, initial_volatile_state, order_missing_at_ibkr, plan_quote_streams,
+        format_open_orders, initial_broker_state, order_missing_at_ibkr, plan_quote_streams,
         quote_contracts, remove_open_order, require_early_session_support, resolve_contract_id,
         round_down_to_cent, round_up_to_cent, update_account_metric,
     };
@@ -1361,9 +1378,9 @@ mod tests {
         // Track one order with connection details and one known only by its permanent ID.
         let mut aapl = Contract::stock("AAPL").build();
         aapl.contract_id = 101_i32;
-        let mut state = RuntimeState {
+        let mut state = SharedState {
             persistent: state::initial(),
-            volatile: initial_volatile_state(),
+            broker: initial_broker_state(),
             dry_run: false,
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
@@ -1374,9 +1391,9 @@ mod tests {
                 last_cancelled_at: None,
             });
         }
-        state.volatile.open_orders.insert(
+        state.broker.open_orders.insert(
             1_i32,
-            VolatileOrder {
+            BrokerOrder {
                 order_ref: "stockholm:local".to_string(),
                 contract: aapl,
                 price: 10.0,
@@ -1389,7 +1406,7 @@ mod tests {
         // Remove each order through the identifier available for it, and nothing for unknown IDs.
         assert!(!remove_open_order(&mut state, 2_i32, None));
         assert!(remove_open_order(&mut state, 1_i32, None));
-        assert!(state.volatile.open_orders.is_empty());
+        assert!(state.broker.open_orders.is_empty());
         assert!(remove_open_order(&mut state, 3_i32, Some(7_i64)));
         assert!(state.persistent.open_orders.is_empty());
     }
@@ -1439,7 +1456,7 @@ mod tests {
         let open_orders = BTreeMap::from([
             (
                 1_i32,
-                VolatileOrder {
+                BrokerOrder {
                     order_ref: "stockholm:buy".to_string(),
                     contract: aapl.clone(),
                     price: 10.0,
@@ -1450,7 +1467,7 @@ mod tests {
             ),
             (
                 2_i32,
-                VolatileOrder {
+                BrokerOrder {
                     order_ref: "stockholm:sell".to_string(),
                     contract: aapl_on_arca,
                     price: 20.0,
@@ -1540,10 +1557,10 @@ mod tests {
 
     #[tokio::test]
     async fn retain_only_valid_account_metrics() {
-        // Confirm only finite numeric tracked summaries update volatile state.
-        let state = RwLock::new(RuntimeState {
+        // Confirm only finite numeric tracked summaries update the broker state.
+        let state = RwLock::new(SharedState {
             persistent: state::initial(),
-            volatile: initial_volatile_state(),
+            broker: initial_broker_state(),
             dry_run: false,
         });
         update_account_metric(&state, AccountSummaryTags::EQUITY_WITH_LOAN_VALUE, "1234.5")
@@ -1560,8 +1577,8 @@ mod tests {
             .unwrap();
 
         let state = state.read().await;
-        assert_eq!(state.volatile.equity_with_loan_value, Some(1234.5_f64));
-        assert_eq!(state.volatile.init_margin_req, Some(234.5_f64));
+        assert_eq!(state.broker.equity_with_loan_value, Some(1234.5_f64));
+        assert_eq!(state.broker.init_margin_req, Some(234.5_f64));
     }
 
     #[test]
@@ -1572,7 +1589,7 @@ mod tests {
         {
             open_orders.insert(
                 order_id,
-                VolatileOrder {
+                BrokerOrder {
                     order_ref: format!("stockholm:{order_id}"),
                     contract: Contract::stock("AAPL").build(),
                     price,

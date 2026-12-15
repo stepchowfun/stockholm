@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 use std::fs::File;
 
 // This open order is managed by Stockholm.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenOrder {
     // The stable Stockholm-generated reference attached to the order
@@ -31,9 +31,9 @@ pub struct OpenOrder {
 }
 
 // This program state is persisted by the run subcommand.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct State {
+pub struct PersistentState {
     // The open orders currently managed by Stockholm
     pub open_orders: Vec<OpenOrder>,
 }
@@ -50,14 +50,14 @@ fn path() -> Option<PathBuf> {
 }
 
 // Return the state in which the program starts if no state was loaded from disk.
-pub fn initial() -> State {
-    State {
+pub fn initial() -> PersistentState {
+    PersistentState {
         open_orders: Vec::new(),
     }
 }
 
 // Load the program state from disk.
-pub fn load() -> io::Result<State> {
+pub fn load() -> io::Result<PersistentState> {
     // Read and deserialize the state when a platform data directory is available.
     if let Some(path) = path() {
         let yaml = read_to_string(path)?;
@@ -68,7 +68,7 @@ pub fn load() -> io::Result<State> {
 }
 
 // Save the program state to disk atomically.
-pub fn save(state: &State) -> io::Result<()> {
+pub fn save(state: &PersistentState) -> io::Result<()> {
     // Serialize and persist the state when a platform data directory is available.
     if let Some(path) = path() {
         // The `unwrap` is safe because serialization should never fail.
@@ -121,13 +121,13 @@ pub fn save(state: &State) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenOrder, State};
+    use super::{OpenOrder, PersistentState};
     use jiff::Timestamp;
 
     #[test]
     fn load_orders_without_cancellation_timestamps() {
         // Preserve compatibility with state files written before cancellation retries existed.
-        let state: State = yaml_serde::from_str(
+        let state: PersistentState = yaml_serde::from_str(
             "open_orders:\n- order_ref: stockholm:test\n  perm_id: null\n  created_at: 0\n",
         )
         .unwrap();
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn persist_timestamps_as_unix_seconds() {
         // Write both timestamps as whole seconds since the Unix epoch, as earlier versions did.
-        let state = State {
+        let state = PersistentState {
             open_orders: vec![OpenOrder {
                 order_ref: "stockholm:test".to_string(),
                 perm_id: Some(42_i64),
@@ -152,7 +152,7 @@ mod tests {
         assert!(yaml.contains("last_cancelled_at: 1800000060\n"));
 
         // Read the same timestamps back.
-        let loaded: State = yaml_serde::from_str(&yaml).unwrap();
+        let loaded: PersistentState = yaml_serde::from_str(&yaml).unwrap();
         assert_eq!(
             loaded.open_orders[0].created_at,
             state.open_orders[0].created_at,

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-15
+
+### Changed
+
+- Reorganize what the bot keeps in memory for each connection. One type owns everything, including the background tasks, and holds the data shared with them and the status page: the record saved to disk and what Interactive Brokers reports. The compiler now rejects storing a set of background tasks in the shared data, which would keep it alive after its connection ends. Behavior, the state file, and the command-line interface are unchanged.
+
 ## [0.3.3] - 2026-12-15
 
 ### Fixed
