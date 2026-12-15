@@ -677,9 +677,9 @@ mod tests {
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         options::tests::quoted_put,
+        persistent_state,
         run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
         screen::{Mover, SkippedMover},
-        state,
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
@@ -709,16 +709,19 @@ mod tests {
         contract.contract_id = 102_i32;
         let order_ref = "stockholm:\"x\"&'y'".to_string();
         let mut state = SharedState {
-            persistent: state::initial(),
+            persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         };
-        state.persistent.open_orders.push(state::OpenOrder {
-            order_ref: order_ref.clone(),
-            perm_id: Some(42_i64),
-            created_at: "2026-12-12T15:20:00Z".parse().unwrap(),
-            last_cancelled_at: None,
-        });
+        state
+            .persistent
+            .open_orders
+            .push(persistent_state::OpenOrder {
+                order_ref: order_ref.clone(),
+                perm_id: Some(42_i64),
+                created_at: "2026-12-12T15:20:00Z".parse().unwrap(),
+                last_cancelled_at: None,
+            });
         let broker = &mut state.broker;
         broker.equity_with_loan_value = Some(1_234.5_f64);
         broker.init_margin_req = Some(67.891_f64);

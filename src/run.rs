@@ -1,7 +1,7 @@
 use crate::{
     SMART_EXCHANGE, assessment, connection,
     daily_screen::{self, DailyScreen},
-    screen, state, web,
+    persistent_state, screen, web,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
@@ -97,7 +97,7 @@ struct ConnectionState {
 #[derive(Clone)]
 pub struct SharedState {
     // Our own record, loaded from disk for each connection and saved whenever it changes
-    pub persistent: state::PersistentState,
+    pub persistent: persistent_state::PersistentState,
 
     // What Interactive Brokers has reported on this connection
     pub broker: BrokerState,
@@ -197,7 +197,7 @@ fn save_state(state: &SharedState) -> io::Result<()> {
     if state.dry_run {
         Ok(())
     } else {
-        state::save(&state.persistent)
+        persistent_state::save(&state.persistent)
     }
 }
 
@@ -264,11 +264,11 @@ async fn run_with_connection(
     // Load our own record and pair it with empty state for what the broker will report. The
     // status page can read it until it's dropped when this connection ends.
     let shared_state = Arc::new(RwLock::new(SharedState {
-        persistent: state::load().unwrap_or_else(|error| {
+        persistent: persistent_state::load().unwrap_or_else(|error| {
             warn!(
                 "Unable to load state from disk. Proceeding with initial state. Details: {error}",
             );
-            state::initial()
+            persistent_state::initial()
         }),
         broker: initial_broker_state(),
         dry_run: args.dry_run,
@@ -872,12 +872,15 @@ async fn place_limit_order(
     let order_id = client.next_order_id();
     {
         let mut state = shared_state.write().await;
-        state.persistent.open_orders.push(state::OpenOrder {
-            order_ref: order_ref.clone(),
-            perm_id: None,
-            created_at: Timestamp::now(),
-            last_cancelled_at: None,
-        });
+        state
+            .persistent
+            .open_orders
+            .push(persistent_state::OpenOrder {
+                order_ref: order_ref.clone(),
+                perm_id: None,
+                created_at: Timestamp::now(),
+                last_cancelled_at: None,
+            });
         state.broker.open_orders.insert(
             order_id,
             BrokerOrder {
@@ -1058,12 +1061,15 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
         order.perm_id = perm_id;
         changed
     } else {
-        state.persistent.open_orders.push(state::OpenOrder {
-            order_ref: data.order.order_ref.clone(),
-            perm_id,
-            created_at: Timestamp::now(),
-            last_cancelled_at: None,
-        });
+        state
+            .persistent
+            .open_orders
+            .push(persistent_state::OpenOrder {
+                order_ref: data.order.order_ref.clone(),
+                perm_id,
+                created_at: Timestamp::now(),
+                last_cancelled_at: None,
+            });
         true
     };
     if changed {
@@ -1198,7 +1204,7 @@ fn calculate_open_sell_quantity(
 }
 
 // Determine whether an open order has expired and is eligible for another cancellation attempt.
-fn cancellation_due(order: &state::OpenOrder, side: Side) -> bool {
+fn cancellation_due(order: &persistent_state::OpenOrder, side: Side) -> bool {
     // Apply the side-specific lifetime.
     let time_to_live = match side {
         Side::Buy => BUY_ORDER_TTL,
@@ -1255,7 +1261,7 @@ mod tests {
         quote_contracts, remove_open_order, require_early_session_support, resolve_contract_id,
         round_down_to_cent, round_up_to_cent, update_account_metric,
     };
-    use crate::state;
+    use crate::persistent_state;
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
@@ -1385,17 +1391,20 @@ mod tests {
         let mut aapl = Contract::stock("AAPL").build();
         aapl.contract_id = 101_i32;
         let mut state = SharedState {
-            persistent: state::initial(),
+            persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         };
         for (order_ref, perm_id) in [("stockholm:local", None), ("stockholm:remote", Some(7_i64))] {
-            state.persistent.open_orders.push(state::OpenOrder {
-                order_ref: order_ref.to_string(),
-                perm_id,
-                created_at: Timestamp::UNIX_EPOCH,
-                last_cancelled_at: None,
-            });
+            state
+                .persistent
+                .open_orders
+                .push(persistent_state::OpenOrder {
+                    order_ref: order_ref.to_string(),
+                    perm_id,
+                    created_at: Timestamp::UNIX_EPOCH,
+                    last_cancelled_at: None,
+                });
         }
         state.broker.open_orders.insert(
             1_i32,
@@ -1565,7 +1574,7 @@ mod tests {
     async fn retain_only_valid_account_metrics() {
         // Confirm only finite numeric tracked summaries update the broker state.
         let state = RwLock::new(SharedState {
-            persistent: state::initial(),
+            persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         });
