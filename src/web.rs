@@ -555,7 +555,7 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
             "Spread",
             "Verdict",
             "Confidence",
-            "Closing price target",
+            "Two-day price target",
         ],
         movers
             .iter()
@@ -575,7 +575,7 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
                     format!("{:.1}%", assessed.mover.option.spread_percent()),
                     assessed.assessment.verdict.to_string(),
                     assessed.assessment.confidence.to_string(),
-                    format!("{:.2}", assessed.assessment.closing_price_target),
+                    format!("{:.2}", assessed.assessment.price_target),
                 ]
             })
             .collect(),
@@ -793,7 +793,7 @@ mod tests {
                 verdict: Verdict::Overreacted,
                 confidence: Confidence::Medium,
                 explanation: "Earnings <beat>.\n\nGuidance was \"in line\".".to_string(),
-                closing_price_target: 105.5_f64,
+                price_target: 105.5_f64,
                 sources: vec![
                     "https://a.example/?q=1&r=2".to_string(),
                     "javascript:alert(1)".to_string(),

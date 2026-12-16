@@ -48,9 +48,9 @@ const SCHEMA: &str = r#"{
       "type": "string",
       "description": "A comprehensive explanation of the judgment"
     },
-    "closing_price_target": {
+    "price_target": {
       "type": "number",
-      "description": "The price in dollars at which the stock is expected to close"
+      "description": "The expected price in dollars at the close two trading days after today"
     },
     "verdict": {
       "type": "string",
@@ -63,14 +63,14 @@ const SCHEMA: &str = r#"{
       "description": "How confident the verdict is"
     }
   },
-  "required": ["sources", "explanation", "closing_price_target", "verdict", "confidence"],
+  "required": ["sources", "explanation", "price_target", "verdict", "confidence"],
   "additionalProperties": false
 }"#;
 
 // These instructions give the model its role. The input gives it the task.
 const INSTRUCTIONS: &str = "\
 You are a research analyst for a trader who places directional options bets on US stocks that \
-moved sharply since the previous close.";
+moved sharply since the previous close, holding each position for up to two trading days.";
 
 // These arguments configure the model that assesses the movers. They're flattened into the screen
 // arguments, so they don't get an argument group of their own, which would clash with that
@@ -136,10 +136,10 @@ pub struct Assessment {
     // Why the model reached its verdict
     pub explanation: String,
 
-    // The price in dollars at which the model expects the stock to close at the end of the regular
-    // session. Asking for it makes the model commit to how far the move will go, even though
-    // nothing uses it yet.
-    pub closing_price_target: f64,
+    // The price in dollars at which the model expects the stock to close two trading days after the
+    // assessment, when the holding period ends. Asking for it makes the model commit to how far the
+    // move will go, even though nothing uses it yet.
+    pub price_target: f64,
 
     // The URLs of the sources the model relied on
     pub sources: Vec<String>,
@@ -273,20 +273,22 @@ Change since the previous close: {change}
 Use web search to find the news or events that drove the move, such as earnings, guidance, company \
 announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
 market overreacted: whether the move is larger than the news justifies, so that a partial reversal \
-is more likely than a continuation. Weigh the size of the move against the substance of the news, \
-how much of the news was already expected, the stock's usual volatility, and how its peers moved.
+over the next two trading days is more likely than a continuation. Judge that whole period, not \
+just the rest of today's session. Weigh the size of the move against the substance of the news, \
+how much of the news was already expected, the stock's usual volatility, how its peers moved, and \
+any events scheduled in the next two trading days that could move the stock.
 
 If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
-news is likely to last.
+news is likely to last through the next two trading days.
 
 Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
-Eastern), today if the session hasn't ended yet, or otherwise on the next trading day.
+Eastern) two trading days after today.
 
-Give the URLs of the sources you relied on, an explanation, your closing price target, your \
-verdict, and how confident you are in it (low, medium, or high). In the explanation, work through \
-the evidence before you reach a conclusion. Make it comprehensive: cover the catalyst you found, \
-how the move compares with the news, the stock's usual volatility, and its peers, and what your \
-closing price target is based on, naming the specific facts you relied on.",
+Give the URLs of the sources you relied on, an explanation, your price target, your verdict, and \
+how confident you are in it (low, medium, or high). In the explanation, work through the evidence \
+before you reach a conclusion. Make it comprehensive: cover the catalyst you found, how the move \
+compares with the news, the stock's usual volatility, and its peers, and what your price target is \
+based on, naming the specific facts you relied on.",
     )
 }
 
@@ -388,21 +390,21 @@ mod tests {
         assert_eq!(
             parse_assessment(concat!(
                 r#"{"verdict":"overreacted","confidence":"high","explanation":"Why.","#,
-                r#""closing_price_target":101.5,"sources":["https://a.example"]}"#,
+                r#""price_target":101.5,"sources":["https://a.example"]}"#,
             ))
             .unwrap(),
             Assessment {
                 verdict: Verdict::Overreacted,
                 confidence: Confidence::High,
                 explanation: "Why.".to_owned(),
-                closing_price_target: 101.5_f64,
+                price_target: 101.5_f64,
                 sources: vec!["https://a.example".to_owned()],
             },
         );
         assert_eq!(
             parse_assessment(concat!(
                 r#"{"verdict":"did_not_overreact","confidence":"low","explanation":"","#,
-                r#""closing_price_target":20,"sources":[]}"#,
+                r#""price_target":20,"sources":[]}"#,
             ))
             .unwrap()
             .verdict,
@@ -418,7 +420,7 @@ mod tests {
             format!(
                 concat!(
                     r#"{{"verdict":{},"confidence":{},"explanation":"","#,
-                    r#""closing_price_target":{},"sources":[]}}"#,
+                    r#""price_target":{},"sources":[]}}"#,
                 ),
                 verdict,
                 confidence,
@@ -449,7 +451,7 @@ mod tests {
                 let answer = format!(
                     concat!(
                         r#"{{"verdict":{},"confidence":{},"explanation":"","#,
-                        r#""closing_price_target":1,"sources":[]}}"#,
+                        r#""price_target":1,"sources":[]}}"#,
                     ),
                     verdict,
                     confidence,
@@ -462,7 +464,7 @@ mod tests {
             serde_json::json!([
                 "sources",
                 "explanation",
-                "closing_price_target",
+                "price_target",
                 "verdict",
                 "confidence",
             ]),
@@ -479,7 +481,7 @@ mod tests {
         assert!(fields.eq([
             "sources",
             "explanation",
-            "closing_price_target",
+            "price_target",
             "verdict",
             "confidence",
         ]));
