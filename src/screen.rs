@@ -491,7 +491,7 @@ fn format_skipped(skipped: &[SkippedMover]) -> String {
     lines.join("\n") + "\n"
 }
 
-// Format each mover's assessment, or why it failed, with its confidence, closing price target, and
+// Format each mover's assessment, or why it failed, with its confidence, two-day price target, and
 // the sources the model relied on. Every line of an explanation is indented under its stock, in
 // case the model wrote more than one.
 fn format_assessments<'a, E: Display>(
@@ -503,10 +503,10 @@ fn format_assessments<'a, E: Display>(
         match assessment {
             Ok(assessment) => {
                 lines.push(format!(
-                    "  {symbol}: {} ({} confidence, closing price target: ${:.2})",
+                    "  {symbol}: {} ({} confidence, two-day price target: ${:.2})",
                     assessment.verdict,
                     assessment.confidence,
-                    assessment.closing_price_target,
+                    assessment.price_target,
                 ));
                 lines.extend(assessment.explanation.lines().map(|line| {
                     if line.is_empty() {
@@ -847,7 +847,7 @@ mod tests {
                         verdict: Verdict::Overreacted,
                         confidence: Confidence::High,
                         explanation: "The guidance was in line.".to_owned(),
-                        closing_price_target: 140.25_f64,
+                        price_target: 140.25_f64,
                         sources: vec!["https://a.example".to_owned()],
                     }),
                 ),
@@ -857,7 +857,7 @@ mod tests {
                         verdict: Verdict::DidNotOverreact,
                         confidence: Confidence::Low,
                         explanation: "Earnings missed badly.\n\nGuidance was cut.".to_owned(),
-                        closing_price_target: 180.0_f64,
+                        price_target: 180.0_f64,
                         sources: vec![],
                     }),
                 ),
@@ -865,11 +865,11 @@ mod tests {
             ]),
             concat!(
                 "Assessments:\n",
-                "  NVDA: overreacted (high confidence, closing price target: $140.25)\n",
+                "  NVDA: overreacted (high confidence, two-day price target: $140.25)\n",
                 "    The guidance was in line.\n",
                 "    Sources:\n",
                 "      https://a.example\n",
-                "  AAPL: did not overreact (low confidence, closing price target: $180.00)\n",
+                "  AAPL: did not overreact (low confidence, two-day price target: $180.00)\n",
                 "    Earnings missed badly.\n",
                 "\n",
                 "    Guidance was cut.\n",

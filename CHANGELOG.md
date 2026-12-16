@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-15
+
+### Changed
+
+- Assessments judge whether a move will partly reverse over the next two trading days, the longest the options strategy will hold a position, rather than only by the end of the session. They also consider events scheduled in that time. The closing price target is now a two-day price target: the price the model expects at the close two trading days later.
+
 ## [0.3.7] - 2026-12-15
 
 ### Changed
