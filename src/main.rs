@@ -45,11 +45,11 @@ struct Cli {
 
     /// Address of the running TWS or IB Gateway API.
     #[arg(long, default_value = "127.0.0.1:4001")]
-    address: String,
+    ib_address: String,
 
     /// Client ID to use for the API connection.
     #[arg(long, default_value_t = 100)]
-    client_id: i32,
+    ib_client_id: i32,
 
     #[command(subcommand)]
     command: Option<Subcommand>,
@@ -76,9 +76,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Decide what to do based on the subcommand.
     match cli.command {
-        Some(Subcommand::Run(args)) => run::run(&cli.address, cli.client_id, &args).await,
-        Some(Subcommand::Screen(args)) => screen::run(&cli.address, cli.client_id, &args).await,
-        None => run::run(&cli.address, cli.client_id, &run::Args::default()).await,
+        Some(Subcommand::Run(args)) => run::run(&cli.ib_address, cli.ib_client_id, &args).await,
+        Some(Subcommand::Screen(args)) => {
+            screen::run(&cli.ib_address, cli.ib_client_id, &args).await
+        }
+        None => run::run(&cli.ib_address, cli.ib_client_id, &run::Args::default()).await,
     }
 }
 
