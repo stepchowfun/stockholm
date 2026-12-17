@@ -23,10 +23,10 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -v, --version                Print version
-      --address <ADDRESS>      Address of the running TWS or IB Gateway API [default: 127.0.0.1:4001]
-      --client-id <CLIENT_ID>  Client ID to use for the API connection [default: 100]
-  -h, --help                   Print help
+  -v, --version                      Print version
+      --ib-address <IB_ADDRESS>      Address of the running TWS or IB Gateway API [default: 127.0.0.1:4001]
+      --ib-client-id <IB_CLIENT_ID>  Client ID to use for the API connection [default: 100]
+  -h, --help                         Print help
 ```
 
 Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions and streams quotes for every position, but doesn't place any orders yet:

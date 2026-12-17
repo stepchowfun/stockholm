@@ -50,8 +50,8 @@ impl Default for Args {
 // `history` for the status page. The client is shared so the session can hand it to background
 // tasks.
 pub async fn run(
-    address: &str,
-    client_id: i32,
+    ib_address: &str,
+    ib_client_id: i32,
     args: &Args,
     history: watch::Sender<web::ConnectionHistory>,
     mut session: impl AsyncFnMut(&Arc<Client>) -> Result<(), Box<dyn Error>>,
@@ -72,28 +72,28 @@ pub async fn run(
     loop {
         // Connect for this attempt, and run the session until the connection ends, recording when
         // the connection was made and when it ended for the status page and the gateway watchdog.
-        let error = match time::timeout(CONNECT_TIMEOUT, Client::connect(address, client_id)).await
-        {
-            Ok(Ok(client)) => {
-                disconnected_since.send_replace(None);
-                history.send_modify(|history| {
-                    history.connected_at = Some(ZonedDateTime::now());
-                });
-                let result = session(&Arc::new(client)).await;
-                disconnected_since.send_replace(Some(Instant::now()));
-                history.send_modify(|history| {
-                    history.disconnected_at = Some(ZonedDateTime::now());
-                });
-                result.err().map(|error| error.to_string())
-            }
-            Ok(Err(error)) => Some(format!(
-                "Connection to Interactive Brokers Gateway failed: {error}",
-            )),
-            Err(_) => Some(format!(
-                "Connection to Interactive Brokers Gateway timed out after {} seconds",
-                CONNECT_TIMEOUT.as_secs(),
-            )),
-        };
+        let error =
+            match time::timeout(CONNECT_TIMEOUT, Client::connect(ib_address, ib_client_id)).await {
+                Ok(Ok(client)) => {
+                    disconnected_since.send_replace(None);
+                    history.send_modify(|history| {
+                        history.connected_at = Some(ZonedDateTime::now());
+                    });
+                    let result = session(&Arc::new(client)).await;
+                    disconnected_since.send_replace(Some(Instant::now()));
+                    history.send_modify(|history| {
+                        history.disconnected_at = Some(ZonedDateTime::now());
+                    });
+                    result.err().map(|error| error.to_string())
+                }
+                Ok(Err(error)) => Some(format!(
+                    "Connection to Interactive Brokers Gateway failed: {error}",
+                )),
+                Err(_) => Some(format!(
+                    "Connection to Interactive Brokers Gateway timed out after {} seconds",
+                    CONNECT_TIMEOUT.as_secs(),
+                )),
+            };
 
         // Log the error that ended or prevented the connection, and show it on the status page.
         if let Some(reason) = error {

@@ -174,7 +174,7 @@ pub struct SkippedMover {
 
 // Connect to IB Gateway, screen the market once, and print the movers, along with an assessment
 // of each one if asked.
-pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Set up the OpenAI client first, so a missing API key fails before the screen runs.
     let openai = if args.assess {
         Some(assessment::client()?)
@@ -185,7 +185,7 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
     // Connect once, since a screen is a one-off request rather than a long-running session.
     let client = time::timeout(
         connection::CONNECT_TIMEOUT,
-        Client::connect(address, client_id),
+        Client::connect(ib_address, ib_client_id),
     )
     .await
     .map_err(|_| {

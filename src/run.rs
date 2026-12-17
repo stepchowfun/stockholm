@@ -179,7 +179,7 @@ pub struct QuotedContract {
 }
 
 // Run the trading bot, reconnecting to IB Gateway whenever the connection ends.
-pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
+pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
     // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
     // before it trades.
     let openai = assessment::client()?;
@@ -205,8 +205,8 @@ pub async fn run(address: &str, client_id: i32, args: &Args) -> Result<(), Box<d
 
     // Trade on every connection to Interactive Brokers for the life of the process.
     connection::run(
-        address,
-        client_id,
+        ib_address,
+        ib_client_id,
         &args.connection,
         connection_history,
         async |client| {
