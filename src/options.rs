@@ -3,15 +3,19 @@ use futures::future::join_all;
 use ibapi::{
     Client,
     contracts::{Contract, ExpirationDate, Expiry, OptionChain, OptionRight, SecurityType},
-    market_data::realtime::Quote,
+    market_data::{
+        TradingHours,
+        historical::{Bar, BarSize, ToDuration, WhatToShow},
+        realtime::Quote,
+    },
 };
-use jiff::{Timestamp, civil::Date};
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use log::info;
-use std::ops::RangeInclusive;
+use std::{error::Error, ops::RangeInclusive, time::SystemTime};
 use tokio::time::{self, Duration};
 
-// Options expire about a week out, between these many days from today. The range always includes a
-// Friday, when every stock with weekly options has some expiring.
+// Options expire about a week out, between these many days from the date of their quotes. The range
+// always includes a Friday, when every stock with weekly options has some expiring.
 const DAYS_TO_EXPIRATION: RangeInclusive<i32> = 4_i32..=11_i32;
 
 // A standard option covers this many shares. Options adjusted for a corporate action can differ.
@@ -30,7 +34,113 @@ const NO_CONTRACT_CODE: i32 = 200;
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-// This option has both a bid and an ask.
+// This timeout bounds the wait for past market data. IBKR answers a few requests right away but
+// makes the rest wait their turn, at 10 to 20 a minute, so a screen's last answer can take minutes
+// to arrive.
+const HISTORY_TIMEOUT: Duration = Duration::from_mins(5);
+
+// This ETF trades whenever the US stock market is open, so its schedule is the market's. Asking for
+// a few days of it always includes the last session, even after a long weekend.
+const SCHEDULE_SYMBOL: &str = "SPY";
+const SCHEDULE_DAYS: i32 = 5;
+
+// Option spreads are wide just after the market opens and just before it closes, so averages of a
+// past session's quotes leave out this much of each end.
+const SKIPPED_AFTER_OPEN: SignedDuration = SignedDuration::from_hours(1);
+const SKIPPED_BEFORE_CLOSE: SignedDuration = SignedDuration::from_mins(30);
+
+// These are the quotes that options are priced with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QuoteSource {
+    // The market is open, so use the current quotes
+    Live,
+
+    // The market is closed, so average the quotes between these times in the last session, since
+    // the closing ones aren't representative
+    Average { start: Timestamp, end: Timestamp },
+}
+
+// Choose and describe a source of quotes.
+impl QuoteSource {
+    // Choose a source based on whether the market is open.
+    pub async fn choose(client: &Client) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        // Ask for the market's recent schedule.
+        let contract = Contract::stock(SCHEDULE_SYMBOL).build();
+        let schedule = time::timeout(
+            HISTORY_TIMEOUT,
+            client
+                .historical_schedule(&contract, SCHEDULE_DAYS.days())
+                .fetch(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "IBKR didn't give the market's schedule within {} seconds.",
+                HISTORY_TIMEOUT.as_secs(),
+            )
+        })??;
+
+        // Pick a source based on the market's sessions.
+        let sessions = schedule
+            .sessions
+            .iter()
+            .map(|session| {
+                Ok((
+                    Timestamp::try_from(SystemTime::from(session.start))?,
+                    Timestamp::try_from(SystemTime::from(session.end))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, jiff::Error>>()?;
+        Self::from_sessions(&sessions, Timestamp::now())
+            .ok_or_else(|| "The market's schedule has no past sessions.".into())
+    }
+
+    // Use live quotes during a session, and otherwise the quotes from the last one that ended. Each
+    // session is given by its start and end.
+    fn from_sessions(sessions: &[(Timestamp, Timestamp)], now: Timestamp) -> Option<Self> {
+        let (start, end) = sessions
+            .iter()
+            .copied()
+            .filter(|(start, _)| *start <= now)
+            .max()?;
+        Some(if now < end {
+            Self::Live
+        } else {
+            Self::Average {
+                start: start + SKIPPED_AFTER_OPEN,
+                end: end - SKIPPED_BEFORE_CLOSE,
+            }
+        })
+    }
+
+    // Get the Eastern date of the quotes, from which the days to expiration are counted.
+    fn date(self, now: Timestamp) -> Date {
+        eastern_time(match self {
+            Self::Live => now,
+            Self::Average { start, .. } => start,
+        })
+        .date()
+    }
+
+    // Explain where the quotes come from, if they aren't live.
+    pub fn explanation(self) -> Option<String> {
+        match self {
+            Self::Live => None,
+            Self::Average { start, end } => {
+                let (start, end) = (eastern_time(start), eastern_time(end));
+                Some(format!(
+                    "The market is closed, so each option's spread is from its average bid and ask \
+                     between {} and {} Eastern on {}.",
+                    start.strftime("%-I:%M %p"),
+                    end.strftime("%-I:%M %p"),
+                    start.date(),
+                ))
+            }
+        }
+    }
+}
+
+// This option has both a bid and an ask, which are averages if they're from a past session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotedOption {
     // The option, routed through the smart router so it can be traded
@@ -94,6 +204,7 @@ pub async fn find_option(
     stock: &Contract,
     price: f64,
     right: OptionRight,
+    quote_source: QuoteSource,
 ) -> Result<QuotedOption, Failure> {
     // Choose the expirations to compare.
     let chains = within_listing_timeout(
@@ -102,9 +213,9 @@ pub async fn find_option(
             .fetch(),
     )
     .await?;
-    let today = eastern_time(Timestamp::now()).date();
+    let date = quote_source.date(Timestamp::now());
     let (chain, expirations) = standard_chain(&chains)
-        .map(|chain| (chain, expirations_in_range(&chain.expirations, today)))
+        .map(|chain| (chain, expirations_in_range(&chain.expirations, date)))
         .filter(|(_, expirations)| !expirations.is_empty())
         .ok_or_else(|| {
             Failure::Unsuitable(format!(
@@ -124,6 +235,7 @@ pub async fn find_option(
             expiration,
             right,
             &strikes,
+            quote_source,
         )
     }))
     .await;
@@ -142,14 +254,14 @@ fn standard_chain(chains: &[OptionChain]) -> Option<&OptionChain> {
         .max_by_key(|chain| chain.strikes.len())
 }
 
-// Keep the expirations about a week from today.
-fn expirations_in_range(expirations: &[Expiry], today: Date) -> Vec<ExpirationDate> {
+// Keep the expirations about a week from a date.
+fn expirations_in_range(expirations: &[Expiry], from: Date) -> Vec<ExpirationDate> {
     expirations
         .iter()
         .filter_map(Expiry::date)
         .filter(|expiration| {
             civil_date(*expiration)
-                .and_then(|date| today.until(date).ok())
+                .and_then(|date| from.until(date).ok())
                 .is_some_and(|span| DAYS_TO_EXPIRATION.contains(&span.get_days()))
         })
         .collect()
@@ -172,6 +284,7 @@ async fn quote_option(
     expiration: ExpirationDate,
     right: OptionRight,
     strikes: &[f64],
+    quote_source: QuoteSource,
 ) -> Result<QuotedOption, Failure> {
     // Look up one strike at a time, since IBKR takes several seconds to list every strike of an
     // expiration and lists one expiration at a time.
@@ -202,22 +315,81 @@ async fn quote_option(
 
     // Quote the option, keeping a record of its spread in the log.
     let name = option_name(&contract);
-    let ticks = client
-        .market_data(&contract)
-        .fetch_snapshot(SNAPSHOT_TIMEOUT)
-        .await
-        .map_err(|error| Failure::new(&format!("unable to quote the {name}"), &error))?;
-    let option = QuotedOption::new(contract, &Quote::from_ticks(&ticks))
+    let quote = match quote_source {
+        QuoteSource::Live => client
+            .market_data(&contract)
+            .fetch_snapshot(SNAPSHOT_TIMEOUT)
+            .await
+            .map(|ticks| Quote::from_ticks(&ticks)),
+        QuoteSource::Average { start, end } => {
+            fetch_average_quote(client, &contract, start, end).await
+        }
+    }
+    .map_err(|error| Failure::new(&format!("unable to quote the {name}"), &error))?;
+    let option = QuotedOption::new(contract, &quote)
         .ok_or_else(|| Failure::Unsuitable(format!("the {name} has no bid or no ask")))?;
     info!(
-        "The {} {name} is ${:.2} bid, ${:.2} ask, a {:.1}% spread.",
+        "The {} {name} {} ${:.2} bid, ${:.2} ask, a {:.1}% spread.",
         stock.symbol,
+        match quote_source {
+            QuoteSource::Live => "is",
+            QuoteSource::Average { .. } => "averaged",
+        },
         option.bid,
         option.ask,
         option.spread_percent(),
     );
 
     Ok(option)
+}
+
+// Average an option's bid and ask between two times.
+async fn fetch_average_quote(
+    client: &Client,
+    contract: &Contract,
+    start: Timestamp,
+    end: Timestamp,
+) -> Result<Quote, ibapi::Error> {
+    // Convert the times to the type that the request takes.
+    let convert = |time: Timestamp| {
+        SystemTime::try_from(time)
+            .map_err(|error: jiff::Error| ibapi::Error::InvalidArgument(error.to_string()))
+    };
+    let (start, end) = (convert(start)?, convert(end)?);
+
+    // Fetch the quotes, which IBKR averages over each half hour, and average those.
+    let history = time::timeout(
+        HISTORY_TIMEOUT,
+        client
+            .historical_data(contract, BarSize::Min30)
+            .what_to_show(WhatToShow::BidAsk)
+            .trading_hours(TradingHours::Regular)
+            .between(start.into(), end.into())
+            .fetch(),
+    )
+    .await
+    .map_err(|_| ibapi::Error::Timeout)??;
+
+    Ok(average_quote(&history.bars))
+}
+
+// Average the bid and the ask over bars of quotes. IBKR gives each bar's average bid as its open
+// and its average ask as its close. Leave out bars without both, and the averages if there are none
+// left.
+fn average_quote(bars: &[Bar]) -> Quote {
+    // Find the bars with both a bid and an ask.
+    let bars = bars
+        .iter()
+        .filter(|bar| bar.open > 0.0_f64 && bar.close >= bar.open)
+        .collect::<Vec<_>>();
+
+    // Average each side.
+    let mut quote = Quote::default();
+    if let Some(count) = u32::try_from(bars.len()).ok().filter(|count| *count > 0) {
+        quote.bid = Some(bars.iter().map(|bar| bar.open).sum::<f64>() / f64::from(count));
+        quote.ask = Some(bars.iter().map(|bar| bar.close).sum::<f64>() / f64::from(count));
+    }
+    quote
 }
 
 // Wait for a stock's option listings, describing what went wrong if they don't arrive.
@@ -296,15 +468,15 @@ fn tightest(quoted: Vec<Result<QuotedOption, Failure>>) -> Result<QuotedOption, 
 #[cfg(test)]
 pub mod tests {
     use super::{
-        Failure, QuotedOption, closest_strikes, expirations_in_range, option_name, standard_chain,
-        tightest,
+        Failure, QuoteSource, QuotedOption, average_quote, closest_strikes, expirations_in_range,
+        option_name, standard_chain, tightest,
     };
     use ibapi::{
         contracts::{Contract, ExpirationDate, Expiry, OptionChain, OptionRight},
-        market_data::realtime::Quote,
+        market_data::{historical::Bar, realtime::Quote},
         notices::Notice,
     };
-    use jiff::civil::date;
+    use jiff::{Timestamp, civil::date};
 
     // Build an option on a stock expiring on 2026-12-18.
     fn option(symbol: &str, strike: f64, right: OptionRight) -> Contract {
@@ -323,6 +495,103 @@ pub mod tests {
             bid,
             ask,
         }
+    }
+
+    // Parse a moment.
+    fn at(time: &str) -> Timestamp {
+        time.parse().unwrap()
+    }
+
+    // Build the market's sessions for Wednesday, 2026-11-25, and Friday, 2026-11-27, which closed
+    // early after Thanksgiving.
+    fn sessions() -> [(Timestamp, Timestamp); 2] {
+        [
+            (
+                at("2026-11-25T09:30:00-05:00"),
+                at("2026-11-25T16:00:00-05:00"),
+            ),
+            (
+                at("2026-11-27T09:30:00-05:00"),
+                at("2026-11-27T13:00:00-05:00"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn choose_live_quotes_only_during_a_session() {
+        // Confirm the open is included, the close is excluded, and the quotes otherwise come from
+        // the middle of the last session, whether it's a holiday, a weekend, or before the open.
+        let source = |now| QuoteSource::from_sessions(&sessions(), at(now));
+        let wednesday = Some(QuoteSource::Average {
+            start: at("2026-11-25T10:30:00-05:00"),
+            end: at("2026-11-25T15:30:00-05:00"),
+        });
+        let friday = Some(QuoteSource::Average {
+            start: at("2026-11-27T10:30:00-05:00"),
+            end: at("2026-11-27T12:30:00-05:00"),
+        });
+        assert_eq!(source("2026-11-25T09:29:59-05:00"), None);
+        assert_eq!(source("2026-11-25T09:30:00-05:00"), Some(QuoteSource::Live));
+        assert_eq!(source("2026-11-25T15:59:59-05:00"), Some(QuoteSource::Live));
+        assert_eq!(source("2026-11-25T16:00:00-05:00"), wednesday);
+        assert_eq!(source("2026-11-26T12:00:00-05:00"), wednesday);
+        assert_eq!(source("2026-11-27T09:29:59-05:00"), wednesday);
+        assert_eq!(source("2026-11-27T12:59:59-05:00"), Some(QuoteSource::Live));
+        assert_eq!(source("2026-11-28T12:00:00-05:00"), friday);
+        assert_eq!(
+            QuoteSource::from_sessions(&[], at("2026-11-28T12:00:00-05:00")),
+            None,
+        );
+    }
+
+    #[test]
+    fn count_days_to_expiration_from_the_quotes() {
+        // Confirm a screen after midnight uses the date of the session its quotes come from.
+        let now = at("2026-12-17T01:00:00-05:00");
+        let average = QuoteSource::Average {
+            start: at("2026-12-16T10:30:00-05:00"),
+            end: at("2026-12-16T15:30:00-05:00"),
+        };
+        assert_eq!(average.date(now), date(2026, 12, 16));
+        assert_eq!(QuoteSource::Live.date(now), date(2026, 12, 17));
+    }
+
+    #[test]
+    fn explain_averages() {
+        // Confirm only averages are explained, in Eastern time.
+        let average = QuoteSource::Average {
+            start: at("2026-12-16T15:30:00Z"),
+            end: at("2026-12-16T20:30:00Z"),
+        };
+        assert_eq!(QuoteSource::Live.explanation(), None);
+        assert_eq!(
+            average.explanation().as_deref(),
+            Some(
+                "The market is closed, so each option's spread is from its average bid and ask \
+                 between 10:30 AM and 3:30 PM Eastern on 2026-12-16.",
+            ),
+        );
+    }
+
+    #[test]
+    fn average_bars_with_a_bid_and_an_ask() {
+        // Confirm bars with no bid, with IBKR's placeholder of -1, and with a crossed market are
+        // left out, and nothing is known without any others.
+        let bar = |open, close| Bar {
+            open,
+            close,
+            ..Bar::default()
+        };
+        let unusable = [
+            bar(0.0_f64, 9.0_f64),
+            bar(-1.0_f64, -1.0_f64),
+            bar(9.0_f64, 8.0_f64),
+        ];
+        let usable = [bar(1.0_f64, 2.0_f64), bar(2.0_f64, 5.0_f64)];
+        let quote = average_quote(&[unusable.as_slice(), &usable].concat());
+        assert_eq!((quote.bid, quote.ask), (Some(1.5_f64), Some(3.5_f64)));
+        let quote = average_quote(&unusable);
+        assert_eq!((quote.bid, quote.ask), (None, None));
     }
 
     #[test]

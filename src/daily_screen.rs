@@ -1,6 +1,7 @@
 use crate::{
     assessment::{self, Assessment},
     market_hours::{DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time},
+    options::QuoteSource,
     screen::{self, Mover, SkippedMover},
     web::Failure,
 };
@@ -57,6 +58,9 @@ pub struct ScreenResult {
 
     // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
+
+    // Where the options' quotes came from
+    pub quote_source: QuoteSource,
 }
 
 // This mover was found by the screen and assessed.
@@ -172,6 +176,7 @@ async fn screen_and_assess(
             gainers,
             losers,
             skipped: screen.skipped,
+            quote_source: screen.quote_source,
         }),
         (gainers, losers) => {
             let failures = [gainers.err(), losers.err()]

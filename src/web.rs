@@ -530,8 +530,11 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     html.push_str("    </dl>\n");
 
     // List the movers the last success found and skipped, then explain each one's assessment, if
-    // there are any.
+    // there are any. Start by saying where the options' quotes came from, if they weren't live.
     if let Some(result) = &daily_screen.last_success {
+        if let Some(explanation) = result.quote_source.explanation() {
+            let _ = writeln!(html, "    <p>{}</p>", escape(&explanation));
+        }
         let _ = write!(
             html,
             "    <h3>Gainers</h3>
@@ -696,7 +699,7 @@ mod tests {
     use crate::{
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
-        options::tests::quoted_put,
+        options::{QuoteSource, tests::quoted_put},
         persistent_state,
         run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
         screen::{Mover, SkippedMover},
@@ -1322,6 +1325,7 @@ mod tests {
                     symbol: "C&D".into(),
                     reason: "a <wide> spread".to_string(),
                 }],
+                quote_source: QuoteSource::Live,
             }),
             last_error: None,
             in_progress_since: None,
@@ -1352,6 +1356,7 @@ mod tests {
             "          <td>105.50</td>",
         )));
         assert!(html.contains("<h3>Losers</h3>\n    <p>None</p>"));
+        assert!(!html.contains("The market is closed"));
 
         // Confirm the skipped stock is listed with why, escaped.
         assert!(html.contains("<td>C&amp;D</td>\n          <td>a &lt;wide&gt; spread</td>"));
@@ -1372,14 +1377,19 @@ mod tests {
 
     #[test]
     fn render_daily_screen_without_movers() {
-        // Render the page after a successful screen that found and skipped nothing.
-        let now = time("2026-12-14T11:00:00-05:00[-05:00]");
+        // Render the page after a successful screen that found and skipped nothing, run after the
+        // market closed.
+        let now = time("2026-12-14T21:00:00-05:00[-05:00]");
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
-                at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                at: time("2026-12-14T20:31:00-05:00[-05:00]"),
                 gainers: vec![],
                 losers: vec![],
                 skipped: vec![],
+                quote_source: QuoteSource::Average {
+                    start: "2026-12-14T15:30:00Z".parse().unwrap(),
+                    end: "2026-12-14T20:30:00Z".parse().unwrap(),
+                },
             }),
             last_error: None,
             in_progress_since: None,
@@ -1397,6 +1407,12 @@ mod tests {
         for heading in ["Gainers", "Losers", "Skipped", "Assessments"] {
             assert!(html.contains(&format!("<h3>{heading}</h3>\n    <p>None</p>\n")));
         }
+
+        // Confirm the page says where the options' quotes came from, with the apostrophe escaped.
+        assert!(html.contains(
+            "<p>The market is closed, so each option&#39;s spread is from its average bid and ask \
+             between 10:30 AM and 3:30 PM Eastern on 2026-12-14.</p>",
+        ));
     }
 
     #[test]
@@ -1410,6 +1426,7 @@ mod tests {
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
                 skipped: vec![],
+                quote_source: QuoteSource::Live,
             }),
             last_error: Some(Failure {
                 at: time("2026-12-15T10:35:00-05:00[-05:00]"),

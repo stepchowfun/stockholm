@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.11] - 2026-12-17
+
+### Changed
+
+- While the market is closed, the screener and the bot's screen at startup measure each option's spread from its average bid and ask during the last session, leaving out the first hour and the last half hour, rather than from its closing quote. Closing spreads are often much wider than the ones seen during the day, so stocks were skipped that wouldn't have been. Days to expiration are also counted from that session. The screener and the status page say when they do this. Nothing changes while the market is open.
+
 ## [0.3.10] - 2026-12-16
 
 ### Changed

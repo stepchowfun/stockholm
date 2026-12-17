@@ -2,7 +2,7 @@ use crate::{
     SMART_EXCHANGE,
     assessment::{self, Assessment},
     connection,
-    options::{self, Failure, QuotedOption},
+    options::{self, Failure, QuoteSource, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
 use clap::Args as ClapArgs;
@@ -138,6 +138,9 @@ pub struct Screen {
 
     // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
+
+    // Where the options' quotes came from
+    pub quote_source: QuoteSource,
 }
 
 // This mover is one stock found by the screen.
@@ -195,8 +198,8 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
         )
     })??;
 
-    // Fall back to the last recorded quotes while the market is closed. Live quotes still take
-    // precedence whenever they're available.
+    // Fall back to the last recorded quotes for stocks while the market is closed. Live quotes
+    // still take precedence whenever they're available.
     client
         .switch_market_data_type(MarketDataType::Frozen)
         .await?;
@@ -205,6 +208,9 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
     let screen = screen(&client, args)
         .await
         .map_err(|error| error as Box<dyn Error>)?;
+    if let Some(explanation) = screen.quote_source.explanation() {
+        println!("{explanation}\n");
+    }
     print!(
         "{}\n{}\n{}",
         format_movers("Biggest gainers since the previous close:", &screen.gainers),
@@ -227,17 +233,27 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
 // under the arguments, along with a snapshot of each one's market data and the option that bets
 // against its move.
 pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error + Send + Sync>> {
-    // Run both scans at once.
-    let (gainers, losers) = tokio::try_join!(
+    // Run both scans at once, and find out where to get the options' quotes.
+    let (gainers, losers, quote_source) = tokio::try_join!(
         scan(client, GAINERS_SCAN_CODE, args),
         scan(client, LOSERS_SCAN_CODE, args),
+        QuoteSource::choose(client),
     )?;
 
     // Keep the biggest movers in each direction whose options qualify. If IBKR doesn't answer for
     // one of them, the whole screen fails, rather than a lower-ranked stock taking its place.
     let count = usize::from(args.count);
-    let check =
-        |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
+    let check = |right| {
+        move |contract| {
+            check_candidate(
+                client,
+                contract,
+                right,
+                quote_source,
+                args.max_option_spread,
+            )
+        }
+    };
     let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
         select_movers(gainers, count, check(OptionRight::Put)),
         select_movers(losers, count, check(OptionRight::Call)),
@@ -247,6 +263,7 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
         gainers,
         losers,
         skipped: [skipped_gainers, skipped_losers].concat(),
+        quote_source,
     })
 }
 
@@ -372,9 +389,10 @@ async fn check_candidate(
     client: &Client,
     contract: Contract,
     right: OptionRight,
+    quote_source: QuoteSource,
     max_option_spread: f64,
 ) -> Result<Result<Mover, SkippedMover>, String> {
-    match find_mover(client, &contract, right, max_option_spread).await {
+    match find_mover(client, &contract, right, quote_source, max_option_spread).await {
         Ok(mover) => Ok(Ok(mover)),
         Err(Failure::Unsuitable(reason)) => Ok(Err(SkippedMover {
             symbol: contract.symbol,
@@ -392,6 +410,7 @@ async fn find_mover(
     client: &Client,
     contract: &Contract,
     right: OptionRight,
+    quote_source: QuoteSource,
     max_option_spread: f64,
 ) -> Result<Mover, Failure> {
     // Snapshot the stock's market data, since choosing a strike takes its price.
@@ -406,7 +425,7 @@ async fn find_mover(
         .ok_or_else(|| Failure::Unsuitable("its price is unknown".to_owned()))?;
 
     // Find the option and check its spread.
-    let option = options::find_option(client, contract, price, right).await?;
+    let option = options::find_option(client, contract, price, right, quote_source).await?;
     let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
 
     Ok(Mover {
