@@ -97,6 +97,18 @@ const STYLE: &str = "\
       }
 ";
 
+// This script is inlined into the status page to show times in the browser's time zone. Hovering
+// over a time shows it in the server's time zone, as it appears in the logs.
+const SCRIPT: &str = "\
+      for (const element of document.querySelectorAll(\"time\")) {
+        element.title = element.textContent;
+        element.textContent = new Date(element.dateTime).toLocaleString(undefined, {
+          dateStyle: \"medium\",
+          timeStyle: \"long\",
+        });
+      }
+";
+
 // This is what the status page can see of the bot's past and present connections to Interactive
 // Brokers.
 #[derive(Clone, Default)]
@@ -256,7 +268,9 @@ fn render(
       <dt>Started</dt>
       <dd>{}</dd>
 {}    </dl>
-{details}{daily_screen}  </body>
+{details}{daily_screen}    <script>
+{SCRIPT}    </script>
+  </body>
 </html>
 ",
         env!("CARGO_PKG_VERSION"),
@@ -465,7 +479,7 @@ fn format_price(price: Option<f64>) -> String {
     price.map_or_else(|| "None".to_string(), |price| format!("{price:.2}"))
 }
 
-// Format an instant in the page's time zone, with how long ago it was.
+// Format an instant in the server's time zone, with how long ago it was.
 fn format_past_timestamp(timestamp: Timestamp, now: &ZonedDateTime) -> String {
     format_past_time(&timestamp.to_zoned_datetime(now.time_zone().clone()), now)
 }
@@ -653,10 +667,15 @@ fn render_assessment(assessed: &AssessedMover) -> String {
     html
 }
 
-// Format a past time along with how long ago it was, to the second.
+// Build the HTML for a past time along with how long ago it was, to the second. The time is marked
+// up with its UTC equivalent for the page's script to convert to the browser's time zone.
 fn format_past_time(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
     let elapsed = SignedDuration::from_secs(now.duration_since(time).as_secs());
-    format!("{} ({elapsed:#} ago)", time.strftime(TIMESTAMP_FORMAT))
+    format!(
+        "<time datetime=\"{}\">{}</time> ({elapsed:#} ago)",
+        time.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        time.strftime(TIMESTAMP_FORMAT),
+    )
 }
 
 // Escape text for use in HTML.
@@ -700,6 +719,11 @@ mod tests {
     // Parse a time with a fixed offset, which needs no time zone database.
     fn time(text: &str) -> ZonedDateTime {
         text.parse().unwrap()
+    }
+
+    // Build the HTML expected for a time, given its UTC equivalent and the text shown for it.
+    fn time_element(utc: &str, text: &str) -> String {
+        format!("<time datetime=\"{utc}\">{text}</time>")
     }
 
     // Build a connection's state with every detail present: a position and a one-sided quote for
@@ -949,22 +973,31 @@ mod tests {
         // Confirm the version, the mode, and the times with their ages.
         assert!(html.contains(concat!("<dd>", env!("CARGO_PKG_VERSION"), "</dd>")));
         assert!(html.contains("<dd>Live</dd>"));
-        assert!(html.contains("<dd>2026-12-12 09:30:00 -05:00 (1h 2m 3s ago)</dd>"));
-        assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (32m 3s ago)</dd>"));
+        assert!(html.contains(&format!(
+            "<dd>{} (1h 2m 3s ago)</dd>",
+            time_element("2026-12-12T14:30:00Z", "2026-12-12 09:30:00 -05:00"),
+        )));
+        assert!(html.contains(&format!(
+            "<dd>{} (32m 3s ago)</dd>",
+            time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
+        )));
 
         // Confirm the account metrics, rounded to the cent.
         assert!(html.contains("<dd>1234.50</dd>"));
         assert!(html.contains("<dd>67.89</dd>"));
 
-        // Confirm the position and the quote, whose update time is shown in the page's time zone.
+        // Confirm the position and the quote, whose update time is shown in the server's time zone.
         assert!(html.contains(concat!("<td>P&amp;Q</td>\n", "          <td>12</td>")));
-        assert!(html.contains(concat!(
-            "<td>P&amp;Q</td>\n",
-            "          <td>99.50</td>\n",
-            "          <td>None</td>\n",
-            "          <td></td>\n",
-            "          <td>None</td>\n",
-            "          <td>2026-12-12 10:31:00 -05:00 (1m 3s ago)</td>",
+        assert!(html.contains(&format!(
+            concat!(
+                "<td>P&amp;Q</td>\n",
+                "          <td>99.50</td>\n",
+                "          <td>None</td>\n",
+                "          <td></td>\n",
+                "          <td>None</td>\n",
+                "          <td>{} (1m 3s ago)</td>",
+            ),
+            time_element("2026-12-12T15:31:00Z", "2026-12-12 10:31:00 -05:00"),
         )));
 
         // Confirm the escaped order row.
@@ -973,9 +1006,9 @@ mod tests {
         assert!(html.contains("<td>buy</td>"));
         assert!(html.contains("<td>A&lt;B&gt;</td>"));
         assert!(html.contains("<td>123.40</td>"));
-        assert!(html.contains(concat!(
-            "<td>2026-12-12 10:20:00 -05:00 (12m 3s ago)</td>\n",
-            "          <td>Never</td>",
+        assert!(html.contains(&format!(
+            concat!("<td>{} (12m 3s ago)</td>\n", "          <td>Never</td>"),
+            time_element("2026-12-12T15:20:00Z", "2026-12-12 10:20:00 -05:00"),
         )));
         assert!(html.contains("<td>stockholm:&quot;x&quot;&amp;&#39;y&#39;</td>"));
     }
@@ -1018,12 +1051,14 @@ mod tests {
 
         // Confirm the page says when the connection ended and what went wrong, and shows no
         // connection details.
-        assert!(
-            html.contains("<dd>Not connected since 2026-12-12 10:00:00 -05:00 (6m 30s ago)</dd>"),
-        );
-        assert!(html.contains(
-            "<dd>2026-12-12 10:05:00 -05:00 (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
-        ));
+        assert!(html.contains(&format!(
+            "<dd>Not connected since {} (6m 30s ago)</dd>",
+            time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
+        )));
+        assert!(html.contains(&format!(
+            "<dd>{} (1m 30s ago): Can&#39;t &lt;connect&gt;</dd>",
+            time_element("2026-12-12T15:05:00Z", "2026-12-12 10:05:00 -05:00"),
+        )));
         assert!(!html.contains("<dt>Connected since</dt>"));
         assert!(!html.contains("<h2>Account</h2>"));
     }
@@ -1047,15 +1082,21 @@ mod tests {
         );
 
         // Confirm the page shows the connection, plus when the previous one ended and why.
-        assert!(html.contains(concat!(
-            "<dt>Connected since</dt>\n",
-            "      <dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>",
+        assert!(html.contains(&format!(
+            concat!("<dt>Connected since</dt>\n", "      <dd>{} (0s ago)</dd>"),
+            time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
         )));
-        assert!(html.contains(concat!(
-            "<dt>Previous connection ended</dt>\n",
-            "      <dd>2026-12-12 09:58:00 -05:00 (2m ago)</dd>",
+        assert!(html.contains(&format!(
+            concat!(
+                "<dt>Previous connection ended</dt>\n",
+                "      <dd>{} (2m ago)</dd>",
+            ),
+            time_element("2026-12-12T14:58:00Z", "2026-12-12 09:58:00 -05:00"),
         )));
-        assert!(html.contains("<dd>2026-12-12 09:58:00 -05:00 (2m ago): Connection reset</dd>"));
+        assert!(html.contains(&format!(
+            "<dd>{} (2m ago): Connection reset</dd>",
+            time_element("2026-12-12T14:58:00Z", "2026-12-12 09:58:00 -05:00"),
+        )));
         assert!(html.contains("<h2>Open orders</h2>"));
         assert!(!html.contains("Not connected"));
     }
@@ -1103,13 +1144,19 @@ mod tests {
         // Confirm the page says when each restart happened and how it went, escaping the error.
         let succeeded = render_restart(None);
         let failed = render_restart(Some("Unit <ib-gateway> not found"));
-        assert!(succeeded.contains(concat!(
-            "<dt>Last gateway restart</dt>\n",
-            "      <dd>2026-12-12 09:30:00 -05:00 (30m ago): Succeeded</dd>",
+        assert!(succeeded.contains(&format!(
+            concat!(
+                "<dt>Last gateway restart</dt>\n",
+                "      <dd>{} (30m ago): Succeeded</dd>",
+            ),
+            time_element("2026-12-12T14:30:00Z", "2026-12-12 09:30:00 -05:00"),
         )));
-        assert!(failed.contains(concat!(
-            "<dd>2026-12-12 09:30:00 -05:00 (30m ago): ",
-            "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
+        assert!(failed.contains(&format!(
+            concat!(
+                "<dd>{} (30m ago): ",
+                "Failed: Unit &lt;ib-gateway&gt; not found</dd>",
+            ),
+            time_element("2026-12-12T14:30:00Z", "2026-12-12 09:30:00 -05:00"),
         )));
     }
 
@@ -1137,9 +1184,10 @@ mod tests {
             Some("2026-12-12T15:30:00Z".parse().unwrap());
         let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
-        assert!(html.contains(concat!(
-            "<td>2026-12-12 10:20:00 -05:00 (12m ago)</td>\n",
-            "          <td>2026-12-12 10:30:00 -05:00 (2m ago)</td>",
+        assert!(html.contains(&format!(
+            concat!("<td>{} (12m ago)</td>\n", "          <td>{} (2m ago)</td>"),
+            time_element("2026-12-12T15:20:00Z", "2026-12-12 10:20:00 -05:00"),
+            time_element("2026-12-12T15:30:00Z", "2026-12-12 10:30:00 -05:00"),
         )));
     }
 
@@ -1220,7 +1268,10 @@ mod tests {
         shared_state.broker.open_orders.clear();
         let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
-        assert!(html.contains("<dd>2026-12-12 10:00:00 -05:00 (0s ago)</dd>"));
+        assert!(html.contains(&format!(
+            "<dd>{} (0s ago)</dd>",
+            time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
+        )));
         assert_eq!(html.matches("<p>None</p>").count(), 3_usize);
         assert!(!html.contains("<table>"));
     }
@@ -1285,7 +1336,10 @@ mod tests {
         );
 
         // Confirm when the screen succeeded and the escaped row with the model's judgment.
-        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (29m ago)</dd>"));
+        assert!(html.contains(&format!(
+            "<dd>{} (29m ago)</dd>",
+            time_element("2026-12-14T15:31:00Z", "2026-12-14 10:31:00 -05:00"),
+        )));
         assert!(html.contains(concat!(
             "<td>A&amp;B</td>\n",
             "          <td>112.00</td>\n",
@@ -1373,19 +1427,28 @@ mod tests {
         );
 
         // Confirm the escaped error is shown, along with the previous day's movers.
-        assert!(html.contains(concat!(
-            "<dt>Last error</dt>\n",
-            "      <dd>2026-12-15 10:35:00 -05:00 (5m ago): ",
-            "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
+        assert!(html.contains(&format!(
+            concat!(
+                "<dt>Last error</dt>\n",
+                "      <dd>{} (5m ago): ",
+                "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
+            ),
+            time_element("2026-12-15T15:35:00Z", "2026-12-15 10:35:00 -05:00"),
         )));
-        assert!(html.contains("<dd>2026-12-14 10:31:00 -05:00 (24h 9m ago)</dd>"));
+        assert!(html.contains(&format!(
+            "<dd>{} (24h 9m ago)</dd>",
+            time_element("2026-12-14T15:31:00Z", "2026-12-14 10:31:00 -05:00"),
+        )));
         assert!(html.contains("<td>A&amp;B</td>"));
 
         // Confirm the retry in progress is shown, before the error.
-        assert!(html.contains(concat!(
-            "<dt>In progress</dt>\n",
-            "      <dd>Started 2026-12-15 10:40:00 -05:00 (0s ago)</dd>\n",
-            "      <dt>Last error</dt>",
+        assert!(html.contains(&format!(
+            concat!(
+                "<dt>In progress</dt>\n",
+                "      <dd>Started {} (0s ago)</dd>\n",
+                "      <dt>Last error</dt>",
+            ),
+            time_element("2026-12-15T15:40:00Z", "2026-12-15 10:40:00 -05:00"),
         )));
     }
 
