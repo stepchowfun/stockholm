@@ -1119,7 +1119,10 @@ mod tests {
             error_time: None,
             advanced_order_reject_json: None,
         };
-        let rejection = notice(10_378_i32, "EARLY order is not supported.");
+        let rejection = notice(
+            110_i32,
+            "The price does not conform to the minimum price variation for this contract.",
+        );
         let not_found = notice(
             10_147_i32,
             "OrderId 1 that needs to be cancelled is not found.",
