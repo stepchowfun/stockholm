@@ -108,9 +108,6 @@ pub struct BrokerState {
     // The most recently reported account equity including loan value
     pub equity_with_loan_value: Option<f64>,
 
-    // The most recently reported initial margin requirement
-    pub init_margin_req: Option<f64>,
-
     // The contracts whose quotes are streamed, keyed by contract ID
     pub quotes: BTreeMap<i32, QuotedContract>,
 
@@ -302,7 +299,6 @@ pub fn initial_broker_state() -> BrokerState {
         open_orders: BTreeMap::new(),
         positions: None,
         equity_with_loan_value: None,
-        init_margin_req: None,
         quotes: BTreeMap::new(),
         last_change: None,
     }
@@ -385,13 +381,10 @@ async fn run_control_step(
         let shared_state = connection_state.shared.read().await;
         let broker_state = &shared_state.broker;
         info!(
-            "Equity: {}; initial margin requirement: {}; open orders: {}",
+            "Equity: {}; open orders: {}",
             broker_state
                 .equity_with_loan_value
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
-            broker_state
-                .init_margin_req
-                .map_or_else(|| "unavailable".to_string(), |margin| margin.to_string()),
             format_open_orders(&broker_state.open_orders),
         );
     }
@@ -687,7 +680,7 @@ async fn stream_account_summary(
     Err(ibapi::Error::UnexpectedEndOfStream.into())
 }
 
-// Update tracked metrics from matching account-summary fields.
+// Update the equity from its account-summary field.
 async fn update_account_metric(
     shared_state: &RwLock<SharedState>,
     tag: &str,
@@ -701,14 +694,9 @@ async fn update_account_metric(
         return Ok(());
     }
 
-    // Ignore unrelated fields and retain recognized metrics.
-    let mut shared_state = shared_state.write().await;
-    match tag {
-        AccountSummaryTags::EQUITY_WITH_LOAN_VALUE => {
-            shared_state.broker.equity_with_loan_value = Some(value);
-        }
-        AccountSummaryTags::INIT_MARGIN_REQ => shared_state.broker.init_margin_req = Some(value),
-        _ => {}
+    // Ignore unrelated fields and retain the equity.
+    if tag == AccountSummaryTags::EQUITY_WITH_LOAN_VALUE {
+        shared_state.write().await.broker.equity_with_loan_value = Some(value);
     }
 
     Ok(())
@@ -1081,8 +1069,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retain_only_valid_account_metrics() {
-        // Confirm only finite numeric tracked summaries update the broker state.
+    async fn retain_only_valid_equity() {
+        // Confirm only a finite numeric equity updates the broker state.
         let shared_state = RwLock::new(SharedState {
             broker: initial_broker_state(),
             dry_run: false,
@@ -1094,19 +1082,19 @@ mod tests {
         )
         .await
         .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "234.5")
-            .await
-            .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::INIT_MARGIN_REQ, "NaN")
-            .await
-            .unwrap();
+        update_account_metric(
+            &shared_state,
+            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
+            "NaN",
+        )
+        .await
+        .unwrap();
         update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "9999")
             .await
             .unwrap();
 
         let shared_state = shared_state.read().await;
         assert_eq!(shared_state.broker.equity_with_loan_value, Some(1234.5_f64));
-        assert_eq!(shared_state.broker.init_margin_req, Some(234.5_f64));
     }
 
     #[test]

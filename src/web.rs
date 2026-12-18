@@ -432,8 +432,6 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     <dl>
       <dt>Equity with loan value</dt>
       <dd>{}</dd>
-      <dt>Initial margin requirement</dt>
-      <dd>{}</dd>
     </dl>
     <h2>Positions</h2>
     {positions}
@@ -443,7 +441,6 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     {orders}
 ",
         format_amount(broker_state.equity_with_loan_value),
-        format_amount(broker_state.init_margin_req),
     )
 }
 
@@ -710,8 +707,7 @@ mod tests {
             dry_run: false,
         };
         let broker_state = &mut shared_state.broker;
-        broker_state.equity_with_loan_value = Some(1_234.5_f64);
-        broker_state.init_margin_req = Some(67.891_f64);
+        broker_state.equity_with_loan_value = Some(1_234.567_f64);
         broker_state.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
@@ -945,9 +941,8 @@ mod tests {
             time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
         )));
 
-        // Confirm the account metrics, rounded to the cent.
-        assert!(html.contains("<dd>1234.50</dd>"));
-        assert!(html.contains("<dd>67.89</dd>"));
+        // Confirm the equity, rounded to the cent.
+        assert!(html.contains("<dd>1234.57</dd>"));
 
         // Confirm the position and the quote, whose update time is shown in the server's time zone.
         assert!(html.contains(concat!("<td>P&amp;Q</td>\n", "          <td>12</td>")));
@@ -1223,11 +1218,10 @@ mod tests {
         // Confirm details Interactive Brokers hasn't reported yet are shown as such.
         let mut shared_state = example_state();
         shared_state.broker.equity_with_loan_value = None;
-        shared_state.broker.init_margin_req = None;
         shared_state.broker.positions = None;
         let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
-        assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
+        assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 1_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
     }
 

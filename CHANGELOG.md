@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bot no longer keeps a state file, since it learns about its open orders from Interactive Brokers on each connection. A file left by an earlier version, such as `~/.local/share/stockholm/state.yml` on Linux, can be deleted.
 - Orders no longer include the EARLY session, since options only trade during regular hours, so the bot no longer requires IB Gateway to support it.
 - Remove the unused code for looking up contract IDs and computing buying power.
+- The status page and the log no longer show the initial margin requirement, which nothing uses.
 
 ## [0.3.10] - 2026-12-16
 
