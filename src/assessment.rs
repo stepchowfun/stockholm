@@ -1,4 +1,7 @@
-use crate::{market_hours::eastern_time, screen::Mover};
+use crate::{
+    market_hours::{SELL_START_TIME, eastern_time},
+    screen::Mover,
+};
 use async_openai::{
     Client,
     config::OpenAIConfig,
@@ -50,7 +53,7 @@ const SCHEMA: &str = r#"{
     },
     "price_target": {
       "type": "number",
-      "description": "The expected price in dollars at the close two trading days after today"
+      "description": "The expected price in dollars when the trader sells, later today"
     },
     "verdict": {
       "type": "string",
@@ -70,7 +73,7 @@ const SCHEMA: &str = r#"{
 // These instructions give the model its role. The input gives it the task.
 const INSTRUCTIONS: &str = "\
 You are a research analyst for a trader who places directional options bets on US stocks that \
-moved sharply since the previous close, holding each position for up to two trading days.";
+moved sharply since the previous close, buying in the morning and selling the same afternoon.";
 
 // These arguments configure the model that assesses the movers. They're flattened into the screen
 // arguments, so they don't get an argument group of their own, which would clash with that
@@ -136,9 +139,9 @@ pub struct Assessment {
     // Why the model reached its verdict
     pub explanation: String,
 
-    // The price in dollars at which the model expects the stock to close two trading days after the
-    // assessment, when the holding period ends. Asking for it makes the model commit to how far the
-    // move will go, even though nothing uses it yet.
+    // The price in dollars at which the model expects the stock to trade when the bot sells, later
+    // the same day. Asking for it makes the model commit to how far the move will go, even though
+    // nothing uses it yet.
     pub price_target: f64,
 
     // The URLs of the sources the model relied on
@@ -254,6 +257,7 @@ fn assessment_request(mover: &Mover, now: Timestamp) -> String {
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
     let symbol = &mover.contract.symbol;
     let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
+    let sell_time = SELL_START_TIME.strftime("%-I:%M %p");
     let previous_close = price(mover.quote.close);
     let last_price = price(mover.quote.last);
     let change = figure(
@@ -273,16 +277,17 @@ Change since the previous close: {change}
 Use web search to find the news or events that drove the move, such as earnings, guidance, company \
 announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
 market overreacted: whether the move is larger than the news justifies, so that a partial reversal \
-over the next two trading days is more likely than a continuation. Judge that whole period, not \
-just the rest of today's session. Weigh the size of the move against the substance of the news, \
-how much of the news was already expected, the stock's usual volatility, how its peers moved, and \
-any events scheduled in the next two trading days that could move the stock.
+between now and {sell_time} Eastern today is more likely than a continuation. The trader sells at \
+{sell_time}, so judge only that window, not the rest of the session or later days. Weigh the size \
+of the move against the substance of the news, how much of the news was already expected, how much \
+the stock usually moves over a few hours, how its peers and the broader market are moving, and any \
+events scheduled before {sell_time} that could move the stock, such as economic data, speeches, or \
+company events.
 
 If you can't find a clear catalyst, say so, and judge whether a move of that size without clear \
-news is likely to last through the next two trading days.
+news is likely to hold until {sell_time}.
 
-Also estimate the price at which {symbol} will close at the end of the regular session (4:00 PM \
-Eastern) two trading days after today.
+Also estimate the price at which {symbol} will trade at {sell_time} Eastern today.
 
 Give the URLs of the sources you relied on, an explanation, your price target, your verdict, and \
 how confident you are in it (low, medium, or high). In the explanation, work through the evidence \
@@ -358,12 +363,17 @@ mod tests {
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
-        assert!(assessment_request(&mover, now).starts_with(concat!(
+        let request = assessment_request(&mover, now);
+        assert!(request.starts_with(concat!(
             "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
             "Previous close: $100.00\n",
             "Last price: $112.00\n",
             "Change since the previous close: +12.00%\n\n",
         )));
+
+        // Confirm the request asks about the window until the bot sells.
+        assert!(request.contains("between now and 1:30 PM Eastern today"));
+        assert!(request.contains("will trade at 1:30 PM Eastern today."));
     }
 
     #[test]

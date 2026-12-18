@@ -539,7 +539,7 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
             "Spread",
             "Verdict",
             "Confidence",
-            "Two-day price target",
+            "Price target",
         ],
         movers
             .iter()
