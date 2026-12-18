@@ -352,7 +352,8 @@ mod tests {
     #[test]
     fn describe_known_figures() {
         // Confirm the request names the stock and gives the time in Eastern time, the prices, and
-        // the change since the close.
+        // the change since the close, then asks about the window until the bot sells. The whole
+        // request is spelled out, so this shows exactly what the model is asked.
         let mut quote = Quote::default();
         quote.last = Some(112.0_f64);
         quote.close = Some(100.0_f64);
@@ -363,17 +364,35 @@ mod tests {
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
-        let request = assessment_request(&mover, now);
-        assert!(request.starts_with(concat!(
-            "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
-            "Previous close: $100.00\n",
-            "Last price: $112.00\n",
-            "Change since the previous close: +12.00%\n\n",
-        )));
-
-        // Confirm the request asks about the window until the bot sells.
-        assert!(request.contains("between now and 1:30 PM Eastern today"));
-        assert!(request.contains("will trade at 1:30 PM Eastern today."));
+        assert_eq!(
+            assessment_request(&mover, now),
+            concat!(
+                "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
+                "Previous close: $100.00\n",
+                "Last price: $112.00\n",
+                "Change since the previous close: +12.00%\n\n",
+                "Use web search to find the news or events that drove the move, such as earnings, ",
+                "guidance, company announcements, filings, analyst actions, or sector and ",
+                "macroeconomic news. Then judge whether the market overreacted: whether the move ",
+                "is larger than the news justifies, so that a partial reversal between now and ",
+                "1:30 PM Eastern today is more likely than a continuation. The trader sells at ",
+                "1:30 PM, so judge only that window, not the rest of the session or later days. ",
+                "Weigh the size of the move against the substance of the news, how much of the ",
+                "news was already expected, how much the stock usually moves over a few hours, ",
+                "how its peers and the broader market are moving, and any events scheduled before ",
+                "1:30 PM that could move the stock, such as economic data, speeches, or company ",
+                "events.\n\n",
+                "If you can't find a clear catalyst, say so, and judge whether a move of that ",
+                "size without clear news is likely to hold until 1:30 PM.\n\n",
+                "Also estimate the price at which NVDA will trade at 1:30 PM Eastern today.\n\n",
+                "Give the URLs of the sources you relied on, an explanation, your price target, ",
+                "your verdict, and how confident you are in it (low, medium, or high). In the ",
+                "explanation, work through the evidence before you reach a conclusion. Make it ",
+                "comprehensive: cover the catalyst you found, how the move compares with the ",
+                "news, the stock's usual volatility, and its peers, and what your price target is ",
+                "based on, naming the specific facts you relied on.",
+            ),
+        );
     }
 
     #[test]
