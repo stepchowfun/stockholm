@@ -12,6 +12,11 @@ static NEW_YORK: TimeZone = jiff::tz::get!("America/New_York");
 pub const DAILY_SCREEN_START_TIME: Time = Time::constant(10, 30, 0, 0);
 pub const DAILY_SCREEN_END_TIME: Time = Time::constant(12, 0, 0, 0);
 
+// These Eastern times bound when the bot sells the options it bought, ending when the market
+// closes.
+pub const SELL_START_TIME: Time = Time::constant(13, 30, 0, 0);
+pub const MARKET_CLOSE_TIME: Time = Time::constant(16, 0, 0, 0);
+
 // Convert a moment to the wall-clock date and time in New York.
 pub fn eastern_time(timestamp: Timestamp) -> DateTime {
     NEW_YORK.to_datetime(timestamp)

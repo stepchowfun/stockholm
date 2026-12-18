@@ -5,9 +5,9 @@ mod daily_screen;
 mod gateway_watchdog;
 mod market_hours;
 mod options;
-mod persistent_state;
 mod run;
 mod screen;
+mod trading;
 mod value_parsers;
 mod web;
 
