@@ -285,7 +285,8 @@ fn two_sided(quoted: &QuotedContract) -> Option<(f64, f64)> {
 }
 
 // Price an order at the midpoint of the bid and ask, rounded to a price every option accepts: down
-// for a buy and up for a sell, unless that crosses the bid or ask, and never below one tick.
+// for a buy and up for a sell. When the spread is too narrow for that, a buy waits at the bid and a
+// sell at the ask, which are always accepted prices, rather than crossing the spread.
 fn limit_price(side: Side, bid: f64, ask: f64) -> f64 {
     let midpoint = f64::midpoint(bid, ask);
     let tick = if midpoint < TICK_BREAK {
@@ -296,12 +297,10 @@ fn limit_price(side: Side, bid: f64, ask: f64) -> f64 {
     let below = (midpoint / tick + 1e-6_f64).floor() * tick;
     let above = (midpoint / tick - 1e-6_f64).ceil() * tick;
     let price = match side {
-        Side::Buy if below >= bid => below,
-        Side::Buy => above,
-        Side::Sell if above <= ask => above,
-        Side::Sell => below,
+        Side::Buy => below.max(bid),
+        Side::Sell => above.min(ask),
     };
-    (price.max(tick) * 100.0_f64).round() / 100.0_f64
+    (price * 100.0_f64).round() / 100.0_f64
 }
 
 // Place a limit order, tagged as the bot's. A dry run only logs it.
@@ -553,12 +552,11 @@ mod tests {
         assert_price(limit_price(Side::Buy, 2.9_f64, 3.1_f64), 3.0_f64);
         assert_price(limit_price(Side::Sell, 2.9_f64, 3.1_f64), 3.0_f64);
 
-        // Round the other way when the spread is too narrow to stay inside it.
-        assert_price(limit_price(Side::Buy, 5.85_f64, 5.9_f64), 5.9_f64);
-        assert_price(limit_price(Side::Sell, 5.8_f64, 5.85_f64), 5.8_f64);
-
-        // Never go below one tick.
-        assert_price(limit_price(Side::Sell, 0.01_f64, 0.04_f64), 0.05_f64);
+        // Wait at the bid or ask when the spread is too narrow to round inside it.
+        assert_price(limit_price(Side::Buy, 14.75_f64, 14.8_f64), 14.75_f64);
+        assert_price(limit_price(Side::Sell, 14.75_f64, 14.8_f64), 14.8_f64);
+        assert_price(limit_price(Side::Buy, 0.01_f64, 0.04_f64), 0.01_f64);
+        assert_price(limit_price(Side::Sell, 0.01_f64, 0.04_f64), 0.04_f64);
     }
 
     #[test]
