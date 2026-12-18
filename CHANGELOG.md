@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The bot trades options on the picks of its daily screen. After a screen that finishes between 10:30 AM and noon Eastern, it buys the options that bet against the moves the model judged overreactions with medium or high confidence, unless the account already has option positions or open orders of the bot's. Each pick gets 20% of the account's equity with medium confidence and 40% with high confidence, all scaled down together to fit in 40%, and a pick whose option costs more than its share is skipped. At 1:30 PM Eastern, the bot cancels the buys still open and starts selling every option position in the account. Orders are limit orders at the midpoint of the option's bid and ask, moved once a minute as the midpoint changes, and they last until the market closes that day.
+- The bot trades options on the picks of its daily screen. After a screen that finishes between 10:30 AM and noon Eastern, it buys the options that bet against the moves the model judged overreactions with medium or high confidence, unless the account already has option positions or open orders of the bot's. Each pick gets 20% of the account's equity with medium confidence and 40% with high confidence, all scaled down together to fit in 40%, and a pick whose option costs more than its share is skipped. At 1:30 PM Eastern, the bot cancels the buys still open and starts selling every option position in the account. Orders are limit orders at the midpoint of the option's bid and ask, moved every 5 minutes as the midpoint changes, and they last until the market closes that day.
 
 ### Removed
 

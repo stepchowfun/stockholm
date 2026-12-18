@@ -32,7 +32,10 @@ use tokio_util::task::AbortOnDropHandle;
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
 const QUOTE_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
-const TRADE_INTERVAL: SignedDuration = SignedDuration::from_mins(1);
+
+// The bot trades this often. Each time, it may move every open order to the midpoint, so a longer
+// interval means fewer changes to each order.
+const TRADE_INTERVAL: SignedDuration = SignedDuration::from_mins(5);
 
 // These arguments configure the trading bot.
 #[derive(ClapArgs)]
@@ -78,7 +81,7 @@ struct ConnectionState {
     // was recent enough to delay subscribing again
     quote_stream_failures: BTreeMap<i32, Timestamp>,
 
-    // When the bot last traded, if it has on this connection, since it trades once a minute
+    // When the bot last traded, if it has on this connection, since it trades periodically
     last_trade: Option<Timestamp>,
 }
 
@@ -367,7 +370,7 @@ async fn fetch_orders(
 }
 
 // Run one control-loop step: log the bot's status, stream quotes for every contract held or with
-// an open order, start the daily screen if it's due, and trade once a minute.
+// an open order, start the daily screen if it's due, and trade periodically.
 async fn run_control_step(
     client: &Arc<Client>,
     openai: &OpenAIClient<OpenAIConfig>,
@@ -416,7 +419,7 @@ async fn run_control_step(
         })));
     }
 
-    // Trade once a minute.
+    // Trade periodically.
     let now = Timestamp::now();
     if connection_state
         .last_trade
