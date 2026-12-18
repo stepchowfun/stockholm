@@ -491,7 +491,7 @@ fn format_skipped(skipped: &[SkippedMover]) -> String {
     lines.join("\n") + "\n"
 }
 
-// Format each mover's assessment, or why it failed, with its confidence, two-day price target, and
+// Format each mover's assessment, or why it failed, with its confidence, price target, and
 // the sources the model relied on. Every line of an explanation is indented under its stock, in
 // case the model wrote more than one.
 fn format_assessments<'a, E: Display>(
@@ -503,7 +503,7 @@ fn format_assessments<'a, E: Display>(
         match assessment {
             Ok(assessment) => {
                 lines.push(format!(
-                    "  {symbol}: {} ({} confidence, two-day price target: ${:.2})",
+                    "  {symbol}: {} ({} confidence, price target: ${:.2})",
                     assessment.verdict,
                     assessment.confidence,
                     assessment.price_target,
@@ -865,11 +865,11 @@ mod tests {
             ]),
             concat!(
                 "Assessments:\n",
-                "  NVDA: overreacted (high confidence, two-day price target: $140.25)\n",
+                "  NVDA: overreacted (high confidence, price target: $140.25)\n",
                 "    The guidance was in line.\n",
                 "    Sources:\n",
                 "      https://a.example\n",
-                "  AAPL: did not overreact (low confidence, two-day price target: $180.00)\n",
+                "  AAPL: did not overreact (low confidence, price target: $180.00)\n",
                 "    Earnings missed badly.\n",
                 "\n",
                 "    Guidance was cut.\n",

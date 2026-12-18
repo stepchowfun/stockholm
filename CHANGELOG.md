@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-18
+
+### Changed
+
+- The model judges whether a move will partly reverse by 1:30 PM Eastern, when the bot sells, rather than over the next two trading days, and its price target is for 1:30 PM. The screen's output and the status page now call it the price target rather than the two-day price target.
+
 ## [0.4.1] - 2026-12-17
 
 ### Fixed
