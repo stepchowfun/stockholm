@@ -131,8 +131,8 @@ pub async fn find_option(
     tightest(quoted)
 }
 
-// Pick the smart-routed chain of standard options. Adjusted options have chains of their own, with
-// fewer strikes.
+// Pick the smart-routed chain of standard options, each for 100 shares [tag:standard_options].
+// Adjusted options have chains of their own, with fewer strikes.
 fn standard_chain(chains: &[OptionChain]) -> Option<&OptionChain> {
     chains
         .iter()

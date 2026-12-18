@@ -1,11 +1,10 @@
 use crate::{
     TIMESTAMP_FORMAT,
     daily_screen::{AssessedMover, DailyScreen},
-    run::SharedState,
+    run::{SharedState, contract_name},
     screen::SkippedMover,
 };
 use axum::{Router, extract::State, response::Html, routing::get};
-use ibapi::contracts::Contract;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use log::{error, info};
 use std::{
@@ -151,7 +150,7 @@ struct Status {
     // When the process started
     started_at: ZonedDateTime,
 
-    // Whether orders and cancellations are only logged rather than sent
+    // Whether orders, price changes, and cancellations are only logged rather than sent
     dry_run: bool,
 
     // This weak reference to the current connection's state stops being readable as soon as its
@@ -275,7 +274,7 @@ fn render(
 ",
         env!("CARGO_PKG_VERSION"),
         if dry_run {
-            "Dry run: orders and cancellations are only logged"
+            "Dry run: orders, price changes, and cancellations are only logged"
         } else {
             "Live"
         },
@@ -396,7 +395,7 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
             .collect(),
     );
 
-    // List the open orders, with permanent IDs and times from the persistent state.
+    // List the open orders.
     let orders = render_table(
         &[
             "Order ID",
@@ -406,39 +405,22 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
             "Limit price",
             "Filled",
             "Remaining",
-            "Created",
-            "Last cancellation attempt",
             "Reference",
         ],
         broker_state
             .open_orders
             .iter()
             .map(|(order_id, order)| {
-                let persistent_order = shared_state
-                    .persistent
-                    .open_orders
-                    .iter()
-                    .find(|persistent_order| persistent_order.order_ref == order.order_ref);
                 vec![
                     order_id.to_string(),
-                    persistent_order
-                        .and_then(|persistent_order| persistent_order.perm_id)
+                    order
+                        .perm_id
                         .map_or_else(|| "Not assigned".to_string(), |perm_id| perm_id.to_string()),
                     order.side.to_string(),
                     escape(contract_name(&order.contract)),
                     format!("{:.2}", order.price),
                     order.filled_quantity.to_string(),
                     order.remaining_quantity.to_string(),
-                    persistent_order.map_or_else(
-                        || "Unknown".to_string(),
-                        |persistent_order| format_past_timestamp(persistent_order.created_at, now),
-                    ),
-                    persistent_order
-                        .and_then(|persistent_order| persistent_order.last_cancelled_at)
-                        .map_or_else(
-                            || "Never".to_string(),
-                            |cancelled_at| format_past_timestamp(cancelled_at, now),
-                        ),
                     escape(&order.order_ref),
                 ]
             })
@@ -450,8 +432,6 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     <dl>
       <dt>Equity with loan value</dt>
       <dd>{}</dd>
-      <dt>Initial margin requirement</dt>
-      <dd>{}</dd>
     </dl>
     <h2>Positions</h2>
     {positions}
@@ -461,17 +441,7 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     {orders}
 ",
         format_amount(broker_state.equity_with_loan_value),
-        format_amount(broker_state.init_margin_req),
     )
-}
-
-// Name a contract by its local symbol, which tells options apart, or by its symbol without one.
-fn contract_name(contract: &Contract) -> &str {
-    if contract.local_symbol.is_empty() {
-        contract.symbol.as_str()
-    } else {
-        &contract.local_symbol
-    }
 }
 
 // Format a quoted price, which is absent while there's no quote for it.
@@ -697,7 +667,6 @@ mod tests {
         assessment::{Assessment, Confidence, Verdict},
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         options::tests::quoted_put,
-        persistent_state,
         run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
         screen::{Mover, SkippedMover},
     };
@@ -734,22 +703,11 @@ mod tests {
         contract.contract_id = 102_i32;
         let order_ref = "stockholm:\"x\"&'y'".to_string();
         let mut shared_state = SharedState {
-            persistent: persistent_state::initial(),
             broker: initial_broker_state(),
             dry_run: false,
         };
-        shared_state
-            .persistent
-            .open_orders
-            .push(persistent_state::OpenOrder {
-                order_ref: order_ref.clone(),
-                perm_id: Some(42_i64),
-                created_at: "2026-12-12T15:20:00Z".parse().unwrap(),
-                last_cancelled_at: None,
-            });
         let broker_state = &mut shared_state.broker;
-        broker_state.equity_with_loan_value = Some(1_234.5_f64);
-        broker_state.init_margin_req = Some(67.891_f64);
+        broker_state.equity_with_loan_value = Some(1_234.567_f64);
         broker_state.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
@@ -772,6 +730,7 @@ mod tests {
             BrokerOrder {
                 order_ref,
                 contract: Contract::stock("A<B>").build(),
+                perm_id: Some(42_i64),
                 price: 123.4,
                 side: Side::Buy,
                 filled_quantity: 1.0,
@@ -982,9 +941,8 @@ mod tests {
             time_element("2026-12-12T15:00:00Z", "2026-12-12 10:00:00 -05:00"),
         )));
 
-        // Confirm the account metrics, rounded to the cent.
-        assert!(html.contains("<dd>1234.50</dd>"));
-        assert!(html.contains("<dd>67.89</dd>"));
+        // Confirm the equity, rounded to the cent.
+        assert!(html.contains("<dd>1234.57</dd>"));
 
         // Confirm the position and the quote, whose update time is shown in the server's time zone.
         assert!(html.contains(concat!("<td>P&amp;Q</td>\n", "          <td>12</td>")));
@@ -1006,16 +964,12 @@ mod tests {
         assert!(html.contains("<td>buy</td>"));
         assert!(html.contains("<td>A&lt;B&gt;</td>"));
         assert!(html.contains("<td>123.40</td>"));
-        assert!(html.contains(&format!(
-            concat!("<td>{} (12m 3s ago)</td>\n", "          <td>Never</td>"),
-            time_element("2026-12-12T15:20:00Z", "2026-12-12 10:20:00 -05:00"),
-        )));
         assert!(html.contains("<td>stockholm:&quot;x&quot;&amp;&#39;y&#39;</td>"));
     }
 
     #[test]
     fn render_dry_run() {
-        // Confirm the page says when orders and cancellations are only logged.
+        // Confirm the page says when orders, price changes, and cancellations are only logged.
         let now = time("2026-12-12T10:00:00-05:00[-05:00]");
         let html = render(
             &now,
@@ -1026,7 +980,10 @@ mod tests {
             &now,
         );
 
-        assert!(html.contains("<dd>Dry run: orders and cancellations are only logged</dd>"));
+        assert!(html.contains(concat!(
+            "<dd>Dry run: orders, price changes, and cancellations are only logged",
+            "</dd>",
+        )));
     }
 
     #[test]
@@ -1177,39 +1134,18 @@ mod tests {
     }
 
     #[test]
-    fn render_cancellation_attempt() {
-        // Confirm an order's most recent cancellation attempt is shown.
-        let mut shared_state = example_state();
-        shared_state.persistent.open_orders[0].last_cancelled_at =
-            Some("2026-12-12T15:30:00Z".parse().unwrap());
-        let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
-
-        assert!(html.contains(&format!(
-            concat!("<td>{} (12m ago)</td>\n", "          <td>{} (2m ago)</td>"),
-            time_element("2026-12-12T15:20:00Z", "2026-12-12 10:20:00 -05:00"),
-            time_element("2026-12-12T15:30:00Z", "2026-12-12 10:30:00 -05:00"),
-        )));
-    }
-
-    #[test]
     fn render_unassigned_perm_id() {
         // Confirm an order without a permanent ID says so.
         let mut shared_state = example_state();
-        shared_state.persistent.open_orders[0].perm_id = None;
+        shared_state
+            .broker
+            .open_orders
+            .get_mut(&7_i32)
+            .unwrap()
+            .perm_id = None;
         let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
         assert!(html.contains("<td>Not assigned</td>"));
-    }
-
-    #[test]
-    fn render_untracked_order() {
-        // Confirm an order missing from the persistent state has no permanent ID or known times.
-        let mut shared_state = example_state();
-        shared_state.persistent.open_orders.clear();
-        let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
-
-        assert!(html.contains("<td>Not assigned</td>"));
-        assert!(html.contains(concat!("<td>Unknown</td>\n", "          <td>Never</td>")));
     }
 
     #[test]
@@ -1242,6 +1178,7 @@ mod tests {
             BrokerOrder {
                 order_ref: "stockholm:3".to_string(),
                 contract: other_contract,
+                perm_id: None,
                 price: 10.0,
                 side: Side::Sell,
                 filled_quantity: 0.0,
@@ -1281,11 +1218,10 @@ mod tests {
         // Confirm details Interactive Brokers hasn't reported yet are shown as such.
         let mut shared_state = example_state();
         shared_state.broker.equity_with_loan_value = None;
-        shared_state.broker.init_margin_req = None;
         shared_state.broker.positions = None;
         let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
-        assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 2_usize);
+        assert_eq!(html.matches("<dd>Not reported yet</dd>").count(), 1_usize);
         assert!(html.contains("<p>Unknown until the initial snapshot completes.</p>"));
     }
 

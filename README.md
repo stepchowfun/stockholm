@@ -29,7 +29,7 @@ Options:
   -h, --help                         Print help
 ```
 
-Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions and streams quotes for every position, but doesn't place any orders yet:
+Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions, streams quotes for every position and open order, and trades options on the picks of its daily screen:
 
 ```sh
 stockholm run
@@ -42,6 +42,8 @@ ssh -L 8000:localhost:8000 user@server
 ```
 
 The bot also screens the market and assesses each mover, as `stockholm screen --assess` does, once when it starts and each weekday between 10:30 AM and noon Eastern, retrying every 5 minutes until a screen succeeds. The status page shows the latest results, whether a screen is in progress, and any errors. So the bot needs an API key in the `OPENAI_API_KEY` environment variable.
+
+After a screen that finishes in that window, the bot buys the options that bet against the moves the model judged overreactions with medium or high confidence. Each pick gets 20% of the account's equity with medium confidence and 40% with high confidence, all scaled down together if they add up to more than 40%. The bot buys as many contracts as each pick's share affords and skips a pick if one contract costs more. It only buys if the account has no option positions and no open orders of its own, so it never buys twice in a day. At 1:30 PM Eastern, it cancels the buys still open and starts selling every option position in the account, so don't hold options of your own in an account the bot trades. Each order is a limit order at the midpoint of the option's bid and ask, which the bot moves every 5 minutes as the midpoint changes, and it lasts until the market closes that day. A position that doesn't sell by then is sold the next afternoon. Use `--dry-run` to log the orders instead of sending them.
 
 Use the `screen` subcommand to list the biggest movers since the last market close.
 

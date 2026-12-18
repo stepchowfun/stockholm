@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- The bot trades options on the picks of its daily screen. After a screen that finishes between 10:30 AM and noon Eastern, it buys the options that bet against the moves the model judged overreactions with medium or high confidence, unless the account already has option positions or open orders of the bot's. Each pick gets 20% of the account's equity with medium confidence and 40% with high confidence, all scaled down together to fit in 40%, and a pick whose option costs more than its share is skipped. At 1:30 PM Eastern, the bot cancels the buys still open and starts selling every option position in the account. Orders are limit orders at the midpoint of the option's bid and ask, moved every 5 minutes as the midpoint changes, and they last until the market closes that day.
+
+### Removed
+
+- Orders no longer expire. The bot used to cancel buys after 5 seconds and sells after 2 minutes; it now keeps its orders at the midpoint instead.
+- The bot no longer keeps a state file, since it learns about its open orders from Interactive Brokers on each connection. A file left by an earlier version, such as `~/.local/share/stockholm/state.yml` on Linux, can be deleted.
+- Orders no longer include the EARLY session, since options only trade during regular hours, so the bot no longer requires IB Gateway to support it.
+- Remove the unused code for looking up contract IDs and computing buying power.
+- The status page and the log no longer show the initial margin requirement, which nothing uses.
+
 ## [0.3.10] - 2026-12-16
 
 ### Changed
