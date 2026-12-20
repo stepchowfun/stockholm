@@ -257,14 +257,31 @@ pub async fn assess(
     Ok(parse_assessment(&text)?)
 }
 
-// Ask for an assessment of a mover: describe its move and the broader market's, saying so when a
-// figure is unknown, and explain what to research, how to judge the move, and what to answer with.
+// Ask for an assessment of a mover: name the company, describe its move and the broader market's,
+// saying so when anything is unknown, and explain what to research, how to judge the move, and what
+// to answer with.
 fn assessment_request(mover: &Mover, market: &Market, now: Timestamp) -> String {
     // Fill in the figures for the template.
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
     let change = |change: Option<f64>| figure(change.map(|change| format!("{change:+.2}%")));
     let symbol = &mover.contract.symbol;
+    let company = &mover.company;
+    let name = if company.name.is_empty() {
+        "unknown"
+    } else {
+        &company.name
+    };
+    let industry = [&company.industry, &company.category, &company.subcategory]
+        .into_iter()
+        .filter(|level| !level.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let industry = if industry.is_empty() {
+        "unknown".to_owned()
+    } else {
+        industry.join(" / ")
+    };
     let market_symbol = &market.contract.symbol;
     let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
     let sell_time = SELL_START_TIME.strftime("%-I:%M %p");
@@ -281,6 +298,8 @@ fn assessment_request(mover: &Mover, market: &Market, now: Timestamp) -> String 
         "\
 Assess the move in {symbol}. It's {time} Eastern.
 
+Company: {name}
+Industry: {industry}
 Previous close: {previous_close}
 Last price: {last_price}
 Change since the previous close: {mover_change}
@@ -358,7 +377,7 @@ mod tests {
     use crate::{
         bars::Bar,
         options::tests::quoted_put,
-        screen::{Market, Mover},
+        screen::{Company, Market, Mover},
     };
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
@@ -441,6 +460,12 @@ mod tests {
                     Some(1_200_000.0_f64),
                 ),
             ],
+            company: Company {
+                name: "NVIDIA CORP".to_owned(),
+                industry: "Technology".to_owned(),
+                category: "Semiconductors".to_owned(),
+                subcategory: "Electronic Compo-Semicon".to_owned(),
+            },
         };
         let mut market_quote = Quote::default();
         market_quote.last = Some(603.0_f64);
@@ -461,6 +486,8 @@ mod tests {
             assessment_request(&mover, &market, now),
             concat!(
                 "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
+                "Company: NVIDIA CORP\n",
+                "Industry: Technology / Semiconductors / Electronic Compo-Semicon\n",
                 "Previous close: $100.00\n",
                 "Last price: $112.00\n",
                 "Change since the previous close: +12.00%\n\n",
@@ -513,6 +540,7 @@ mod tests {
             quote: Quote::default(),
             option: quoted_put("AAPL", 1.9_f64, 2.1_f64),
             bars: Vec::new(),
+            company: Company::default(),
         };
         let market = Market {
             contract: Contract::stock("SPY").build(),
@@ -524,6 +552,8 @@ mod tests {
         assert!(
             assessment_request(&mover, &market, now).starts_with(concat!(
                 "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
+                "Company: unknown\n",
+                "Industry: unknown\n",
                 "Previous close: unknown\n",
                 "Last price: unknown\n",
                 "Change since the previous close: unknown\n\n",

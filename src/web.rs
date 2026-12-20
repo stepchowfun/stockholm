@@ -668,7 +668,7 @@ mod tests {
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         options::tests::quoted_put,
         run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
-        screen::{Mover, SkippedMover},
+        screen::{Company, Mover, SkippedMover},
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
@@ -772,6 +772,7 @@ mod tests {
                 quote,
                 option: quoted_put("A&B", 1.9_f64, 2.1_f64),
                 bars: Vec::new(),
+                company: Company::default(),
             },
             assessment: Assessment {
                 verdict: Verdict::Overreacted,

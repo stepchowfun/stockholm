@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-19
+
+### Added
+
+- The model that assesses each mover now gets the company's name and its industry, category, and subcategory, as IBKR lists them, so its research doesn't confuse the stock with another use of the same ticker. The screen looks these up with one more IBKR request per mover.
+
 ## [0.4.3] - 2026-12-19
 
 ### Added

@@ -456,7 +456,7 @@ mod tests {
         daily_screen::{AssessedMover, DailyScreen, ScreenResult},
         options::tests::quoted_put,
         run::{BrokerOrder, Holding, QuotedContract, Side},
-        screen::Mover,
+        screen::{Company, Mover},
     };
     use ibapi::{
         contracts::{Contract, SecurityType},
@@ -484,6 +484,7 @@ mod tests {
                 quote: Quote::default(),
                 option: quoted_put(symbol, bid, ask),
                 bars: Vec::new(),
+                company: Company::default(),
             },
             assessment: Assessment {
                 verdict,
