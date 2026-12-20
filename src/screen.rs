@@ -53,10 +53,11 @@ const CANDIDATES_PER_MOVER: u16 = 3;
 // simultaneous market data requests, which the trading bot may share.
 const CANDIDATES_PER_BATCH: usize = 5;
 
-// These timeouts bound the waits for scan results and market data snapshots. IBKR completes a
-// snapshot in about 11 seconds.
+// These timeouts bound the waits for scan results, market data snapshots, and a stock's details.
+// IBKR completes a snapshot in about 11 seconds.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const DETAILS_TIMEOUT: Duration = Duration::from_secs(30);
 
 // These defaults list five gainers and five losers, excluding penny stocks, thin trading, options
 // that are unusually expensive for the stock, thinly traded options, and options with wide spreads.
@@ -162,6 +163,9 @@ pub struct Mover {
 
     // Its 5-minute bars from today's regular session so far
     pub bars: Vec<Bar>,
+
+    // The company behind it
+    pub company: Company,
 }
 
 // Derive figures from a mover's market data.
@@ -170,6 +174,19 @@ impl Mover {
     pub fn change_percent(&self) -> Option<f64> {
         change_percent(self.quote.close?, self.quote.last?)
     }
+}
+
+// This describes the company behind a stock as IBKR lists it, with an empty string for anything
+// IBKR leaves out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Company {
+    // The company's full name
+    pub name: String,
+
+    // Its industry, category, and subcategory, from broadest to narrowest
+    pub industry: String,
+    pub category: String,
+    pub subcategory: String,
 }
 
 // This is the trading of an ETF that tracks the broader market.
@@ -451,7 +468,7 @@ async fn check_candidate(
 }
 
 // Snapshot a stock's market data, find the option that bets against its move, requiring a tight
-// enough spread, and fetch the stock's bars so far today.
+// enough spread, and fetch the stock's bars so far today and the company behind it.
 async fn find_mover(
     client: &Client,
     contract: &Contract,
@@ -473,15 +490,43 @@ async fn find_mover(
     let option = options::find_option(client, contract, price, right).await?;
     let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
 
-    // Fetch the bars last, since they're only needed for the movers that qualify.
-    let bars = bars::todays_bars(client, contract, Timestamp::now()).await?;
+    // Fetch the bars and the company last, since they're only needed for the movers that qualify.
+    let (bars, company) = tokio::try_join!(
+        bars::todays_bars(client, contract, Timestamp::now()),
+        company(client, contract),
+    )?;
 
     Ok(Mover {
         contract: contract.clone(),
         quote,
         option,
         bars,
+        company,
     })
+}
+
+// Look up the name and industry of the company behind a stock. If IBKR finds no details for it,
+// they're all unknown.
+async fn company(client: &Client, contract: &Contract) -> Result<Company, Failure> {
+    let details = time::timeout(DETAILS_TIMEOUT, client.contract_details(contract).fetch())
+        .await
+        .map_err(|_| {
+            Failure::Unanswered(format!(
+                "its details didn't arrive within {} seconds",
+                DETAILS_TIMEOUT.as_secs(),
+            ))
+        })?
+        .map_err(|error| Failure::new("unable to look up its details", &error))?;
+
+    Ok(details
+        .into_iter()
+        .next()
+        .map_or_else(Company::default, |details| Company {
+            name: details.long_name,
+            industry: details.industry,
+            category: details.category,
+            subcategory: details.subcategory,
+        }))
 }
 
 // Accept an option if its spread is at most the maximum, or say how wide it is.
@@ -600,7 +645,7 @@ fn format_assessments<'a, E: Display>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Mover, SkippedMover, change_percent, format_assessments, format_movers,
+        Args, Company, Mover, SkippedMover, change_percent, format_assessments, format_movers,
         format_skipped, require_tight_spread, scanner_subscription, select_movers,
     };
     use crate::{
@@ -636,6 +681,7 @@ mod tests {
             quote,
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
             bars: Vec::new(),
+            company: Company::default(),
         }
     }
 
@@ -848,6 +894,7 @@ mod tests {
                 quote: Quote::default(),
                 option: quoted_put("AAPL", 1.0_f64, 3.0_f64),
                 bars: Vec::new(),
+                company: Company::default(),
             },
         ];
 
@@ -907,6 +954,7 @@ mod tests {
             quote: Quote::default(),
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
             bars: Vec::new(),
+            company: Company::default(),
         };
         let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));
 
