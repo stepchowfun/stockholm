@@ -29,11 +29,13 @@ Options:
   -h, --help                         Print help
 ```
 
-Use the `run` subcommand to start the trading bot, which tracks the account's orders and positions, streams quotes for every position and open order, and trades options on the picks of its daily screen:
+Use the `run` subcommand to start the trading bot:
 
 ```sh
 stockholm run
 ```
+
+Each weekday morning, the bot screens the market for the biggest movers and has an OpenAI model research each move and judge whether the market overreacted. It buys options that bet against the moves the model judged overreactions and sells them that afternoon. The model needs an API key in the `OPENAI_API_KEY` environment variable. The bot sells every option position in the account, so don't hold options of your own in an account it trades. Use `--dry-run` to log the orders instead of sending them.
 
 While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
 
@@ -41,23 +43,13 @@ While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To v
 ssh -L 8000:localhost:8000 user@server
 ```
 
-The bot also screens the market and assesses each mover, as `stockholm screen --assess` does, once when it starts and each weekday between 10:30 AM and noon Eastern, retrying every 5 minutes until a screen succeeds. The status page shows the latest results, whether a screen is in progress, and any errors. So the bot needs an API key in the `OPENAI_API_KEY` environment variable.
-
-After a screen that finishes in that window, the bot buys the options that bet against the moves the model judged overreactions with medium or high confidence. Each pick gets 20% of the account's equity with medium confidence and 40% with high confidence, all scaled down together if they add up to more than 40%. The bot buys as many contracts as each pick's share affords and skips a pick if one contract costs more. It only buys if the account has no option positions and no open orders of its own, so it never buys twice in a day. At 1:30 PM Eastern, it cancels the buys still open and starts selling every option position in the account, so don't hold options of your own in an account the bot trades. Each order is a limit order at the midpoint of the option's bid and ask, which the bot moves every 5 minutes as the midpoint changes, and it lasts until the market closes that day. A position that doesn't sell by then is sold the next afternoon. Use `--dry-run` to log the orders instead of sending them.
-
-Use the `screen` subcommand to list the biggest movers since the last market close.
-
-```sh
-stockholm screen
-```
-
-The screener skips stocks whose options have a wide bid-ask spread, so run it while the options market is open. Use `--max-option-spread` to set the widest spread to accept, as a percentage of the option's price.
-
-The `--assess` flag tells the screener to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, so that the move is more likely to partly reverse than to continue by 1:30 PM Eastern, when the bot sells. Along with each mover's prices, the model gets the company's name and industry and the 5-minute bars of the stock's trading so far that day, along with SPY's prices and bars, to show how the broader market is moving. This feature needs an API key in the `OPENAI_API_KEY` environment variable.
+Use the `screen` subcommand to list the biggest movers since the previous close, without trading. It looks at their options' quotes, so run it while the market is open. Add `--assess` to have the model judge each move, as the bot does:
 
 ```sh
 OPENAI_API_KEY=... stockholm screen --assess
 ```
+
+Run `stockholm help run` or `stockholm help screen` to see each subcommand's options.
 
 You'll also need to start an Interactive Brokers Gateway that Stockholm can talk to. You can run that in a Docker container via the provided `run_ib_gateway.sh` script:
 
