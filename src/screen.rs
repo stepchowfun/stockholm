@@ -1,6 +1,7 @@
 use crate::{
     SMART_EXCHANGE,
     assessment::{self, Assessment},
+    bars::{self, Bar},
     connection,
     options::{self, Failure, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
@@ -14,6 +15,7 @@ use ibapi::{
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
 };
+use jiff::Timestamp;
 use log::debug;
 use std::{error::Error, fmt::Display, io::Write};
 use tokio::time::{self, Duration};
@@ -36,6 +38,9 @@ const MIN_AVERAGE_OPTION_VOLUME_FILTER: &str = "avgOptVolumeAbove";
 // This scanner filter keeps only common stock, ruling out ETFs, ETNs, ADRs, REITs, and funds.
 const STOCK_TYPE_FILTER: &str = "stkTypes";
 const COMMON_STOCK: &str = "inc:CORP";
+
+// This ETF, which tracks the S&P 500, shows how the broader market is moving.
+const MARKET_SYMBOL: &str = "SPY";
 
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
@@ -138,6 +143,9 @@ pub struct Screen {
 
     // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
+
+    // How the broader market is moving
+    pub market: Market,
 }
 
 // This mover is one stock found by the screen.
@@ -151,10 +159,34 @@ pub struct Mover {
 
     // The option that bets against its move
     pub option: QuotedOption,
+
+    // Its 5-minute bars from today's regular session so far
+    pub bars: Vec<Bar>,
 }
 
 // Derive figures from a mover's market data.
 impl Mover {
+    // Compute the percentage change from the previous close to the last trade, if both are known.
+    pub fn change_percent(&self) -> Option<f64> {
+        change_percent(self.quote.close?, self.quote.last?)
+    }
+}
+
+// This is the trading of an ETF that tracks the broader market.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Market {
+    // The ETF
+    pub contract: Contract,
+
+    // A snapshot of its market data
+    pub quote: Quote,
+
+    // Its 5-minute bars from today's regular session so far
+    pub bars: Vec<Bar>,
+}
+
+// Derive figures from the ETF's market data.
+impl Market {
     // Compute the percentage change from the previous close to the last trade, if both are known.
     pub fn change_percent(&self) -> Option<f64> {
         change_percent(self.quote.close?, self.quote.last?)
@@ -216,7 +248,8 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
     if let Some(openai) = openai {
         std::io::stdout().flush()?;
         let movers = screen.gainers.iter().chain(&screen.losers);
-        let assessments = assessment::assess_all(&openai, &args.assessment, movers.clone()).await;
+        let assessments =
+            assessment::assess_all(&openai, &args.assessment, movers.clone(), &screen.market).await;
         print!("\n{}", format_assessments(movers.zip(assessments)));
     }
 
@@ -224,8 +257,8 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
 }
 
 // Find the stocks that rose and fell the most since the previous close among those that qualify
-// under the arguments, along with a snapshot of each one's market data and the option that bets
-// against its move.
+// under the arguments, along with a snapshot of each one's market data, its bars so far today, and
+// the option that bets against its move. Also find how the broader market is moving.
 pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error + Send + Sync>> {
     // Run both scans at once.
     let (gainers, losers) = tokio::try_join!(
@@ -238,15 +271,46 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
     let count = usize::from(args.count);
     let check =
         |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
-    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
+    let ((gainers, skipped_gainers), (losers, skipped_losers), market) = tokio::try_join!(
         select_movers(gainers, count, check(OptionRight::Put)),
         select_movers(losers, count, check(OptionRight::Call)),
+        market(client),
     )?;
 
     Ok(Screen {
         gainers,
         losers,
         skipped: [skipped_gainers, skipped_losers].concat(),
+        market,
+    })
+}
+
+// Snapshot the market data of the ETF that tracks the broader market, and fetch its bars so far
+// today.
+async fn market(client: &Client) -> Result<Market, String> {
+    let contract = Contract::stock(MARKET_SYMBOL).build();
+    let unable = |reason| format!("unable to check {MARKET_SYMBOL}: {reason}");
+    let (ticks, bars) = tokio::try_join!(
+        async {
+            client
+                .market_data(&contract)
+                .fetch_snapshot(SNAPSHOT_TIMEOUT)
+                .await
+                .map_err(|error| unable(format!("unable to quote it: {error}")))
+        },
+        async {
+            bars::todays_bars(client, &contract, Timestamp::now())
+                .await
+                .map_err(
+                    |(Failure::Unsuitable(reason) | Failure::Unanswered(reason))| unable(reason),
+                )
+        },
+    )?;
+
+    Ok(Market {
+        contract,
+        quote: Quote::from_ticks(&ticks),
+        bars,
     })
 }
 
@@ -386,8 +450,8 @@ async fn check_candidate(
     }
 }
 
-// Snapshot a stock's market data and find the option that bets against its move, requiring a tight
-// enough spread.
+// Snapshot a stock's market data, find the option that bets against its move, requiring a tight
+// enough spread, and fetch the stock's bars so far today.
 async fn find_mover(
     client: &Client,
     contract: &Contract,
@@ -409,10 +473,14 @@ async fn find_mover(
     let option = options::find_option(client, contract, price, right).await?;
     let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
 
+    // Fetch the bars last, since they're only needed for the movers that qualify.
+    let bars = bars::todays_bars(client, contract, Timestamp::now()).await?;
+
     Ok(Mover {
         contract: contract.clone(),
         quote,
         option,
+        bars,
     })
 }
 
@@ -567,6 +635,7 @@ mod tests {
             contract: Contract::stock(symbol).build(),
             quote,
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
+            bars: Vec::new(),
         }
     }
 
@@ -778,6 +847,7 @@ mod tests {
                 contract: Contract::stock("AAPL").build(),
                 quote: Quote::default(),
                 option: quoted_put("AAPL", 1.0_f64, 3.0_f64),
+                bars: Vec::new(),
             },
         ];
 
@@ -836,6 +906,7 @@ mod tests {
             contract: Contract::stock(symbol).build(),
             quote: Quote::default(),
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
+            bars: Vec::new(),
         };
         let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));
 

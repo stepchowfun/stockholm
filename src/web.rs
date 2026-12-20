@@ -771,6 +771,7 @@ mod tests {
                 contract: Contract::stock("A&B").build(),
                 quote,
                 option: quoted_put("A&B", 1.9_f64, 2.1_f64),
+                bars: Vec::new(),
             },
             assessment: Assessment {
                 verdict: Verdict::Overreacted,

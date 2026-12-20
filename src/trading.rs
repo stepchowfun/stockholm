@@ -483,6 +483,7 @@ mod tests {
                 contract: Contract::stock(symbol).build(),
                 quote: Quote::default(),
                 option: quoted_put(symbol, bid, ask),
+                bars: Vec::new(),
             },
             assessment: Assessment {
                 verdict,

@@ -1,7 +1,7 @@
 use crate::{
     assessment::{self, Assessment},
     market_hours::{DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time},
-    screen::{self, Mover, SkippedMover},
+    screen::{self, Market, Mover, SkippedMover},
     web::Failure,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
@@ -161,8 +161,8 @@ async fn screen_and_assess(
 
     // Assess both lists at once.
     let (gainers, losers) = tokio::join!(
-        assess_movers(openai, &args.assessment, screen.gainers),
-        assess_movers(openai, &args.assessment, screen.losers),
+        assess_movers(openai, &args.assessment, screen.gainers, &screen.market),
+        assess_movers(openai, &args.assessment, screen.losers, &screen.market),
     );
 
     // Succeed only if every assessment did.
@@ -189,8 +189,9 @@ async fn assess_movers(
     openai: &OpenAIClient<OpenAIConfig>,
     args: &assessment::Args,
     movers: Vec<Mover>,
+    market: &Market,
 ) -> Result<Vec<AssessedMover>, Vec<String>> {
-    let assessments = assessment::assess_all(openai, args, &movers).await;
+    let assessments = assessment::assess_all(openai, args, &movers, market).await;
 
     // Pair each mover with its assessment, collecting the failures.
     let mut assessed = Vec::new();

@@ -53,7 +53,7 @@ stockholm screen
 
 The screener skips stocks whose options have a wide bid-ask spread, so run it while the options market is open. Use `--max-option-spread` to set the widest spread to accept, as a percentage of the option's price.
 
-The `--assess` flag tells the screener to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, so that the move is more likely to partly reverse than to continue by 1:30 PM Eastern, when the bot sells. This feature needs an API key in the `OPENAI_API_KEY` environment variable.
+The `--assess` flag tells the screener to have an OpenAI model research the news behind each move on the web and judge whether the market overreacted, so that the move is more likely to partly reverse than to continue by 1:30 PM Eastern, when the bot sells. Along with each mover's prices, the model gets the 5-minute bars of its trading so far that day, and the same for SPY, to show how the broader market is moving. This feature needs an API key in the `OPENAI_API_KEY` environment variable.
 
 ```sh
 OPENAI_API_KEY=... stockholm screen --assess
