@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-19
+
+### Added
+
+- The log now records the OpenAI response ID of each assessment at the debug level, which OpenAI's API accepts to show the request and the response later. With `LOG_LEVEL=trace`, it also records the full request.
+
 ## [0.4.4] - 2026-12-19
 
 ### Added
