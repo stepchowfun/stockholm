@@ -14,6 +14,7 @@ use async_openai::{
 use clap::{Args as ClapArgs, ValueEnum};
 use futures::future::join_all;
 use jiff::Timestamp;
+use log::{debug, trace};
 use serde::Deserialize;
 use std::{env, error::Error, fmt};
 use tokio::time::{self, Duration};
@@ -217,11 +218,16 @@ pub async fn assess(
     mover: &Mover,
     market: &Market,
 ) -> Result<Assessment, Box<dyn Error + Send + Sync>> {
+    // Log the request only when the most detailed logs are wanted, since it's long.
+    let symbol = &mover.contract.symbol;
+    let input = assessment_request(mover, market, Timestamp::now());
+    trace!("The request to assess {symbol}:\n{input}");
+
     // Let the model search the web as much as it needs, then require an answer in the schema.
     let request = CreateResponseArgs::default()
         .model(args.model.clone())
         .instructions(INSTRUCTIONS)
-        .input(assessment_request(mover, market, Timestamp::now()))
+        .input(input)
         .tools(vec![Tool::WebSearch(WebSearchTool::default())])
         .reasoning(
             ReasoningArgs::default()
@@ -237,7 +243,6 @@ pub async fn assess(
         .build()?;
 
     // Wait for the research and the answer, giving up if they take too long.
-    let symbol = &mover.contract.symbol;
     let response = time::timeout(ASSESSMENT_TIMEOUT, client.responses().create(request))
         .await
         .map_err(|_| {
@@ -246,6 +251,12 @@ pub async fn assess(
                 ASSESSMENT_TIMEOUT.as_secs(),
             )
         })??;
+
+    // Log the response's ID, which OpenAI's API accepts to show the request and the response later.
+    debug!(
+        "The assessment of {symbol} is OpenAI response {}.",
+        response.id,
+    );
 
     // Read the answer, which a refusal or an incomplete response lacks.
     let text = response.output_text().ok_or_else(|| {
