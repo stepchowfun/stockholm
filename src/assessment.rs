@@ -1,6 +1,7 @@
 use crate::{
+    bars::Bar,
     market_hours::{SELL_START_TIME, eastern_time},
-    screen::Mover,
+    screen::{Market, Mover},
 };
 use async_openai::{
     Client,
@@ -199,8 +200,14 @@ pub async fn assess_all<'a>(
     client: &Client<OpenAIConfig>,
     args: &Args,
     movers: impl IntoIterator<Item = &'a Mover>,
+    market: &Market,
 ) -> Vec<Result<Assessment, Box<dyn Error + Send + Sync>>> {
-    join_all(movers.into_iter().map(|mover| assess(client, args, mover))).await
+    join_all(
+        movers
+            .into_iter()
+            .map(|mover| assess(client, args, mover, market)),
+    )
+    .await
 }
 
 // Have the model research the news behind a mover's move and judge whether the market overreacted.
@@ -208,12 +215,13 @@ pub async fn assess(
     client: &Client<OpenAIConfig>,
     args: &Args,
     mover: &Mover,
+    market: &Market,
 ) -> Result<Assessment, Box<dyn Error + Send + Sync>> {
     // Let the model search the web as much as it needs, then require an answer in the schema.
     let request = CreateResponseArgs::default()
         .model(args.model.clone())
         .instructions(INSTRUCTIONS)
-        .input(assessment_request(mover, Timestamp::now()))
+        .input(assessment_request(mover, market, Timestamp::now()))
         .tools(vec![Tool::WebSearch(WebSearchTool::default())])
         .reasoning(
             ReasoningArgs::default()
@@ -249,22 +257,25 @@ pub async fn assess(
     Ok(parse_assessment(&text)?)
 }
 
-// Ask for an assessment of a mover: describe its move, saying so when a figure is unknown, and
-// explain what to research, how to judge the move, and what to answer with.
-fn assessment_request(mover: &Mover, now: Timestamp) -> String {
+// Ask for an assessment of a mover: describe its move and the broader market's, saying so when a
+// figure is unknown, and explain what to research, how to judge the move, and what to answer with.
+fn assessment_request(mover: &Mover, market: &Market, now: Timestamp) -> String {
     // Fill in the figures for the template.
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
+    let change = |change: Option<f64>| figure(change.map(|change| format!("{change:+.2}%")));
     let symbol = &mover.contract.symbol;
+    let market_symbol = &market.contract.symbol;
     let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
     let sell_time = SELL_START_TIME.strftime("%-I:%M %p");
     let previous_close = price(mover.quote.close);
     let last_price = price(mover.quote.last);
-    let change = figure(
-        mover
-            .change_percent()
-            .map(|change| format!("{change:+.2}%")),
-    );
+    let mover_change = change(mover.change_percent());
+    let bars = format_bars(&mover.bars);
+    let market_previous_close = price(market.quote.close);
+    let market_last_price = price(market.quote.last);
+    let market_change = change(market.change_percent());
+    let market_bars = format_bars(&market.bars);
 
     format!(
         "\
@@ -272,7 +283,23 @@ Assess the move in {symbol}. It's {time} Eastern.
 
 Previous close: {previous_close}
 Last price: {last_price}
-Change since the previous close: {change}
+Change since the previous close: {mover_change}
+
+{symbol}'s 5-minute bars from today's regular session, in Eastern time:
+{bars}
+
+For the broader market, here's how {market_symbol}, an ETF that tracks the S&P 500, is trading.
+
+Previous close: {market_previous_close}
+Last price: {market_last_price}
+Change since the previous close: {market_change}
+
+{market_symbol}'s 5-minute bars from today's regular session, in Eastern time:
+{market_bars}
+
+The last bar of each may still be in progress. Use the bars to see the current price, the size of \
+any gap at the open, how the move has developed since, and the volume behind it, but not to read \
+chart patterns, which rarely predict anything.
 
 Use web search to find the news or events that drove the move, such as earnings, guidance, company \
 announcements, filings, analyst actions, or sector and macroeconomic news. Then judge whether the \
@@ -297,6 +324,27 @@ based on, naming the specific facts you relied on.",
     )
 }
 
+// Format bars as a table, one bar per line, or say there are none yet.
+fn format_bars(bars: &[Bar]) -> String {
+    if bars.is_empty() {
+        return "None yet".to_owned();
+    }
+    let mut lines = vec!["Time Open High Low Close Volume".to_owned()];
+    for bar in bars {
+        lines.push(format!(
+            "{} {:.2} {:.2} {:.2} {:.2} {}",
+            bar.start.strftime("%H:%M"),
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            bar.volume
+                .map_or_else(|| "unknown".to_owned(), |volume| format!("{volume:.0}")),
+        ));
+    }
+    lines.join("\n")
+}
+
 // Parse the model's answer, which follows the schema.
 fn parse_assessment(text: &str) -> serde_json::Result<Assessment> {
     serde_json::from_str(text)
@@ -307,10 +355,14 @@ mod tests {
     use super::{
         Args, Assessment, Confidence, Effort, SCHEMA, Verdict, assessment_request, parse_assessment,
     };
-    use crate::{options::tests::quoted_put, screen::Mover};
+    use crate::{
+        bars::Bar,
+        options::tests::quoted_put,
+        screen::{Market, Mover},
+    };
     use clap::Parser;
     use ibapi::{contracts::Contract, market_data::realtime::Quote};
-    use jiff::Timestamp;
+    use jiff::{Timestamp, civil::date};
 
     // This parser exposes the assessment arguments for focused tests.
     #[derive(Parser)]
@@ -349,11 +401,25 @@ mod tests {
         );
     }
 
+    // Make a 5-minute bar that starts at the given Eastern time on 2026-12-14.
+    fn bar(hour: i8, minute: i8, prices: [f64; 4], volume: Option<f64>) -> Bar {
+        let [open, high, low, close] = prices;
+        Bar {
+            start: date(2026, 12, 14).at(hour, minute, 0, 0),
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
     #[test]
     fn describe_known_figures() {
-        // Confirm the request names the stock and gives the time in Eastern time, the prices, and
-        // the change since the close, then asks about the window until the bot sells. The whole
-        // request is spelled out, so this shows exactly what the model is asked.
+        // Confirm the request names the stock and gives the time in Eastern time, the prices, the
+        // change since the close, and the bars, then the same for the broader market, and asks
+        // about the window until the bot sells. The whole request is spelled out, so this shows
+        // exactly what the model is asked.
         let mut quote = Quote::default();
         quote.last = Some(112.0_f64);
         quote.close = Some(100.0_f64);
@@ -361,16 +427,59 @@ mod tests {
             contract: Contract::stock("NVDA").build(),
             quote,
             option: quoted_put("NVDA", 1.9_f64, 2.1_f64),
+            bars: vec![
+                bar(
+                    9,
+                    30,
+                    [108.0_f64, 113.5_f64, 107.2_f64, 112.8_f64],
+                    Some(2_500_000.0_f64),
+                ),
+                bar(
+                    9,
+                    35,
+                    [112.8_f64, 113.0_f64, 111.6_f64, 112.0_f64],
+                    Some(1_200_000.0_f64),
+                ),
+            ],
+        };
+        let mut market_quote = Quote::default();
+        market_quote.last = Some(603.0_f64);
+        market_quote.close = Some(600.0_f64);
+        let market = Market {
+            contract: Contract::stock("SPY").build(),
+            quote: market_quote,
+            bars: vec![bar(
+                9,
+                30,
+                [601.0_f64, 602.0_f64, 600.5_f64, 601.5_f64],
+                None,
+            )],
         };
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
         assert_eq!(
-            assessment_request(&mover, now),
+            assessment_request(&mover, &market, now),
             concat!(
                 "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
                 "Previous close: $100.00\n",
                 "Last price: $112.00\n",
                 "Change since the previous close: +12.00%\n\n",
+                "NVDA's 5-minute bars from today's regular session, in Eastern time:\n",
+                "Time Open High Low Close Volume\n",
+                "09:30 108.00 113.50 107.20 112.80 2500000\n",
+                "09:35 112.80 113.00 111.60 112.00 1200000\n\n",
+                "For the broader market, here's how SPY, an ETF that tracks the S&P 500, is ",
+                "trading.\n\n",
+                "Previous close: $600.00\n",
+                "Last price: $603.00\n",
+                "Change since the previous close: +0.50%\n\n",
+                "SPY's 5-minute bars from today's regular session, in Eastern time:\n",
+                "Time Open High Low Close Volume\n",
+                "09:30 601.00 602.00 600.50 601.50 unknown\n\n",
+                "The last bar of each may still be in progress. Use the bars to see the current ",
+                "price, the size of any gap at the open, how the move has developed since, and ",
+                "the volume behind it, but not to read chart patterns, which rarely predict ",
+                "anything.\n\n",
                 "Use web search to find the news or events that drove the move, such as earnings, ",
                 "guidance, company announcements, filings, analyst actions, or sector and ",
                 "macroeconomic news. Then judge whether the market overreacted: whether the move ",
@@ -397,20 +506,38 @@ mod tests {
 
     #[test]
     fn describe_unknown_figures() {
-        // Confirm figures missing from the quote are called unknown rather than left out.
+        // Confirm figures missing from the quotes are called unknown rather than left out, and that
+        // the request says when there are no bars yet.
         let mover = Mover {
             contract: Contract::stock("AAPL").build(),
             quote: Quote::default(),
             option: quoted_put("AAPL", 1.9_f64, 2.1_f64),
+            bars: Vec::new(),
+        };
+        let market = Market {
+            contract: Contract::stock("SPY").build(),
+            quote: Quote::default(),
+            bars: Vec::new(),
         };
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 
-        assert!(assessment_request(&mover, now).starts_with(concat!(
-            "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
-            "Previous close: unknown\n",
-            "Last price: unknown\n",
-            "Change since the previous close: unknown\n\n",
-        )));
+        assert!(
+            assessment_request(&mover, &market, now).starts_with(concat!(
+                "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
+                "Previous close: unknown\n",
+                "Last price: unknown\n",
+                "Change since the previous close: unknown\n\n",
+                "AAPL's 5-minute bars from today's regular session, in Eastern time:\n",
+                "None yet\n\n",
+                "For the broader market, here's how SPY, an ETF that tracks the S&P 500, is ",
+                "trading.\n\n",
+                "Previous close: unknown\n",
+                "Last price: unknown\n",
+                "Change since the previous close: unknown\n\n",
+                "SPY's 5-minute bars from today's regular session, in Eastern time:\n",
+                "None yet\n\n",
+            )),
+        );
     }
 
     #[test]
