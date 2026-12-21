@@ -6,7 +6,7 @@ use ibapi::{
     market_data::realtime::Quote,
 };
 use jiff::{Timestamp, civil::Date};
-use log::info;
+use log::{debug, info};
 use std::ops::RangeInclusive;
 use tokio::time::{self, Duration};
 
@@ -29,6 +29,10 @@ const NO_CONTRACT_CODE: i32 = 200;
 // IBKR completes a snapshot in about 11 seconds.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Take up to this many snapshots of an option until one has a bid and an ask. IBKR ends a snapshot
+// with whatever arrived in time, so one without them doesn't mean the option has none.
+const SNAPSHOT_ATTEMPTS: usize = 2;
 
 // This option has both a bid and an ask.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,16 +118,26 @@ pub async fn find_option(
             ))
         })?;
 
-    // Quote the option closest to the stock's price for each expiration at once.
-    let strikes = closest_strikes(&chain.strikes, price);
-    let quoted = join_all(expirations.into_iter().map(|expiration| {
+    // Quote the option closest to the stock's price for each expiration at once. Log the ones that
+    // fail, since they're otherwise forgotten if another one works.
+    let strikes = &closest_strikes(&chain.strikes, price);
+    let quoted = join_all(expirations.into_iter().map(|expiration| async move {
         quote_option(
             client,
             stock,
             &chain.trading_class,
             expiration,
             right,
-            &strikes,
+            strikes,
+        )
+        .await
+        .inspect_err(
+            |(Failure::Unsuitable(reason) | Failure::Unanswered(reason))| {
+                info!(
+                    "Dropped the {expiration} expiration for {}: {reason}.",
+                    stock.symbol,
+                );
+            },
         )
     }))
     .await;
@@ -200,24 +214,34 @@ async fn quote_option(
         ))
     })?;
 
-    // Quote the option, keeping a record of its spread in the log.
+    // Quote the option, keeping a record of its spread in the log. If a snapshot has no usable bid
+    // and ask, log what it does have, which tells a quote that never arrived from an empty one.
     let name = option_name(&contract);
-    let ticks = client
-        .market_data(&contract)
-        .fetch_snapshot(SNAPSHOT_TIMEOUT)
-        .await
-        .map_err(|error| Failure::new(&format!("unable to quote the {name}"), &error))?;
-    let option = QuotedOption::new(contract, &Quote::from_ticks(&ticks))
-        .ok_or_else(|| Failure::Unsuitable(format!("the {name} has no bid or no ask")))?;
-    info!(
-        "The {} {name} is ${:.2} bid, ${:.2} ask, a {:.1}% spread.",
-        stock.symbol,
-        option.bid,
-        option.ask,
-        option.spread_percent(),
-    );
+    for _ in 0..SNAPSHOT_ATTEMPTS {
+        let ticks = client
+            .market_data(&contract)
+            .fetch_snapshot(SNAPSHOT_TIMEOUT)
+            .await
+            .map_err(|error| Failure::new(&format!("unable to quote the {name}"), &error))?;
+        if let Some(option) = QuotedOption::new(contract.clone(), &Quote::from_ticks(&ticks)) {
+            info!(
+                "The {} {name} is ${:.2} bid, ${:.2} ask, a {:.1}% spread.",
+                stock.symbol,
+                option.bid,
+                option.ask,
+                option.spread_percent(),
+            );
+            return Ok(option);
+        }
+        debug!(
+            "A snapshot of the {} {name} has no bid or no ask: {ticks:?}",
+            stock.symbol,
+        );
+    }
 
-    Ok(option)
+    Err(Failure::Unsuitable(format!(
+        "the {name} has no bid or no ask",
+    )))
 }
 
 // Wait for a stock's option listings, describing what went wrong if they don't arrive.

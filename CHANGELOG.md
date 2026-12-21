@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.8] - 2026-12-21
+
+### Changed
+
+- The screen now takes a second snapshot of an option if the first has no bid or no ask, since IBKR can end a snapshot before they arrive.
+- The log now says which expirations the screen drops for each stock and why. At the debug level, it also shows what IBKR sent for an option without a bid or an ask.
+
 ## [0.4.7] - 2026-12-21
 
 ### Changed
