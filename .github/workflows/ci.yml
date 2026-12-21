@@ -262,7 +262,8 @@ jobs:
           'artifacts/stockholm-x86_64-apple-darwin' \
           'artifacts/stockholm-aarch64-apple-darwin' \
           'artifacts/stockholm-x86_64-pc-windows-msvc.exe' \
-          'artifacts/stockholm-aarch64-pc-windows-msvc.exe'
+          'artifacts/stockholm-aarch64-pc-windows-msvc.exe' \
+          'man/stockholm.1'
         echo "Created release v$VERSION."
     - uses: stepchowfun/toast/.github/actions/toast@main
       with:

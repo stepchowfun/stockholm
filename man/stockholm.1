@@ -1,0 +1,59 @@
+.TH STOCKHOLM 1 "2026-12-21" "Stockholm"
+.SH NAME
+stockholm \- run an algorithmic trading bot or screen for stock movers
+.SH SYNOPSIS
+.B stockholm
+.RI [ options ]
+.RI [ command ]
+.SH DESCRIPTION
+.B stockholm
+connects to Interactive Brokers Trader Workstation or IB Gateway to run a
+trading bot or screen US common stocks for the largest moves since the
+previous close.
+.SH COMMANDS
+.TP
+.B run
+Run the trading bot.
+This is the default command.
+It serves a local status page at 127.0.0.1:8000 by default.
+The bot trades options and can sell existing option positions in the account.
+Pass
+.B \-\-dry\-run
+to log order actions without sending them.
+.TP
+.B screen
+List stock movers without trading.
+Pass
+.B \-\-assess
+to have an OpenAI model assess the moves.
+.TP
+.BI "help " command
+Show the options for the given command.
+.SH OPTIONS
+.TP
+.BI "\-\-ib\-address " ADDRESS
+Set the address of the broker API.
+The default is 127.0.0.1:4001.
+.TP
+.BI "\-\-ib\-client\-id " ID
+Set the broker API client ID.
+The default is 100.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the version and exit.
+.SH ENVIRONMENT
+.TP
+.B OPENAI_API_KEY
+The API key used for assessments by the trading bot and by
+.BR "stockholm screen \-\-assess" .
+.SH EXAMPLES
+Run the trading bot in dry-run mode.
+.PP
+.B stockholm run \-\-dry\-run
+.SH SEE ALSO
+.UR https://github.com/stepchowfun/stockholm
+Stockholm documentation
+.UE
