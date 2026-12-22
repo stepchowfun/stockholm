@@ -91,10 +91,8 @@ impl Drop for InProgress<'_> {
     }
 }
 
-// Say whether a screen should start: never within the retry delay of a failure, and otherwise right
-// away if none has succeeded since the bot started, so there are results to look at, or on a
-// weekday within the screening window, if none has succeeded since the window opened that day. So a
-// screen at startup earlier that day doesn't take the place of the day's screen in the window.
+// Say whether a screen should start: only on a weekday within the screening window, if none has
+// succeeded since the window opened that day, and never within the retry delay of a failure.
 fn screen_due(
     now: Timestamp,
     last_success: Option<Timestamp>,
@@ -103,15 +101,14 @@ fn screen_due(
     if last_failure.is_some_and(|last_failure| now < last_failure + RETRY_DELAY) {
         return false;
     }
-    let Some(last_success) = last_success else {
-        return true;
-    };
     let now = eastern_time(now);
 
     !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
         && now.time() >= DAILY_SCREEN_START_TIME
         && now.time() < DAILY_SCREEN_END_TIME
-        && eastern_time(last_success) < now.date().to_datetime(DAILY_SCREEN_START_TIME)
+        && last_success.is_none_or(|last_success| {
+            eastern_time(last_success) < now.date().to_datetime(DAILY_SCREEN_START_TIME)
+        })
 }
 
 // Screen the market and assess every mover, marking the screen as in progress until it's over, and
@@ -227,10 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn due_at_startup() {
-        // Screen right away without a success since the bot started, even outside the window on
-        // a weekend, at 10:45 ET on Saturday, 2026-08-08.
-        assert!(screen_due(at(1_786_200_300_i64), None, None));
+    fn due_only_within_the_window_without_a_success() {
+        // Without a success since the bot started, include 10:30 ET and exclude 12:00 ET on Monday,
+        // 2026-08-10, and exclude 10:45 ET on Saturday, 2026-08-08.
+        assert!(!screen_due(at(1_786_372_199_i64), None, None));
+        assert!(screen_due(at(1_786_372_200_i64), None, None));
+        assert!(screen_due(at(1_786_377_599_i64), None, None));
+        assert!(!screen_due(at(1_786_377_600_i64), None, None));
+        assert!(!screen_due(at(1_786_200_300_i64), None, None));
     }
 
     #[test]
@@ -259,17 +260,18 @@ mod tests {
 
     #[test]
     fn not_due_after_a_success_in_the_window() {
-        // Exclude 10:45 ET on Monday, 2026-08-10, after a success at 10:35 ET, but not after a
-        // success at startup at 9:00 ET, before the window opened.
-        let now = at(1_786_373_100_i64);
-        assert!(!screen_due(now, Some(at(1_786_372_500_i64)), None));
-        assert!(screen_due(now, Some(at(1_786_366_800_i64)), None));
+        // Exclude 10:45 ET on Monday, 2026-08-10, after a success at 10:35 ET.
+        assert!(!screen_due(
+            at(1_786_373_100_i64),
+            Some(at(1_786_372_500_i64)),
+            None,
+        ));
     }
 
     #[test]
     fn not_due_within_the_retry_delay_of_a_failure() {
-        // Wait 5 minutes after a failure at 10:40 ET on Monday, 2026-08-10, within the window, and
-        // after a failure at startup.
+        // Wait 5 minutes after a failure at 10:40 ET on Monday, 2026-08-10, with and without an
+        // earlier success.
         let failure = Some(at(1_786_372_800_i64));
         assert!(!screen_due(at(1_786_373_099_i64), Some(friday()), failure));
         assert!(screen_due(at(1_786_373_100_i64), Some(friday()), failure));
