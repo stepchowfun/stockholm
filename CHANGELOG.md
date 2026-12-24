@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-24
+
+### Changed
+
+- The bot sells what it bought for 3% more than it paid, rather than 5%, before it falls back to the ask 20 minutes later. In recent option quotes, 5% was rarely reached in that time.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added
