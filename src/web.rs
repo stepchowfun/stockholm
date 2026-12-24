@@ -672,7 +672,7 @@ mod tests {
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
-    use jiff::ZonedDateTime;
+    use jiff::{ZonedDateTime, civil::date};
     use std::{
         collections::BTreeMap,
         io::{self, Read, Write},
@@ -1254,6 +1254,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
                 skipped: vec![SkippedMover {
@@ -1315,6 +1316,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
                 gainers: vec![],
                 losers: vec![],
                 skipped: vec![],
@@ -1345,6 +1347,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
+                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
                 skipped: vec![],

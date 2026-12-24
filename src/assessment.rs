@@ -1,6 +1,6 @@
 use crate::{
     bars::Bar,
-    market_hours::{SELL_START_TIME, eastern_time},
+    market_hours::eastern_time,
     screen::{Market, Mover},
 };
 use async_openai::{
@@ -13,7 +13,7 @@ use async_openai::{
 };
 use clap::{Args as ClapArgs, ValueEnum};
 use futures::future::join_all;
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::DateTime};
 use log::{debug, trace};
 use serde::Deserialize;
 use std::{env, error::Error, fmt};
@@ -207,11 +207,12 @@ pub async fn assess_all<'a>(
     args: &Args,
     movers: impl IntoIterator<Item = &'a Mover>,
     market: &Market,
+    sell_at: DateTime,
 ) -> Vec<Result<Assessment, Box<dyn Error + Send + Sync>>> {
     join_all(
         movers
             .into_iter()
-            .map(|mover| assess(client, args, mover, market)),
+            .map(|mover| assess(client, args, mover, market, sell_at)),
     )
     .await
 }
@@ -222,10 +223,11 @@ pub async fn assess(
     args: &Args,
     mover: &Mover,
     market: &Market,
+    sell_at: DateTime,
 ) -> Result<Assessment, Box<dyn Error + Send + Sync>> {
     // Log the request only when the most detailed logs are wanted, since it's long.
     let symbol = &mover.contract.symbol;
-    let input = assessment_request(mover, market, Timestamp::now());
+    let input = assessment_request(mover, market, sell_at, Timestamp::now());
     trace!("The request to assess {symbol}:\n{input}");
 
     // Let the model search the web as much as it needs, then require an answer in the schema.
@@ -276,7 +278,7 @@ pub async fn assess(
 // Ask for an assessment of a mover: name the company, describe its move and the broader market's,
 // saying so when anything is unknown, and explain what to research, how to judge the move, and what
 // to answer with.
-fn assessment_request(mover: &Mover, market: &Market, now: Timestamp) -> String {
+fn assessment_request(mover: &Mover, market: &Market, sell_at: DateTime, now: Timestamp) -> String {
     // Fill in the figures for the template.
     let figure = |value: Option<String>| value.unwrap_or_else(|| "unknown".to_owned());
     let price = |price: Option<f64>| figure(price.map(|price| format!("${price:.2}")));
@@ -300,7 +302,7 @@ fn assessment_request(mover: &Mover, market: &Market, now: Timestamp) -> String 
     };
     let market_symbol = &market.contract.symbol;
     let time = eastern_time(now).strftime("%Y-%m-%d %H:%M");
-    let sell_time = SELL_START_TIME.strftime("%-I:%M %p");
+    let sell_time = sell_at.strftime("%-I:%M %p");
     let previous_close = price(mover.quote.close);
     let last_price = price(mover.quote.last);
     let mover_change = change(mover.change_percent());
@@ -511,10 +513,11 @@ mod tests {
                 None,
             )],
         };
+        let sell_at = date(2026, 12, 14).at(15, 30, 0, 0);
         let now = "2026-12-14T15:15:00Z".parse::<Timestamp>().unwrap();
 
         assert_eq!(
-            assessment_request(&mover, &market, now),
+            assessment_request(&mover, &market, sell_at, now),
             concat!(
                 "Assess the move in NVDA. It's 2026-12-14 10:15 Eastern.\n\n",
                 "Company: NVIDIA CORP\n",
@@ -544,17 +547,17 @@ mod tests {
                 "time, since articles about earlier days often rank highly, and take the current ",
                 "price from the bars rather than from prices quoted in articles. Then judge ",
                 "whether the market overreacted: whether the move is larger than the news ",
-                "justifies, so that a partial reversal between now and 1:30 PM Eastern today is ",
-                "more likely than a continuation. The trader sells at 1:30 PM, so judge only that ",
+                "justifies, so that a partial reversal between now and 3:30 PM Eastern today is ",
+                "more likely than a continuation. The trader sells at 3:30 PM, so judge only that ",
                 "window, not the rest of the session or later days. ",
                 "Weigh the size of the move against the substance of the news, how much of the ",
                 "news was already expected, how much the stock usually moves over a few hours, ",
                 "how its peers and the broader market are moving, and any events scheduled before ",
-                "1:30 PM that could move the stock, such as economic data, speeches, or company ",
+                "3:30 PM that could move the stock, such as economic data, speeches, or company ",
                 "events.\n\n",
                 "If you can't find a clear catalyst, say so, and judge whether a move of that ",
-                "size without clear news is likely to hold until 1:30 PM.\n\n",
-                "Also estimate the price at which NVDA will trade at 1:30 PM Eastern today.\n\n",
+                "size without clear news is likely to hold until 3:30 PM.\n\n",
+                "Also estimate the price at which NVDA will trade at 3:30 PM Eastern today.\n\n",
                 "Rate your confidence in the verdict as follows:\n",
                 "- High: the evidence clearly supports it, either with a clear catalyst and a ",
                 "move clearly out of proportion to the news or clearly in line with it, or with a ",
@@ -591,10 +594,11 @@ mod tests {
             quote: Quote::default(),
             bars: Vec::new(),
         };
+        let sell_at = date(2026, 7, 1).at(15, 30, 0, 0);
         let now = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap();
 
         assert!(
-            assessment_request(&mover, &market, now).starts_with(concat!(
+            assessment_request(&mover, &market, sell_at, now).starts_with(concat!(
                 "Assess the move in AAPL. It's 2026-07-01 10:00 Eastern.\n\n",
                 "Company: unknown\n",
                 "Industry: unknown\n",

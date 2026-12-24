@@ -3,6 +3,7 @@ use crate::{
     assessment::{self, Assessment},
     bars::{self, Bar},
     connection,
+    market_hours::todays_sell_start,
     options::{self, Failure, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
@@ -40,7 +41,7 @@ const STOCK_TYPE_FILTER: &str = "stkTypes";
 const COMMON_STOCK: &str = "inc:CORP";
 
 // This ETF, which tracks the S&P 500, shows how the broader market is moving.
-const MARKET_SYMBOL: &str = "SPY";
+pub const MARKET_SYMBOL: &str = "SPY";
 
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
@@ -263,10 +264,17 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
 
     // Assess every mover at once, if asked, after showing the lists, since the research is slow.
     if let Some(openai) = openai {
+        let sell_at = todays_sell_start(&client, Timestamp::now()).await?;
         std::io::stdout().flush()?;
         let movers = screen.gainers.iter().chain(&screen.losers);
-        let assessments =
-            assessment::assess_all(&openai, &args.assessment, movers.clone(), &screen.market).await;
+        let assessments = assessment::assess_all(
+            &openai,
+            &args.assessment,
+            movers.clone(),
+            &screen.market,
+            sell_at,
+        )
+        .await;
         print!("\n{}", format_assessments(movers.zip(assessments)));
     }
 
