@@ -2,8 +2,8 @@ use crate::{
     assessment::{Confidence, Verdict},
     daily_screen::{AssessedMover, DailyScreen},
     market_hours::{
-        DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, MARKET_CLOSE_TIME, SELL_START_TIME,
-        eastern_time,
+        DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, SELLING_DURATION, eastern_time,
+        usual_sell_start,
     },
     run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, contract_name, smart_routed},
 };
@@ -12,7 +12,10 @@ use ibapi::{
     contracts::{Contract, SecurityType},
     orders::TimeInForce,
 };
-use jiff::{SignedDuration, Timestamp, civil::Weekday};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{DateTime, Weekday},
+};
 use log::info;
 use std::{collections::BTreeMap, error::Error};
 use tokio::sync::{RwLock, watch};
@@ -53,9 +56,9 @@ struct NewOrder {
     limit: f64,
 }
 
-// Buy options after the day's screen, sell them from the afternoon on, and keep every open order at
-// the midpoint of its option's bid and ask. Nothing happens until the initial snapshot of positions
-// has arrived and the account's orders and positions have settled.
+// Buy options after the day's screen, sell them before the market closes, and keep every open order
+// at the midpoint of its option's bid and ask. Nothing happens until the initial snapshot of
+// positions has arrived and the account's orders and positions have settled.
 pub async fn trade(
     client: &Client,
     shared_state: &RwLock<SharedState>,
@@ -64,7 +67,7 @@ pub async fn trade(
 ) -> Result<(), Box<dyn Error>> {
     // Decide what to do under one lock.
     let now = Timestamp::now();
-    let selling = selling_time(now);
+    let selling = selling_time(sell_start(&daily_screen.borrow(), now), now);
     let (cancellations, price_changes, new_orders) = {
         let shared_state = shared_state.read().await;
         let broker_state = &shared_state.broker;
@@ -119,19 +122,31 @@ pub async fn trade(
 
 // Say whether a screen that finished at one moment can be traded on at another: only if it finished
 // in that weekday's screening window, and only until it's time to sell.
-fn buying_time(screened_at: Timestamp, now: Timestamp) -> bool {
+fn buying_time(screened_at: Timestamp, sell_at: DateTime, now: Timestamp) -> bool {
     let (screened_at, now) = (eastern_time(screened_at), eastern_time(now));
     !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
         && screened_at.date() == now.date()
         && (DAILY_SCREEN_START_TIME..DAILY_SCREEN_END_TIME).contains(&screened_at.time())
-        && now.time() < SELL_START_TIME
+        && now < sell_at
 }
 
-// Say whether it's time to sell: on a weekday afternoon, until the market closes.
-fn selling_time(now: Timestamp) -> bool {
+// Get when to start selling today from the day's screen. Without one, as after a restart at 2 PM,
+// assume the market closes at its usual time, so the bot still sells what it holds.
+fn sell_start(daily_screen: &DailyScreen, now: Timestamp) -> DateTime {
+    let today = eastern_time(now).date();
+    daily_screen
+        .last_success
+        .as_ref()
+        .map(|result| result.sell_at.datetime())
+        .filter(|sell_at| sell_at.date() == today)
+        .unwrap_or_else(|| usual_sell_start(today))
+}
+
+// Say whether it's time to sell: on a weekday, from the given time until the market closes.
+fn selling_time(sell_at: DateTime, now: Timestamp) -> bool {
     let now = eastern_time(now);
     !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
-        && (SELL_START_TIME..MARKET_CLOSE_TIME).contains(&now.time())
+        && (sell_at..sell_at + SELLING_DURATION).contains(&now)
 }
 
 // Plan the buys for the latest screen, once per screen, if it can be traded on now. So the bot
@@ -150,7 +165,8 @@ fn plan_screen_buys(
         return Vec::new();
     };
     let screened_at = result.at.timestamp();
-    if *traded_screen == Some(screened_at) || !buying_time(screened_at, now) {
+    let sell_at = result.sell_at.datetime();
+    if *traded_screen == Some(screened_at) || !buying_time(screened_at, sell_at, now) {
         return Vec::new();
     }
     let Some(equity) = equity else {
@@ -449,7 +465,7 @@ async fn send_limit_order(
 mod tests {
     use super::{
         NewOrder, buying_time, limit_price, plan_buys, plan_price_changes, plan_screen_buys,
-        plan_sells, selling_time,
+        plan_sells, sell_start, selling_time,
     };
     use crate::{
         assessment::{Assessment, Confidence, Verdict},
@@ -462,7 +478,7 @@ mod tests {
         contracts::{Contract, SecurityType},
         market_data::realtime::Quote,
     };
-    use jiff::Timestamp;
+    use jiff::{Timestamp, civil::date};
     use std::collections::BTreeMap;
 
     // Parse a moment with its offset from UTC.
@@ -564,31 +580,77 @@ mod tests {
     #[test]
     fn buy_only_after_a_screen_in_the_window() {
         // Trade on a screen from this weekday's window until it's time to sell.
-        let screened_at = at("2026-12-17T10:32:00-05:00");
-        assert!(buying_time(screened_at, at("2026-12-17T10:33:00-05:00")));
-        assert!(buying_time(screened_at, at("2026-12-17T13:29:59-05:00")));
-        assert!(!buying_time(screened_at, at("2026-12-17T13:30:00-05:00")));
+        let buying_time = |screened_at, now| {
+            let sell_at = date(2026, 12, 17).at(15, 30, 0, 0);
+            buying_time(at(screened_at), sell_at, at(now))
+        };
+        let screened_at = "2026-12-17T10:32:00-05:00";
+        assert!(buying_time(screened_at, "2026-12-17T10:33:00-05:00"));
+        assert!(buying_time(screened_at, "2026-12-17T15:29:59-05:00"));
+        assert!(!buying_time(screened_at, "2026-12-17T15:30:00-05:00"));
 
         // Never trade on a screen from before or after the window, or from another day.
-        let now = at("2026-12-17T12:30:00-05:00");
-        assert!(!buying_time(at("2026-12-17T10:29:00-05:00"), now));
-        assert!(!buying_time(at("2026-12-17T12:01:00-05:00"), now));
-        assert!(!buying_time(at("2026-12-16T10:32:00-05:00"), now));
+        let now = "2026-12-17T12:30:00-05:00";
+        assert!(!buying_time("2026-12-17T10:29:00-05:00", now));
+        assert!(!buying_time("2026-12-17T12:01:00-05:00", now));
+        assert!(!buying_time("2026-12-16T10:32:00-05:00", now));
 
         // Never trade on a weekend.
-        assert!(!buying_time(
+        assert!(!super::buying_time(
             at("2026-12-19T10:32:00-05:00"),
+            date(2026, 12, 19).at(15, 30, 0, 0),
             at("2026-12-19T10:33:00-05:00"),
         ));
     }
 
     #[test]
-    fn sell_on_weekday_afternoons() {
-        assert!(!selling_time(at("2026-12-17T13:29:59-05:00")));
-        assert!(selling_time(at("2026-12-17T13:30:00-05:00")));
-        assert!(selling_time(at("2026-12-17T15:59:59-05:00")));
-        assert!(!selling_time(at("2026-12-17T16:00:00-05:00")));
-        assert!(!selling_time(at("2026-12-19T14:00:00-05:00")));
+    fn sell_for_the_last_half_hour_on_weekdays() {
+        // Follow the usual hours.
+        let sell_at = date(2026, 12, 17).at(15, 30, 0, 0);
+        assert!(!selling_time(sell_at, at("2026-12-17T15:29:59-05:00")));
+        assert!(selling_time(sell_at, at("2026-12-17T15:30:00-05:00")));
+        assert!(selling_time(sell_at, at("2026-12-17T15:59:59-05:00")));
+        assert!(!selling_time(sell_at, at("2026-12-17T16:00:00-05:00")));
+
+        // Stop at an early close.
+        let sell_at = date(2026, 12, 24).at(12, 30, 0, 0);
+        assert!(selling_time(sell_at, at("2026-12-24T12:30:00-05:00")));
+        assert!(!selling_time(sell_at, at("2026-12-24T13:00:00-05:00")));
+
+        // Never sell on a weekend.
+        let sell_at = date(2026, 12, 19).at(15, 30, 0, 0);
+        assert!(!selling_time(sell_at, at("2026-12-19T15:45:00-05:00")));
+    }
+
+    #[test]
+    fn plan_when_to_sell_from_todays_screen() {
+        // Finish a screen on a day when the market closes early.
+        let daily_screen = DailyScreen {
+            last_success: Some(ScreenResult {
+                at: "2026-12-24T10:32:00-05:00[-05:00]".parse().unwrap(),
+                sell_at: "2026-12-24T12:30:00-05:00[-05:00]".parse().unwrap(),
+                gainers: Vec::new(),
+                losers: Vec::new(),
+                skipped: Vec::new(),
+            }),
+            ..DailyScreen::default()
+        };
+
+        // Use that day's plan only that day, and otherwise assume the usual hours.
+        let christmas_eve = at("2026-12-24T11:00:00-05:00");
+        let next_monday = at("2026-12-28T10:00:00-05:00");
+        assert_eq!(
+            sell_start(&daily_screen, christmas_eve),
+            date(2026, 12, 24).at(12, 30, 0, 0),
+        );
+        assert_eq!(
+            sell_start(&daily_screen, next_monday),
+            date(2026, 12, 28).at(15, 30, 0, 0),
+        );
+        assert_eq!(
+            sell_start(&DailyScreen::default(), christmas_eve),
+            date(2026, 12, 24).at(15, 30, 0, 0),
+        );
     }
 
     #[test]
@@ -666,6 +728,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: "2026-12-17T10:32:00-05:00[-05:00]".parse().unwrap(),
+                sell_at: "2026-12-17T15:30:00-05:00[-05:00]".parse().unwrap(),
                 gainers: vec![mover(
                     "MED",
                     1.9_f64,

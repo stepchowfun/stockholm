@@ -1,12 +1,17 @@
 use crate::{
     assessment::{self, Assessment},
-    market_hours::{DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time},
+    market_hours::{
+        DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time, todays_sell_start,
+    },
     screen::{self, Market, Mover, SkippedMover},
     web::Failure,
 };
 use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use ibapi::Client;
-use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Weekday};
+use jiff::{
+    SignedDuration, Timestamp, ZonedDateTime,
+    civil::{DateTime, Weekday},
+};
 use log::{info, warn};
 use tokio::sync::watch;
 
@@ -43,11 +48,15 @@ impl DailyScreen {
     }
 }
 
-// This screen found the biggest movers and assessed every one of them.
+// This screen found the biggest movers and assessed every one of them. It's the bot's plan for the
+// day.
 #[derive(Clone)]
 pub struct ScreenResult {
     // When the screen finished
     pub at: ZonedDateTime,
+
+    // When to start selling that day, in Eastern time
+    pub sell_at: ZonedDateTime,
 
     // The stocks that rose the most, starting with the biggest move
     pub gainers: Vec<AssessedMover>,
@@ -151,6 +160,13 @@ async fn screen_and_assess(
     openai: &OpenAIClient<OpenAIConfig>,
     args: &screen::Args,
 ) -> Result<ScreenResult, String> {
+    // Find when to sell today first, since there's nothing to screen if the market is closed.
+    let sell_at = todays_sell_start(client, Timestamp::now()).await?;
+    info!(
+        "Selling starts at {} Eastern today.",
+        sell_at.strftime("%-I:%M %p"),
+    );
+
     // Find the movers.
     let screen = screen::screen(client, args)
         .await
@@ -158,14 +174,27 @@ async fn screen_and_assess(
 
     // Assess both lists at once.
     let (gainers, losers) = tokio::join!(
-        assess_movers(openai, &args.assessment, screen.gainers, &screen.market),
-        assess_movers(openai, &args.assessment, screen.losers, &screen.market),
+        assess_movers(
+            openai,
+            &args.assessment,
+            screen.gainers,
+            &screen.market,
+            sell_at.datetime(),
+        ),
+        assess_movers(
+            openai,
+            &args.assessment,
+            screen.losers,
+            &screen.market,
+            sell_at.datetime(),
+        ),
     );
 
     // Succeed only if every assessment did.
     match (gainers, losers) {
         (Ok(gainers), Ok(losers)) => Ok(ScreenResult {
             at: ZonedDateTime::now(),
+            sell_at,
             gainers,
             losers,
             skipped: screen.skipped,
@@ -187,8 +216,9 @@ async fn assess_movers(
     args: &assessment::Args,
     movers: Vec<Mover>,
     market: &Market,
+    sell_at: DateTime,
 ) -> Result<Vec<AssessedMover>, Vec<String>> {
-    let assessments = assessment::assess_all(openai, args, &movers, market).await;
+    let assessments = assessment::assess_all(openai, args, &movers, market, sell_at).await;
 
     // Pair each mover with its assessment, collecting the failures.
     let mut assessed = Vec::new();
