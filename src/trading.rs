@@ -309,7 +309,7 @@ fn market_open(sell_at: DateTime, now: Timestamp) -> bool {
 // Divide the budget equally among the picks, if the account's equity is known.
 fn budget_per_pick(broker_state: &BrokerState, picks: &[Mover]) -> Option<f64> {
     let count = u32::try_from(picks.len()).ok()?;
-    Some(broker_state.equity_with_loan_value? * BUDGET / f64::from(count))
+    Some(broker_state.net_liquidation? * BUDGET / f64::from(count))
 }
 
 // Count how many contracts a budget affords at a price.
@@ -587,7 +587,7 @@ mod tests {
         quote.ask = Some(2.1_f64);
         BrokerState {
             positions: Some(BTreeMap::new()),
-            equity_with_loan_value: Some(10_000.0_f64),
+            net_liquidation: Some(10_000.0_f64),
             quotes: (101_i32..=104_i32)
                 .map(|contract_id| {
                     (
@@ -688,13 +688,10 @@ mod tests {
         };
         assert_eq!(plan(|_| {}).len(), 1_usize);
         assert_eq!(
-            plan(|state| state.equity_with_loan_value = Some(400.0_f64)),
+            plan(|state| state.net_liquidation = Some(400.0_f64)),
             Vec::new(),
         );
-        assert_eq!(
-            plan(|state| state.equity_with_loan_value = None),
-            Vec::new(),
-        );
+        assert_eq!(plan(|state| state.net_liquidation = None), Vec::new());
         assert_eq!(plan(|state| state.quotes.clear()), Vec::new());
         assert_eq!(plan(|state| state.positions = None), Vec::new());
     }

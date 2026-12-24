@@ -104,8 +104,9 @@ pub struct BrokerState {
     // closes, hold no position
     pub positions: Option<BTreeMap<i32, Holding>>,
 
-    // The most recently reported account equity including loan value
-    pub equity_with_loan_value: Option<f64>,
+    // The most recently reported account equity, which unlike IBKR's "equity with loan value"
+    // includes the value of the options the account holds
+    pub net_liquidation: Option<f64>,
 
     // The contracts whose quotes are streamed, keyed by contract ID
     pub quotes: BTreeMap<i32, QuotedContract>,
@@ -298,7 +299,7 @@ pub fn initial_broker_state() -> BrokerState {
     BrokerState {
         open_orders: BTreeMap::new(),
         positions: None,
-        equity_with_loan_value: None,
+        net_liquidation: None,
         quotes: BTreeMap::new(),
         last_buys: BTreeMap::new(),
         refusals: BTreeMap::new(),
@@ -431,7 +432,7 @@ async fn run_control_step(
         info!(
             "Equity: {}; open orders: {}",
             broker_state
-                .equity_with_loan_value
+                .net_liquidation
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
             format_open_orders(&broker_state.open_orders),
         );
@@ -736,8 +737,8 @@ async fn update_account_metric(
     }
 
     // Ignore unrelated fields and retain the equity.
-    if tag == AccountSummaryTags::EQUITY_WITH_LOAN_VALUE {
-        shared_state.write().await.broker.equity_with_loan_value = Some(value);
+    if tag == AccountSummaryTags::NET_LIQUIDATION {
+        shared_state.write().await.broker.net_liquidation = Some(value);
     }
 
     Ok(())
@@ -1164,26 +1165,22 @@ mod tests {
             broker: initial_broker_state(),
             dry_run: false,
         });
-        update_account_metric(
-            &shared_state,
-            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
-            "1234.5",
-        )
-        .await
-        .unwrap();
-        update_account_metric(
-            &shared_state,
-            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
-            "NaN",
-        )
-        .await
-        .unwrap();
-        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "9999")
+        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "1234.5")
             .await
             .unwrap();
+        update_account_metric(&shared_state, AccountSummaryTags::NET_LIQUIDATION, "NaN")
+            .await
+            .unwrap();
+        update_account_metric(
+            &shared_state,
+            AccountSummaryTags::EQUITY_WITH_LOAN_VALUE,
+            "9999",
+        )
+        .await
+        .unwrap();
 
         let shared_state = shared_state.read().await;
-        assert_eq!(shared_state.broker.equity_with_loan_value, Some(1234.5_f64));
+        assert_eq!(shared_state.broker.net_liquidation, Some(1234.5_f64));
     }
 
     #[test]

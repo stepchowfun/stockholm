@@ -423,7 +423,7 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     format!(
         "    <h2>Account</h2>
     <dl>
-      <dt>Equity with loan value</dt>
+      <dt>Net liquidation value</dt>
       <dd>{}</dd>
     </dl>
     <h2>Positions</h2>
@@ -433,7 +433,7 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
     <h2>Open orders</h2>
     {orders}
 ",
-        format_amount(broker_state.equity_with_loan_value),
+        format_amount(broker_state.net_liquidation),
     )
 }
 
@@ -664,7 +664,7 @@ mod tests {
             dry_run: false,
         };
         let broker_state = &mut shared_state.broker;
-        broker_state.equity_with_loan_value = Some(1_234.567_f64);
+        broker_state.net_liquidation = Some(1_234.567_f64);
         broker_state.positions = Some(BTreeMap::from([(
             102_i32,
             Holding {
@@ -1165,7 +1165,7 @@ mod tests {
     fn render_before_reports() {
         // Confirm details Interactive Brokers hasn't reported yet are shown as such.
         let mut shared_state = example_state();
-        shared_state.broker.equity_with_loan_value = None;
+        shared_state.broker.net_liquidation = None;
         shared_state.broker.positions = None;
         let html = render_with_state(&shared_state, &time("2026-12-12T10:00:00-05:00[-05:00]"));
 
