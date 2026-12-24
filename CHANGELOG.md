@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-24
+
+### Added
+
+- The bot acts like a market maker in the options its daily screen picks. Until it's time to sell, it keeps an order at the bid to buy each one, and once a buy fills, it sells for 5% more than it paid. If that hasn't filled 20 minutes after the purchase, it sells at the ask instead, and then it buys again. The picks share 40% of the account's equity equally, and gainers and losers are treated alike. IBKR doesn't allow open orders on both sides of the same option, so the bot cancels the rest of a buy as soon as part of it fills.
+- The bot learns today's purchases from IBKR when it connects, so it knows when it bought what it holds even after a restart.
+
+### Changed
+
+- The screen lists two gainers and two losers by default, rather than five of each, in one list. The status page also shows them in one table.
+- The bot places orders as soon as it can, rather than at its next check, up to 5 minutes later. It still changes an order's price at most every 5 minutes. After an order is refused, it waits 5 minutes before it tries that option again.
+- Sells are at the ask rather than the midpoint, except for recent purchases. Buys are at the bid.
+- Options left from an earlier day are sold from when the market opens, rather than only before it closes.
+- A dry run tracks the orders it would have placed, so it logs each one once. They never fill.
+
+### Removed
+
+- The bot no longer has an OpenAI model assess each move, so it doesn't need the `OPENAI_API_KEY` environment variable. The `--assess`, `--assessment-model`, and `--assessment-reasoning-effort` options of the `screen` subcommand are gone.
+- The sample systemd service no longer reads `/etc/stockholm/environment`. If nothing else uses that file, it can be deleted, since it holds an API key.
+
 ## [0.4.10] - 2026-12-24
 
 ### Changed

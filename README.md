@@ -35,7 +35,7 @@ Use the `run` subcommand to start the trading bot:
 stockholm run
 ```
 
-Each weekday morning, the bot screens the market for the biggest movers and has an OpenAI model research each move and judge whether the market overreacted. It buys options that bet against the moves the model judged overreactions and sells them that afternoon. The model needs an API key in the `OPENAI_API_KEY` environment variable. The bot sells every option position in the account, so don't hold options of your own in an account it trades. Use `--dry-run` to log the orders instead of sending them.
+Each weekday morning, the bot screens the market for the biggest movers and picks an option that bets against each move. For the rest of the day, it acts like a market maker in those options: it tries to buy each one at the bid and sell it for a bit more, over and over. It stops buying and sells what it holds shortly before the market closes. The bot sells every option position in the account, so don't hold options of your own in an account it trades. Use `--dry-run` to log the orders instead of sending them.
 
 While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
 
@@ -43,10 +43,10 @@ While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To v
 ssh -L 8000:localhost:8000 user@server
 ```
 
-Use the `screen` subcommand to list the biggest movers since the previous close, without trading. It looks at their options' quotes, so run it while the market is open. Add `--assess` to have the model judge each move, as the bot does:
+Use the `screen` subcommand to list the biggest movers since the previous close, without trading. It looks at their options' quotes, so run it while the market is open:
 
 ```sh
-OPENAI_API_KEY=... stockholm screen --assess
+stockholm screen
 ```
 
 Run `stockholm help run` or `stockholm help screen` to see each subcommand's options.
@@ -114,17 +114,8 @@ sudo launchctl load /Library/LaunchDaemons/local.stockholm.plist
 
 You can view the logs with `tail -F /var/log/ib-gateway.log /var/log/stockholm.log`.
 
-launchd can't read an environment file, so to give Stockholm the `OPENAI_API_KEY` that assessments need, add it to the `EnvironmentVariables` of the installed `local.stockholm.plist`, and make that file readable only by root.
-
 #### Creating systemd services on Linux
 
 On most Linux distributions, [systemd](https://www.freedesktop.org/wiki/Software/systemd/) can be used to run Stockholm and IB Gateway as daemons. Copy [`stockholm.service`](service_configs/stockholm.service) and [`ib-gateway.service`](service_configs/ib-gateway.service) from the `service_configs` directory to `/etc/systemd/system/`, copy [`run_ib_gateway.sh`](run_ib_gateway.sh) to `/usr/local/bin/`, and make sure all three files are owned by root.
-
-The Stockholm service reads environment variables, such as the `OPENAI_API_KEY` that assessments need, from `/etc/stockholm/environment`, and it won't start without that file. Create it so that only root can read it:
-
-```sh
-sudo install -d -m 700 /etc/stockholm
-sudo sh -c 'umask 077; printf "OPENAI_API_KEY=%s\n" "sk-..." > /etc/stockholm/environment'
-```
 
 Run `sudo systemctl enable ib-gateway stockholm --now` to enable and start the services. You can view the logs with `sudo journalctl --follow --unit ib-gateway --unit stockholm`.

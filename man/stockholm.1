@@ -1,4 +1,4 @@
-.TH STOCKHOLM 1 "2026-12-21" "Stockholm"
+.TH STOCKHOLM 1 "2026-12-24" "Stockholm"
 .SH NAME
 stockholm \- run an algorithmic trading bot or screen for stock movers
 .SH SYNOPSIS
@@ -23,9 +23,6 @@ to log order actions without sending them.
 .TP
 .B screen
 List stock movers without trading.
-Pass
-.B \-\-assess
-to have an OpenAI model assess the moves.
 .TP
 .BI "help " command
 Show the options for the given command.
@@ -44,11 +41,6 @@ Print help and exit.
 .TP
 .BR \-v ", " \-\-version
 Print the version and exit.
-.SH ENVIRONMENT
-.TP
-.B OPENAI_API_KEY
-The API key used for assessments by the trading bot and by
-.BR "stockholm screen \-\-assess" .
 .SH EXAMPLES
 Run the trading bot in dry-run mode.
 .PP

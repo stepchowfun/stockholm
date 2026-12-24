@@ -1,11 +1,11 @@
 use crate::{
-    SMART_EXCHANGE, assessment, connection,
+    SMART_EXCHANGE, connection,
     daily_screen::{self, DailyScreen},
-    screen,
+    market_hours::parse_ibkr_time,
+    screen::{self, Mover},
     trading::{self, ORDER_REF_PREFIX},
     web,
 };
-use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use clap::Args as ClapArgs;
 use ibapi::{
     Client,
@@ -13,7 +13,10 @@ use ibapi::{
     contracts::Contract,
     market_data::realtime::Quote,
     notices::{CancelReply, Notice},
-    orders::{Action, OrderData, OrderStatus, OrderUpdate, Orders},
+    orders::{
+        Action, ExecutionData, ExecutionFilter, ExecutionSide, Executions, OrderData, OrderStatus,
+        OrderStatusKind, OrderUpdate, Orders,
+    },
     prelude::{StreamExt, Subscription, SubscriptionItem},
 };
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
@@ -32,10 +35,6 @@ use tokio_util::task::AbortOnDropHandle;
 const RUN_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 const DEFAULT_WEB_ADDRESS: &str = "127.0.0.1:8000";
 const QUOTE_RETRY_DELAY: SignedDuration = SignedDuration::from_secs(10);
-
-// The bot trades this often. Each time, it may move every open order to the midpoint, so a longer
-// interval means fewer changes to each order.
-const TRADE_INTERVAL: SignedDuration = SignedDuration::from_mins(5);
 
 // These arguments configure the trading bot.
 #[derive(ClapArgs)]
@@ -80,9 +79,6 @@ struct ConnectionState {
     // When each contract's quote stream last ended unexpectedly, keyed by contract ID, while that
     // was recent enough to delay subscribing again
     quote_stream_failures: BTreeMap<i32, Timestamp>,
-
-    // When the bot last traded, if it has on this connection, since it trades periodically
-    last_trade: Option<Timestamp>,
 }
 
 // This data is shared behind one lock with the streams, the background tasks, and the status page.
@@ -114,7 +110,15 @@ pub struct BrokerState {
     // The contracts whose quotes are streamed, keyed by contract ID
     pub quotes: BTreeMap<i32, QuotedContract>,
 
-    // When an order or a position last changed, if one has on this connection
+    // The latest purchase today of each contract, keyed by contract ID
+    pub last_buys: BTreeMap<i32, Buy>,
+
+    // When each contract's order last ended without being filled or canceled by the bot, such as
+    // when IBKR refused it, keyed by contract ID
+    pub refusals: BTreeMap<i32, Timestamp>,
+
+    // When an order or a position last changed, or the bot last sent an order or a change to one,
+    // if that has happened on this connection
     pub last_change: Option<Timestamp>,
 }
 
@@ -140,6 +144,22 @@ pub struct BrokerOrder {
 
     // The quantity still awaiting execution
     pub remaining_quantity: f64,
+
+    // When the bot set the limit price, or when it learned about the order if that was before this
+    // connection
+    pub priced_at: Timestamp,
+
+    // Whether the bot has asked to cancel the order
+    pub canceling: bool,
+}
+
+// This purchase filled all or part of a buy.
+pub struct Buy {
+    // The price paid, without commission
+    pub price: f64,
+
+    // When it happened
+    pub at: Timestamp,
 }
 
 // This direction distinguishes buy orders from sell orders.
@@ -191,16 +211,11 @@ pub struct QuotedContract {
 
 // Run the trading bot, reconnecting to IB Gateway whenever the connection ends.
 pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
-    // Set up the OpenAI client for the daily screen first, so a missing API key stops the bot
-    // before it trades.
-    let openai = assessment::client()?;
-
     // Serve the status page for the life of the process, independently of broker connections.
     let (shared_state_sender, shared_state_receiver) = watch::channel(Weak::new());
     let (connection_history, connection_history_receiver) =
         watch::channel(web::ConnectionHistory::default());
     let (daily_screen, daily_screen_receiver) = watch::channel(DailyScreen::default());
-    let mut traded_screen = None;
     tokio::spawn(web::serve(
         args.web_address.clone(),
         ZonedDateTime::now(),
@@ -221,17 +236,7 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
         ib_client_id,
         &args.connection,
         connection_history,
-        async |client| {
-            run_with_connection(
-                client,
-                &openai,
-                args,
-                &shared_state_sender,
-                &daily_screen,
-                &mut traded_screen,
-            )
-            .await
-        },
+        async |client| run_with_connection(client, args, &shared_state_sender, &daily_screen).await,
     )
     .await
 }
@@ -239,11 +244,9 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
 // Run the control and streaming futures together on one connection.
 async fn run_with_connection(
     client: &Arc<Client>,
-    openai: &OpenAIClient<OpenAIConfig>,
     args: &Args,
     shared_state_sender: &watch::Sender<Weak<RwLock<SharedState>>>,
     daily_screen: &watch::Sender<DailyScreen>,
-    traded_screen: &mut Option<Timestamp>,
 ) -> Result<(), Box<dyn Error>> {
     // Start with empty state for what the broker will report. The status page can read it until
     // it's dropped when this connection ends.
@@ -259,12 +262,12 @@ async fn run_with_connection(
         daily_screen: None,
         quote_streams: HashMap::new(),
         quote_stream_failures: BTreeMap::new(),
-        last_trade: None,
     };
 
-    // Subscribe before reconciling the initial snapshot so intervening order updates are buffered.
+    // Subscribe before reconciling the initial snapshots so intervening order updates are buffered.
     let order_updates = client.order_update_stream().await?;
     fetch_orders(client, &shared_state).await?;
+    fetch_buys(client, &shared_state).await?;
 
     // Keep every operating loop alive until any one of them requires a reconnect. The daily screen
     // uses the screen command's defaults.
@@ -273,15 +276,9 @@ async fn run_with_connection(
         // Run control steps until one fails.
         async {
             loop {
-                if let Err(error) = run_control_step(
-                    client,
-                    openai,
-                    &screen_args,
-                    daily_screen,
-                    traded_screen,
-                    &mut connection_state,
-                )
-                .await
+                if let Err(error) =
+                    run_control_step(client, &screen_args, daily_screen, &mut connection_state)
+                        .await
                 {
                     break Err::<(), _>(error);
                 }
@@ -303,6 +300,8 @@ pub fn initial_broker_state() -> BrokerState {
         positions: None,
         equity_with_loan_value: None,
         quotes: BTreeMap::new(),
+        last_buys: BTreeMap::new(),
+        refusals: BTreeMap::new(),
         last_change: None,
     }
 }
@@ -369,14 +368,60 @@ async fn fetch_orders(
     Ok(())
 }
 
-// Run one control-loop step: log the bot's status, stream quotes for every contract held or with
-// an open order, start the daily screen if it's due, and trade periodically.
+// Collect today's purchases, so the bot knows when it bought what it holds even after a restart.
+async fn fetch_buys(
+    client: &Client,
+    shared_state: &RwLock<SharedState>,
+) -> Result<(), Box<dyn Error>> {
+    debug!("Requesting today's executions…");
+    let mut executions = client.executions(ExecutionFilter::default()).await?;
+    while let Some(item) = executions.next().await {
+        if let Some(Executions::ExecutionData(data)) = data_or_resync(item?, "executions")? {
+            record_buy(&mut shared_state.write().await.broker, &data);
+        }
+    }
+
+    Ok(())
+}
+
+// Remember an execution if it's the latest purchase of its contract.
+fn record_buy(broker_state: &mut BrokerState, data: &ExecutionData) {
+    // Skip sales.
+    let execution = &data.execution;
+    if execution.side != ExecutionSide::Bought {
+        return;
+    }
+
+    // If the time is in an unknown format, call it a new purchase, since most executions arrive as
+    // they happen.
+    let at = parse_ibkr_time(&execution.time).unwrap_or_else(|| {
+        warn!("Unable to parse the execution time {:?}.", execution.time);
+        Timestamp::now()
+    });
+
+    // Keep the latest purchase, since executions can arrive out of order.
+    let contract_id = data.contract.contract_id;
+    if broker_state
+        .last_buys
+        .get(&contract_id)
+        .is_none_or(|last_buy| last_buy.at <= at)
+    {
+        broker_state.last_buys.insert(
+            contract_id,
+            Buy {
+                price: execution.price,
+                at,
+            },
+        );
+    }
+}
+
+// Run one control-loop step: log the bot's status, stream quotes for every contract the bot trades,
+// start the daily screen if it's due, and trade.
 async fn run_control_step(
     client: &Arc<Client>,
-    openai: &OpenAIClient<OpenAIConfig>,
     screen_args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
-    traded_screen: &mut Option<Timestamp>,
     connection_state: &mut ConnectionState,
 ) -> Result<(), Box<dyn Error>> {
     // Log the account and open orders.
@@ -392,50 +437,36 @@ async fn run_control_step(
         );
     }
 
-    // Keep a quote stream for every contract held.
-    reconcile_quote_streams(client, connection_state).await?;
+    // Keep a quote stream for every contract the bot trades.
+    let picks = trading::picks(&daily_screen.borrow(), Timestamp::now()).to_vec();
+    reconcile_quote_streams(client, connection_state, &picks).await?;
 
-    // If the daily screen has finished, make room for the next one. The task handles its own
-    // errors, so awaiting it returns immediately and only fails if the task panicked, which fails
-    // the step.
+    // If the daily screen has finished, make room for the next one and log what the bot will trade.
+    // The task handles its own errors, so awaiting it returns immediately and only fails if the
+    // task panicked, which fails the step.
     if let Some(task) = connection_state
         .daily_screen
         .take_if(|task| task.is_finished())
     {
         task.await?;
+        trading::log_picks(
+            &connection_state.shared.read().await.broker,
+            &daily_screen.borrow(),
+            Timestamp::now(),
+        );
     }
 
     // Start the daily screen in the background if it's due and one isn't already in progress, so a
     // slow screen never holds up a step.
     if connection_state.daily_screen.is_none() && daily_screen.borrow().due(Timestamp::now()) {
-        let (client, openai, screen_args, daily_screen) = (
-            client.clone(),
-            openai.clone(),
-            screen_args.clone(),
-            daily_screen.clone(),
-        );
+        let (client, screen_args, daily_screen) =
+            (client.clone(), screen_args.clone(), daily_screen.clone());
         connection_state.daily_screen = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            daily_screen::attempt(&client, &openai, &screen_args, &daily_screen).await;
+            daily_screen::attempt(&client, &screen_args, &daily_screen).await;
         })));
     }
 
-    // Trade periodically.
-    let now = Timestamp::now();
-    if connection_state
-        .last_trade
-        .is_none_or(|last_trade| now >= last_trade + TRADE_INTERVAL)
-    {
-        connection_state.last_trade = Some(now);
-        trading::trade(
-            client,
-            &connection_state.shared,
-            daily_screen,
-            traded_screen,
-        )
-        .await?;
-    }
-
-    Ok(())
+    trading::trade(client, &connection_state.shared, daily_screen).await
 }
 
 // Format open orders consistently for the control-loop status log.
@@ -460,12 +491,13 @@ fn format_open_orders(open_orders: &BTreeMap<i32, BrokerOrder>) -> String {
     format!("[{open_orders}]")
 }
 
-// Start and stop quote streams so there's one for every contract held or with an open order, after
-// collecting the streams
-// that ended. A stream that ended unexpectedly starts again after a delay, if it's still needed.
+// Start and stop quote streams so there's one for every contract picked, held, or with an open
+// order, after collecting the streams that ended. A stream that ended unexpectedly starts again
+// after a delay, if it's still needed.
 async fn reconcile_quote_streams(
     client: &Arc<Client>,
     connection_state: &mut ConnectionState,
+    picks: &[Mover],
 ) -> Result<(), Box<dyn Error>> {
     // Collect the streams that ended, recording when they failed. A panic fails the step.
     let now = Timestamp::now();
@@ -496,7 +528,11 @@ async fn reconcile_quote_streams(
         let mut shared_state = connection_state.shared.write().await;
         let broker_state = &mut shared_state.broker;
         let (to_start, to_stop) = plan_quote_streams(
-            &quote_contracts(broker_state.positions.as_ref(), &broker_state.open_orders),
+            &quote_contracts(
+                picks,
+                broker_state.positions.as_ref(),
+                &broker_state.open_orders,
+            ),
             &connection_state.quote_streams.keys().copied().collect(),
             &connection_state.quote_stream_failures,
         );
@@ -538,10 +574,11 @@ async fn reconcile_quote_streams(
     Ok(())
 }
 
-// List the contracts that need quotes, keyed by contract ID: every contract with a nonzero
-// position, once the initial snapshot completes, and every contract with an open order, routed
-// through the smart router.
+// List the contracts that need quotes, keyed by contract ID: every option picked, every contract
+// with a nonzero position, once the initial snapshot completes, and every contract with an open
+// order, routed through the smart router.
 fn quote_contracts(
+    picks: &[Mover],
     positions: Option<&BTreeMap<i32, Holding>>,
     open_orders: &BTreeMap<i32, BrokerOrder>,
 ) -> BTreeMap<i32, Contract> {
@@ -551,6 +588,7 @@ fn quote_contracts(
         .filter(|(_, holding)| holding.quantity.abs() > 0.0_f64)
         .map(|(_, holding)| &holding.contract)
         .chain(open_orders.values().map(|order| &order.contract))
+        .chain(picks.iter().map(|mover| &mover.option.contract))
         .map(|contract| (contract.contract_id, smart_routed(contract)))
         .collect()
 }
@@ -736,9 +774,13 @@ async fn stream_order_updates(
             OrderUpdate::OrderStatus(status) => {
                 update_order_status(shared_state, status).await;
             }
+            OrderUpdate::ExecutionData(data) => {
+                let broker_state = &mut shared_state.write().await.broker;
+                record_buy(broker_state, data);
+                broker_state.last_change = Some(Timestamp::now());
+            }
             OrderUpdate::OpenOrder(_)
             | OrderUpdate::OrderBound(_)
-            | OrderUpdate::ExecutionData(_)
             | OrderUpdate::CommissionAndFeesReport(_) => {}
         }
 
@@ -768,7 +810,9 @@ async fn forget_missing_order(
     }
 
     // Stop tracking it.
-    remove_open_order(broker_state, order_id, None);
+    if let Some(order) = remove_open_order(broker_state, order_id, None) {
+        record_refusal(broker_state, &order);
+    }
     true
 }
 
@@ -788,6 +832,16 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
             data.order.order_ref,
         )));
     }
+
+    // Keep what only the bot knows about the order, if it's already tracked.
+    let broker_state = &mut shared_state.write().await.broker;
+    let (priced_at, canceling) = broker_state
+        .open_orders
+        .get(&data.order.order_id)
+        .map_or_else(
+            || (Timestamp::now(), false),
+            |order| (order.priced_at, order.canceling),
+        );
 
     // Validate the details before recording them.
     let broker_order = BrokerOrder {
@@ -809,10 +863,11 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
         },
         filled_quantity: data.order.filled_quantity,
         remaining_quantity: data.order.total_quantity - data.order.filled_quantity,
+        priced_at,
+        canceling,
     };
 
     // Record the details.
-    let broker_state = &mut shared_state.write().await.broker;
     broker_state
         .open_orders
         .insert(data.order.order_id, broker_order);
@@ -825,11 +880,16 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
 async fn update_order_status(shared_state: &RwLock<SharedState>, status: &OrderStatus) {
     let broker_state = &mut shared_state.write().await.broker;
     if status.status.is_terminal() {
-        remove_open_order(
+        let order = remove_open_order(
             broker_state,
             status.order_id,
             (status.perm_id != 0).then_some(status.perm_id),
         );
+        if let Some(order) = order
+            && status.status != OrderStatusKind::Filled
+        {
+            record_refusal(broker_state, &order);
+        }
     } else if let Some(order) = broker_state.open_orders.get_mut(&status.order_id) {
         order.filled_quantity = status.filled;
         order.remaining_quantity = status.remaining;
@@ -837,19 +897,31 @@ async fn update_order_status(shared_state: &RwLock<SharedState>, status: &OrderS
     broker_state.last_change = Some(Timestamp::now());
 }
 
-// Stop tracking an order, reporting whether it was tracked. It's found by the connection's order
-// ID, or by its permanent ID if the connection's ID doesn't match.
-fn remove_open_order(broker_state: &mut BrokerState, order_id: i32, perm_id: Option<i64>) -> bool {
-    if broker_state.open_orders.remove(&order_id).is_some() {
-        return true;
-    }
-    let previous_len = broker_state.open_orders.len();
-    if let Some(perm_id) = perm_id {
-        broker_state
+// Stop tracking an order, returning it if it was tracked. It's found by the connection's order ID,
+// or by its permanent ID if the connection's ID doesn't match.
+pub fn remove_open_order(
+    broker_state: &mut BrokerState,
+    order_id: i32,
+    perm_id: Option<i64>,
+) -> Option<BrokerOrder> {
+    broker_state.open_orders.remove(&order_id).or_else(|| {
+        let order_id = broker_state
             .open_orders
-            .retain(|_, order| order.perm_id != Some(perm_id));
+            .iter()
+            .find(|(_, order)| perm_id.is_some() && order.perm_id == perm_id)
+            .map(|(&order_id, _)| order_id)?;
+        broker_state.open_orders.remove(&order_id)
+    })
+}
+
+// Note when an order ended without being filled, unless the bot asked to cancel it, so the bot
+// waits before it tries again.
+fn record_refusal(broker_state: &mut BrokerState, order: &BrokerOrder) {
+    if !order.canceling {
+        broker_state
+            .refusals
+            .insert(order.contract.contract_id, Timestamp::now());
     }
-    broker_state.open_orders.len() != previous_len
 }
 
 // Stream positions in every contract for the life of the connection.
@@ -917,13 +989,16 @@ mod tests {
     use super::{
         Args, BrokerOrder, Holding, SharedState, Side, data_or_resync, format_open_orders,
         initial_broker_state, order_missing_at_ibkr, plan_quote_streams, quote_contracts,
-        remove_open_order, update_account_metric,
+        record_buy, record_refusal, remove_open_order, update_account_metric,
     };
+    use crate::{options::tests::quoted_put, screen::Mover};
     use clap::Parser;
     use ibapi::{
         accounts::AccountSummaryTags,
         contracts::Contract,
+        market_data::realtime::Quote,
         notices::Notice,
+        orders::{Execution, ExecutionData, ExecutionSide},
         prelude::{Gap, SubscriptionItem},
     };
     use jiff::Timestamp;
@@ -970,6 +1045,8 @@ mod tests {
                     side,
                     filled_quantity: 1.0,
                     remaining_quantity: 2.0,
+                    priced_at: Timestamp::UNIX_EPOCH,
+                    canceling: false,
                 },
             );
         }
@@ -985,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn quote_every_contract_held_or_ordered() {
+    fn quote_every_contract_picked_held_or_ordered() {
         // Model contracts that aren't routed anywhere yet, and an open order for one of them.
         let contract = |symbol: &str, contract_id| Contract {
             contract_id,
@@ -1003,20 +1080,22 @@ mod tests {
                 side: Side::Buy,
                 filled_quantity: 0.0,
                 remaining_quantity: 1.0,
+                priced_at: Timestamp::UNIX_EPOCH,
+                canceling: false,
             },
         )]);
 
         // Quote only the order's contract before the initial snapshot of positions completes.
         assert_eq!(
-            quote_contracts(None, &open_orders)
+            quote_contracts(&[], None, &open_orders)
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
             vec![104_i32],
         );
 
-        // Quote long and short positions, but not closed ones, and the order's contract, through
-        // the smart router.
+        // Quote long and short positions, but not closed ones, the order's contract, and the option
+        // picked, through the smart router.
         let holding = |symbol: &str, contract_id, quantity| {
             (
                 contract_id,
@@ -1031,10 +1110,17 @@ mod tests {
             holding("VGT", 102_i32, 0.0_f64),
             holding("MSFT", 103_i32, -2.0_f64),
         ]);
-        let contracts = quote_contracts(Some(&positions), &open_orders);
+        let mut option = quoted_put("TSLA", 1.9_f64, 2.1_f64);
+        option.contract.contract_id = 105_i32;
+        let picks = [Mover {
+            contract: contract("TSLA", 106_i32),
+            quote: Quote::default(),
+            option,
+        }];
+        let contracts = quote_contracts(&picks, Some(&positions), &open_orders);
         assert_eq!(
             contracts.keys().copied().collect::<Vec<_>>(),
-            vec![101_i32, 103_i32, 104_i32],
+            vec![101_i32, 103_i32, 104_i32, 105_i32],
         );
         assert!(
             contracts
@@ -1154,17 +1240,88 @@ mod tests {
                     side: Side::Buy,
                     filled_quantity: 0.0,
                     remaining_quantity: 2.0,
+                    priced_at: Timestamp::UNIX_EPOCH,
+                    canceling: false,
                 },
             );
         }
 
         // Remove an order by its ID, another by its permanent ID when the ID doesn't match, and
         // nothing for unknown IDs.
-        assert!(!remove_open_order(&mut broker_state, 3_i32, None));
-        assert!(!remove_open_order(&mut broker_state, 3_i32, Some(8_i64)));
-        assert!(remove_open_order(&mut broker_state, 1_i32, None));
-        assert!(remove_open_order(&mut broker_state, 3_i32, Some(7_i64)));
+        assert!(remove_open_order(&mut broker_state, 3_i32, None).is_none());
+        assert!(remove_open_order(&mut broker_state, 3_i32, Some(8_i64)).is_none());
+        assert!(remove_open_order(&mut broker_state, 1_i32, None).is_some());
+        assert!(remove_open_order(&mut broker_state, 3_i32, Some(7_i64)).is_some());
         assert!(broker_state.open_orders.is_empty());
+    }
+
+    #[test]
+    fn remember_refused_orders_but_not_canceled_ones() {
+        // End an order the bot was canceling and then one it wasn't.
+        let mut broker_state = initial_broker_state();
+        let order = |contract_id, canceling| BrokerOrder {
+            order_ref: "stockholm:1".to_string(),
+            contract: Contract {
+                contract_id,
+                ..Contract::default()
+            },
+            perm_id: None,
+            price: 10.0,
+            side: Side::Buy,
+            filled_quantity: 0.0,
+            remaining_quantity: 2.0,
+            priced_at: Timestamp::UNIX_EPOCH,
+            canceling,
+        };
+        record_refusal(&mut broker_state, &order(101_i32, true));
+        record_refusal(&mut broker_state, &order(102_i32, false));
+
+        assert_eq!(
+            broker_state.refusals.keys().copied().collect::<Vec<_>>(),
+            vec![102_i32],
+        );
+    }
+
+    #[test]
+    fn remember_the_latest_purchase() {
+        // Report two purchases out of order and then a sale.
+        let mut broker_state = initial_broker_state();
+        let execution = |side, price, time: &str| ExecutionData {
+            contract: Contract {
+                contract_id: 101_i32,
+                ..Contract::default()
+            },
+            execution: Execution {
+                side,
+                price,
+                time: time.to_string(),
+                ..Execution::default()
+            },
+            ..ExecutionData::default()
+        };
+        for (side, price, time) in [
+            (
+                ExecutionSide::Bought,
+                2.1_f64,
+                "20261221 10:45:00 US/Eastern",
+            ),
+            (
+                ExecutionSide::Bought,
+                2.0_f64,
+                "20261221 10:40:00 US/Eastern",
+            ),
+            (ExecutionSide::Sold, 2.2_f64, "20261221 10:50:00 US/Eastern"),
+        ] {
+            record_buy(&mut broker_state, &execution(side, price, time));
+        }
+
+        // Confirm the later purchase is kept.
+        let last_buy = &broker_state.last_buys[&101_i32];
+        assert!((last_buy.price - 2.1_f64).abs() < f64::EPSILON);
+        assert_eq!(
+            last_buy.at,
+            "2026-12-21T15:45:00Z".parse::<Timestamp>().unwrap(),
+        );
     }
 
     #[test]

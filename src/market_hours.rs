@@ -1,4 +1,3 @@
-use crate::screen::MARKET_SYMBOL;
 use ibapi::{
     Client,
     contracts::{Contract, TradingSession},
@@ -23,8 +22,14 @@ pub const SELLING_DURATION: SignedDuration = SignedDuration::from_mins(30);
 
 // The market opens and closes at these Eastern times, except on the few days a year when it closes
 // early.
-const USUAL_OPEN_TIME: Time = Time::constant(9, 30, 0, 0);
+pub const USUAL_OPEN_TIME: Time = Time::constant(9, 30, 0, 0);
 const USUAL_CLOSE_TIME: Time = Time::constant(16, 0, 0, 0);
+
+// This ETF trades whenever the market is open, so its regular hours are the market's.
+const MARKET_SYMBOL: &str = "SPY";
+
+// IBKR uses this old name for New York's time zone, which newer time zone databases can lack.
+const IBKR_NEW_YORK: &str = "US/Eastern";
 
 // This bounds the wait for the market's hours.
 const HOURS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,6 +37,18 @@ const HOURS_TIMEOUT: Duration = Duration::from_secs(30);
 // Convert a moment to the wall-clock date and time in New York.
 pub fn eastern_time(timestamp: Timestamp) -> DateTime {
     NEW_YORK.to_datetime(timestamp)
+}
+
+// Parse a moment as IBKR writes it, such as "20261221 09:32:15 US/Eastern".
+pub fn parse_ibkr_time(text: &str) -> Option<Timestamp> {
+    let (time, zone) = text.rsplit_once(' ')?;
+    let time = DateTime::strptime("%Y%m%d %H:%M:%S", time).ok()?;
+    let zone = if zone == IBKR_NEW_YORK {
+        NEW_YORK.clone()
+    } else {
+        TimeZone::get(zone).ok()?
+    };
+    zone.to_timestamp(time).ok()
 }
 
 // Ask IBKR when the market closes today, and return when to start selling, in Eastern time. It's an
@@ -98,7 +115,7 @@ fn close_on(sessions: &[TradingSession], day: Date) -> Option<DateTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::{close_on, eastern_time, usual_sell_start};
+    use super::{close_on, eastern_time, parse_ibkr_time, usual_sell_start};
     use ibapi::contracts::ContractDetails;
     use jiff::{Timestamp, civil::date};
 
@@ -118,6 +135,22 @@ mod tests {
             eastern_time(at(1_784_037_600_i64)),
             date(2026, 7, 14).at(10, 0, 0, 0),
         );
+    }
+
+    #[test]
+    fn parse_times_from_ibkr() {
+        // Parse a time in standard time and one in daylight saving time, but nothing without a
+        // time zone.
+        assert_eq!(
+            parse_ibkr_time("20261221 09:32:15 US/Eastern"),
+            Some("2026-12-21T14:32:15Z".parse().unwrap()),
+        );
+        assert_eq!(
+            parse_ibkr_time("20260714 10:00:00 US/Eastern"),
+            Some("2026-07-14T14:00:00Z".parse().unwrap()),
+        );
+        assert_eq!(parse_ibkr_time("20261221 09:32:15"), None);
+        assert_eq!(parse_ibkr_time(""), None);
     }
 
     #[test]
