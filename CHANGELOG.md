@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The bot starts selling 30 minutes before the market closes, which is usually 3:30 PM Eastern, rather than at 1:30 PM. The daily screen looks up that day's hours from IBKR, so the bot also sells in time on days when the market closes early. If no screen has succeeded that day since the bot started, it assumes the market closes at 4:00 PM.
 - The status page shows when the bot starts selling on the day of the last successful screen.
 - The model judges each move until the bot starts selling that day, rather than until 1:30 PM.
-- The daily screen, and the `screen` subcommand with `--assess`, fail with an explanation on days the market is closed.
+- The daily screen, and the `screen` subcommand with `--assess`, fail with an explanation on days without a regular session, such as holidays.
 
 ## [0.4.9] - 2026-12-22
 

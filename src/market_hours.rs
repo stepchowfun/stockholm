@@ -21,7 +21,9 @@ pub const DAILY_SCREEN_END_TIME: Time = Time::constant(12, 0, 0, 0);
 // The bot starts selling the options it bought this long before the market closes.
 pub const SELLING_DURATION: SignedDuration = SignedDuration::from_mins(30);
 
-// The market closes at this Eastern time, except on the few days a year when it closes early.
+// The market opens and closes at these Eastern times, except on the few days a year when it closes
+// early.
+const USUAL_OPEN_TIME: Time = Time::constant(9, 30, 0, 0);
 const USUAL_CLOSE_TIME: Time = Time::constant(16, 0, 0, 0);
 
 // This bounds the wait for the market's hours.
@@ -33,7 +35,7 @@ pub fn eastern_time(timestamp: Timestamp) -> DateTime {
 }
 
 // Ask IBKR when the market closes today, and return when to start selling, in Eastern time. It's an
-// error if the market is closed all day.
+// error if there's no regular session today, as on a holiday.
 pub async fn todays_sell_start(client: &Client, now: Timestamp) -> Result<ZonedDateTime, String> {
     // Look up the regular hours of an ETF that trades whenever the market is open. IBKR gives them
     // in Eastern time.
@@ -56,7 +58,7 @@ pub async fn todays_sell_start(client: &Client, now: Timestamp) -> Result<ZonedD
 
     // Count back from today's close.
     let close = close_on(&sessions, eastern_time(now).date())
-        .ok_or_else(|| "the market is closed today".to_owned())?;
+        .ok_or_else(|| "the market has no regular session today".to_owned())?;
     (close - SELLING_DURATION)
         .to_zoned_datetime(NEW_YORK.clone())
         .map_err(|error| unable(error.to_string()))
@@ -68,8 +70,8 @@ pub fn usual_sell_start(today: Date) -> DateTime {
     today.to_datetime(USUAL_CLOSE_TIME) - SELLING_DURATION
 }
 
-// Find when the market closes on a given day, if it opens. IBKR sometimes lists overnight sessions
-// for later days, so a session only counts if it starts and ends that day.
+// Find when the market closes on a given day, if it opens. IBKR sometimes lists extended sessions
+// among the regular ones, so a session only counts if it's within the usual hours that day.
 fn close_on(sessions: &[TradingSession], day: Date) -> Option<DateTime> {
     sessions.iter().find_map(|session| {
         let TradingSession::Open { start, end } = session else {
@@ -87,7 +89,10 @@ fn close_on(sessions: &[TradingSession], day: Date) -> Option<DateTime> {
             )
             .ok()
         });
-        end.filter(|end| end.date() == day && start.is_some_and(|start| start.date() == day))
+        end.filter(|end| {
+            start.is_some_and(|start| start >= day.to_datetime(USUAL_OPEN_TIME))
+                && *end <= day.to_datetime(USUAL_CLOSE_TIME)
+        })
     })
 }
 
@@ -140,6 +145,29 @@ mod tests {
         assert_eq!(close(29), None);
         assert_eq!(close(30), None);
         assert_eq!(close(31), None);
+    }
+
+    #[test]
+    fn find_the_close_only_of_regular_sessions() {
+        // List one session on a day.
+        let close = |hours: &str| {
+            let details = ContractDetails {
+                liquid_hours: vec![hours.to_owned()],
+                ..ContractDetails::default()
+            };
+            close_on(&details.liquid_sessions().unwrap(), date(2026, 12, 28))
+        };
+
+        // Accept a session that opens late, but not pre-market, after-hours, or extended ones.
+        assert_eq!(
+            close("20261228:1100-20261228:1600"),
+            Some(date(2026, 12, 28).at(16, 0, 0, 0)),
+        );
+        assert_eq!(close("20261228:0730-20261228:0925"), None);
+        assert_eq!(close("20261228:0929-20261228:1600"), None);
+        assert_eq!(close("20261228:0930-20261228:1601"), None);
+        assert_eq!(close("20261228:1600-20261228:2000"), None);
+        assert_eq!(close("20261228:0400-20261228:2000"), None);
     }
 
     #[test]
