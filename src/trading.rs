@@ -29,7 +29,7 @@ const BUDGET: f64 = 0.4_f64;
 
 // The bot first tries to sell what it bought for this much more than it paid, as a fraction of the
 // price. Once this long has passed since the purchase, it sells at the ask instead.
-const MARKUP: f64 = 0.05_f64;
+const MARKUP: f64 = 0.03_f64;
 const MARKUP_DURATION: SignedDuration = SignedDuration::from_mins(20);
 
 // An order keeps its price for at least this long, to give the market time to come to it. After
@@ -711,12 +711,12 @@ mod tests {
         buy(&mut broker_state, 102_i32, "2026-12-17T11:40:00-05:00");
         broker_state.last_buys.get_mut(&101_i32).unwrap().price = 2.4_f64;
 
-        // Sell the first for 5% more than its $2.40, rounded up to a nickel, and the others at the
+        // Sell the first for 3% more than its $2.40, rounded up to a nickel, and the others at the
         // ask, whether or not they were picked today.
         assert_eq!(
             plan_steps(&broker_state, &screen(&[101_i32]), at(NOON)),
             vec![
-                place(101_i32, Side::Sell, 3.0_f64, 2.55_f64),
+                place(101_i32, Side::Sell, 3.0_f64, 2.5_f64),
                 place(102_i32, Side::Sell, 3.0_f64, 2.1_f64),
                 place(103_i32, Side::Sell, 3.0_f64, 2.1_f64),
             ],
@@ -799,7 +799,7 @@ mod tests {
             1_i32,
             101_i32,
             Side::Sell,
-            2.55_f64,
+            2.5_f64,
             2.0_f64,
         );
         open(
