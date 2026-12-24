@@ -272,7 +272,7 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
             &args.assessment,
             movers.clone(),
             &screen.market,
-            sell_at,
+            sell_at.datetime(),
         )
         .await;
         print!("\n{}", format_assessments(movers.zip(assessments)));

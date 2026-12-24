@@ -56,7 +56,7 @@ pub struct ScreenResult {
     pub at: ZonedDateTime,
 
     // When to start selling that day, in Eastern time
-    pub sell_at: DateTime,
+    pub sell_at: ZonedDateTime,
 
     // The stocks that rose the most, starting with the biggest move
     pub gainers: Vec<AssessedMover>,
@@ -179,14 +179,14 @@ async fn screen_and_assess(
             &args.assessment,
             screen.gainers,
             &screen.market,
-            sell_at,
+            sell_at.datetime(),
         ),
         assess_movers(
             openai,
             &args.assessment,
             screen.losers,
             &screen.market,
-            sell_at,
+            sell_at.datetime(),
         ),
     );
 

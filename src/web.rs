@@ -462,9 +462,10 @@ fn format_amount(amount: Option<f64>) -> String {
     )
 }
 
-// Build the HTML for the daily screens: when the last one succeeded, since when one has been in
-// progress if one is, the last error if there's been one, and the movers the last success found and
-// skipped, with each one's assessment. Everything the model wrote is escaped.
+// Build the HTML for the daily screens: when the last one succeeded, when the bot starts selling
+// that day, since when one has been in progress if one is, the last error if there's been one, and
+// the movers the last success found and skipped, with each one's assessment. Everything the model
+// wrote is escaped.
 fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
@@ -478,6 +479,20 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
             |result| format_past_time(&result.at, now),
         ),
     );
+
+    // Say when the bot starts selling on the day of that screen, in the server's time zone like
+    // the other times.
+    if let Some(result) = &daily_screen.last_success {
+        let sell_at = result
+            .sell_at
+            .timestamp()
+            .to_zoned_datetime(now.time_zone().clone());
+        let _ = write!(
+            html,
+            "      <dt>Selling starts</dt>\n      <dd>{}</dd>\n",
+            format_time(&sell_at),
+        );
+    }
 
     // Say since when a screen has been in progress, if one is.
     if let Some(started_at) = &daily_screen.in_progress_since {
@@ -637,12 +652,17 @@ fn render_assessment(assessed: &AssessedMover) -> String {
     html
 }
 
-// Build the HTML for a past time along with how long ago it was, to the second. The time is marked
-// up with its UTC equivalent for the page's script to convert to the browser's time zone.
+// Build the HTML for a past time along with how long ago it was, to the second.
 fn format_past_time(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
     let elapsed = SignedDuration::from_secs(now.duration_since(time).as_secs());
+    format!("{} ({elapsed:#} ago)", format_time(time))
+}
+
+// Build the HTML for a time, marked up with its UTC equivalent for the page's script to convert to
+// the browser's time zone.
+fn format_time(time: &ZonedDateTime) -> String {
     format!(
-        "<time datetime=\"{}\">{}</time> ({elapsed:#} ago)",
+        "<time datetime=\"{}\">{}</time>",
         time.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ"),
         time.strftime(TIMESTAMP_FORMAT),
     )
@@ -672,7 +692,7 @@ mod tests {
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
-    use jiff::{ZonedDateTime, civil::date};
+    use jiff::ZonedDateTime;
     use std::{
         collections::BTreeMap,
         io::{self, Read, Write},
@@ -1242,6 +1262,7 @@ mod tests {
 
         assert!(html.contains("<h2>Daily screen</h2>"));
         assert!(html.contains("<dt>Last success</dt>\n      <dd>None yet</dd>"));
+        assert!(!html.contains("Selling starts"));
         assert!(!html.contains("In progress"));
         assert!(!html.contains("Last error"));
         assert!(!html.contains("<h3>"));
@@ -1254,7 +1275,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
-                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
+                sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
                 skipped: vec![SkippedMover {
@@ -1274,10 +1295,15 @@ mod tests {
             &now,
         );
 
-        // Confirm when the screen succeeded and the escaped row with the model's judgment.
+        // Confirm when the screen succeeded, when the bot starts selling, and the escaped row with
+        // the model's judgment.
         assert!(html.contains(&format!(
             "<dd>{} (29m ago)</dd>",
             time_element("2026-12-14T15:31:00Z", "2026-12-14 10:31:00 -05:00"),
+        )));
+        assert!(html.contains(&format!(
+            "<dt>Selling starts</dt>\n      <dd>{}</dd>",
+            time_element("2026-12-14T20:30:00Z", "2026-12-14 15:30:00 -05:00"),
         )));
         assert!(html.contains(concat!(
             "<td>A&amp;B</td>\n",
@@ -1316,7 +1342,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
-                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
+                sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
                 gainers: vec![],
                 losers: vec![],
                 skipped: vec![],
@@ -1347,7 +1373,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
-                sell_at: date(2026, 12, 14).at(15, 30, 0, 0),
+                sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
                 gainers: vec![example_assessed_mover()],
                 losers: vec![],
                 skipped: vec![],

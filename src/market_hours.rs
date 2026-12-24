@@ -4,7 +4,7 @@ use ibapi::{
     contracts::{Contract, TradingSession},
 };
 use jiff::{
-    SignedDuration, Timestamp,
+    SignedDuration, Timestamp, ZonedDateTime,
     civil::{Date, DateTime, Time},
     tz::TimeZone,
 };
@@ -34,7 +34,7 @@ pub fn eastern_time(timestamp: Timestamp) -> DateTime {
 
 // Ask IBKR when the market closes today, and return when to start selling, in Eastern time. It's an
 // error if the market is closed all day.
-pub async fn todays_sell_start(client: &Client, now: Timestamp) -> Result<DateTime, String> {
+pub async fn todays_sell_start(client: &Client, now: Timestamp) -> Result<ZonedDateTime, String> {
     // Look up the regular hours of an ETF that trades whenever the market is open. IBKR gives them
     // in Eastern time.
     let contract = Contract::stock(MARKET_SYMBOL).build();
@@ -55,9 +55,11 @@ pub async fn todays_sell_start(client: &Client, now: Timestamp) -> Result<DateTi
         .map_err(|error| unable(error.to_string()))?;
 
     // Count back from today's close.
-    close_on(&sessions, eastern_time(now).date())
-        .map(|close| close - SELLING_DURATION)
-        .ok_or_else(|| "the market is closed today".to_owned())
+    let close = close_on(&sessions, eastern_time(now).date())
+        .ok_or_else(|| "the market is closed today".to_owned())?;
+    (close - SELLING_DURATION)
+        .to_zoned_datetime(NEW_YORK.clone())
+        .map_err(|error| unable(error.to_string()))
 }
 
 // Say when to start selling on a day whose hours aren't known, assuming the market closes at its

@@ -137,7 +137,7 @@ fn sell_start(daily_screen: &DailyScreen, now: Timestamp) -> DateTime {
     daily_screen
         .last_success
         .as_ref()
-        .map(|result| result.sell_at)
+        .map(|result| result.sell_at.datetime())
         .filter(|sell_at| sell_at.date() == today)
         .unwrap_or_else(|| usual_sell_start(today))
 }
@@ -165,7 +165,8 @@ fn plan_screen_buys(
         return Vec::new();
     };
     let screened_at = result.at.timestamp();
-    if *traded_screen == Some(screened_at) || !buying_time(screened_at, result.sell_at, now) {
+    let sell_at = result.sell_at.datetime();
+    if *traded_screen == Some(screened_at) || !buying_time(screened_at, sell_at, now) {
         return Vec::new();
     }
     let Some(equity) = equity else {
@@ -624,11 +625,10 @@ mod tests {
     #[test]
     fn plan_when_to_sell_from_todays_screen() {
         // Finish a screen on a day when the market closes early.
-        let sell_at = date(2026, 12, 24).at(12, 30, 0, 0);
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: "2026-12-24T10:32:00-05:00[-05:00]".parse().unwrap(),
-                sell_at,
+                sell_at: "2026-12-24T12:30:00-05:00[-05:00]".parse().unwrap(),
                 gainers: Vec::new(),
                 losers: Vec::new(),
                 skipped: Vec::new(),
@@ -639,7 +639,10 @@ mod tests {
         // Use that day's plan only that day, and otherwise assume the usual hours.
         let christmas_eve = at("2026-12-24T11:00:00-05:00");
         let next_monday = at("2026-12-28T10:00:00-05:00");
-        assert_eq!(sell_start(&daily_screen, christmas_eve), sell_at);
+        assert_eq!(
+            sell_start(&daily_screen, christmas_eve),
+            date(2026, 12, 24).at(12, 30, 0, 0),
+        );
         assert_eq!(
             sell_start(&daily_screen, next_monday),
             date(2026, 12, 28).at(15, 30, 0, 0),
@@ -725,7 +728,7 @@ mod tests {
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: "2026-12-17T10:32:00-05:00[-05:00]".parse().unwrap(),
-                sell_at: date(2026, 12, 17).at(15, 30, 0, 0),
+                sell_at: "2026-12-17T15:30:00-05:00[-05:00]".parse().unwrap(),
                 gainers: vec![mover(
                     "MED",
                     1.9_f64,
