@@ -1,8 +1,8 @@
 use crate::{
     TIMESTAMP_FORMAT,
-    daily_screen::{AssessedMover, DailyScreen},
+    daily_screen::DailyScreen,
     run::{SharedState, contract_name},
-    screen::SkippedMover,
+    screen::{Mover, SkippedMover},
 };
 use axum::{Router, extract::State, response::Html, routing::get};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
@@ -54,13 +54,6 @@ const STYLE: &str = "\
       h3 {
         margin: 1.5rem 0 0.5rem;
         font-size: 1rem;
-      }
-      details {
-        margin: 0.5rem 0;
-      }
-      details p {
-        margin: 0.5rem 0;
-        color: inherit;
       }
       dl {
         display: grid;
@@ -464,8 +457,7 @@ fn format_amount(amount: Option<f64>) -> String {
 
 // Build the HTML for the daily screens: when the last one succeeded, when the bot starts selling
 // that day, since when one has been in progress if one is, the last error if there's been one, and
-// the movers the last success found and skipped, with each one's assessment. Everything the model
-// wrote is escaped.
+// the movers the last success found and skipped.
 fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> String {
     // Writing to a `String` can't fail, so the results of `write!` are ignored below.
     let mut html = "    <h2>Daily screen</h2>\n    <dl>\n".to_string();
@@ -514,36 +506,25 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     }
     html.push_str("    </dl>\n");
 
-    // List the movers the last success found and skipped, then explain each one's assessment, if
-    // there are any.
+    // List the movers the last success found and skipped.
     if let Some(result) = &daily_screen.last_success {
         let _ = write!(
             html,
-            "    <h3>Gainers</h3>
-    {}
-    <h3>Losers</h3>
+            "    <h3>Movers</h3>
     {}
     <h3>Skipped</h3>
     {}
-    <h3>Assessments</h3>
 ",
-            render_assessed_movers(&result.gainers),
-            render_assessed_movers(&result.losers),
+            render_movers(&result.movers),
             render_skipped_movers(&result.skipped),
         );
-        if result.gainers.is_empty() && result.losers.is_empty() {
-            html.push_str("    <p>None</p>\n");
-        }
-        for assessed in result.gainers.iter().chain(&result.losers) {
-            html.push_str(&render_assessment(assessed));
-        }
     }
     html
 }
 
-// Build a table of assessed movers, with their prices, change, the option that bets against the
-// move, its spread, and the model's judgment.
-fn render_assessed_movers(movers: &[AssessedMover]) -> String {
+// Build a table of movers, with their prices, change, the option that bets against the move, and
+// its spread.
+fn render_movers(movers: &[Mover]) -> String {
     render_table(
         &[
             "Symbol",
@@ -552,29 +533,22 @@ fn render_assessed_movers(movers: &[AssessedMover]) -> String {
             "Change",
             "Option",
             "Spread",
-            "Verdict",
-            "Confidence",
-            "Price target",
         ],
         movers
             .iter()
-            .map(|assessed| {
+            .map(|mover| {
                 let price = |price: Option<f64>| {
                     price.map_or_else(|| "Unknown".to_string(), |price| format!("{price:.2}"))
                 };
                 vec![
-                    escape(assessed.mover.contract.symbol.as_str()),
-                    price(assessed.mover.quote.last),
-                    price(assessed.mover.quote.close),
-                    assessed
-                        .mover
+                    escape(mover.contract.symbol.as_str()),
+                    price(mover.quote.last),
+                    price(mover.quote.close),
+                    mover
                         .change_percent()
                         .map_or_else(|| "Unknown".to_string(), |change| format!("{change:+.2}%")),
-                    escape(&assessed.mover.option.name()),
-                    format!("{:.1}%", assessed.mover.option.spread_percent()),
-                    assessed.assessment.verdict.to_string(),
-                    assessed.assessment.confidence.to_string(),
-                    format!("{:.2}", assessed.assessment.price_target),
+                    escape(&mover.option.name()),
+                    format!("{:.1}%", mover.option.spread_percent()),
                 ]
             })
             .collect(),
@@ -616,42 +590,6 @@ fn render_table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
     html
 }
 
-// Build a collapsible explanation of one mover's assessment, one paragraph per block of text, with
-// its sources. Only web addresses become links, so a source can't run a script.
-fn render_assessment(assessed: &AssessedMover) -> String {
-    // Writing to a `String` can't fail, so the results of `write!` are ignored below.
-    let assessment = &assessed.assessment;
-    let mut html = format!(
-        "    <details>\n      <summary>{}: {}</summary>\n",
-        escape(assessed.mover.contract.symbol.as_str()),
-        assessment.verdict,
-    );
-    for paragraph in assessment
-        .explanation
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|paragraph| !paragraph.is_empty())
-    {
-        let _ = writeln!(html, "      <p>{}</p>", escape(paragraph));
-    }
-
-    // List the sources, linking only to web addresses.
-    if !assessment.sources.is_empty() {
-        html.push_str("      <ul>\n");
-        for source in &assessment.sources {
-            let source = escape(source);
-            if source.starts_with("https://") || source.starts_with("http://") {
-                let _ = writeln!(html, "        <li><a href=\"{source}\">{source}</a></li>");
-            } else {
-                let _ = writeln!(html, "        <li>{source}</li>");
-            }
-        }
-        html.push_str("      </ul>\n");
-    }
-    html.push_str("    </details>\n");
-    html
-}
-
 // Build the HTML for a past time along with how long ago it was, to the second.
 fn format_past_time(time: &ZonedDateTime, now: &ZonedDateTime) -> String {
     let elapsed = SignedDuration::from_secs(now.duration_since(time).as_secs());
@@ -684,11 +622,10 @@ mod tests {
         status_page,
     };
     use crate::{
-        assessment::{Assessment, Confidence, Verdict},
-        daily_screen::{AssessedMover, DailyScreen, ScreenResult},
+        daily_screen::{DailyScreen, ScreenResult},
         options::tests::quoted_put,
         run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, initial_broker_state},
-        screen::{Company, Mover, SkippedMover},
+        screen::{Mover, SkippedMover},
     };
     use axum::extract::State;
     use ibapi::{contracts::Contract, market_data::realtime::Quote as MarketQuote};
@@ -755,6 +692,8 @@ mod tests {
                 side: Side::Buy,
                 filled_quantity: 1.0,
                 remaining_quantity: 2.0,
+                priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                canceling: false,
             },
         )]);
         shared_state
@@ -780,30 +719,15 @@ mod tests {
         )
     }
 
-    // Build an assessed mover whose symbol and model-written text need escaping, with one web
-    // source and one source that isn't a web address.
-    fn example_assessed_mover() -> AssessedMover {
+    // Build a mover whose symbol needs escaping.
+    fn example_mover() -> Mover {
         let mut quote = MarketQuote::default();
         quote.close = Some(100.0_f64);
         quote.last = Some(112.0_f64);
-        AssessedMover {
-            mover: Mover {
-                contract: Contract::stock("A&B").build(),
-                quote,
-                option: quoted_put("A&B", 1.9_f64, 2.1_f64),
-                bars: Vec::new(),
-                company: Company::default(),
-            },
-            assessment: Assessment {
-                verdict: Verdict::Overreacted,
-                confidence: Confidence::Medium,
-                explanation: "Earnings <beat>.\n\nGuidance was \"in line\".".to_string(),
-                price_target: 105.5_f64,
-                sources: vec![
-                    "https://a.example/?q=1&r=2".to_string(),
-                    "javascript:alert(1)".to_string(),
-                ],
-            },
+        Mover {
+            contract: Contract::stock("A&B").build(),
+            quote,
+            option: quoted_put("A&B", 1.9_f64, 2.1_f64),
         }
     }
 
@@ -1205,6 +1129,8 @@ mod tests {
                 side: Side::Sell,
                 filled_quantity: 0.0,
                 remaining_quantity: 1.0,
+                priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                canceling: false,
             },
         );
         let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
@@ -1270,14 +1196,13 @@ mod tests {
 
     #[test]
     fn render_daily_screen_success() {
-        // Render the page some time after a successful screen with one gainer and no losers.
+        // Render the page some time after a successful screen with one mover.
         let now = time("2026-12-14T11:00:00-05:00[-05:00]");
         let daily_screen = DailyScreen {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
                 sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
-                gainers: vec![example_assessed_mover()],
-                losers: vec![],
+                movers: vec![example_mover()],
                 skipped: vec![SkippedMover {
                     symbol: "C&D".into(),
                     reason: "a <wide> spread".to_string(),
@@ -1295,8 +1220,7 @@ mod tests {
             &now,
         );
 
-        // Confirm when the screen succeeded, when the bot starts selling, and the escaped row with
-        // the model's judgment.
+        // Confirm when the screen succeeded, when the bot starts selling, and the escaped row.
         assert!(html.contains(&format!(
             "<dd>{} (29m ago)</dd>",
             time_element("2026-12-14T15:31:00Z", "2026-12-14 10:31:00 -05:00"),
@@ -1311,28 +1235,11 @@ mod tests {
             "          <td>100.00</td>\n",
             "          <td>+12.00%</td>\n",
             "          <td>2026-12-18 $110 put</td>\n",
-            "          <td>10.0%</td>\n",
-            "          <td>overreacted</td>\n",
-            "          <td>medium</td>\n",
-            "          <td>105.50</td>",
+            "          <td>10.0%</td>",
         )));
-        assert!(html.contains("<h3>Losers</h3>\n    <p>None</p>"));
 
         // Confirm the skipped stock is listed with why, escaped.
         assert!(html.contains("<td>C&amp;D</td>\n          <td>a &lt;wide&gt; spread</td>"));
-
-        // Confirm the explanation is escaped and split into paragraphs, and only the web source
-        // is a link.
-        assert!(html.contains("<summary>A&amp;B: overreacted</summary>"));
-        assert!(html.contains(
-            "<p>Earnings &lt;beat&gt;.</p>\n      <p>Guidance was &quot;in line&quot;.</p>",
-        ));
-        assert!(html.contains(concat!(
-            "<li><a href=\"https://a.example/?q=1&amp;r=2\">",
-            "https://a.example/?q=1&amp;r=2</a></li>",
-        )));
-        assert!(html.contains("<li>javascript:alert(1)</li>"));
-        assert!(!html.contains("href=\"javascript"));
     }
 
     #[test]
@@ -1343,8 +1250,7 @@ mod tests {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
                 sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
-                gainers: vec![],
-                losers: vec![],
+                movers: vec![],
                 skipped: vec![],
             }),
             last_error: None,
@@ -1360,7 +1266,7 @@ mod tests {
         );
 
         // Confirm every list is shown as empty.
-        for heading in ["Gainers", "Losers", "Skipped", "Assessments"] {
+        for heading in ["Movers", "Skipped"] {
             assert!(html.contains(&format!("<h3>{heading}</h3>\n    <p>None</p>\n")));
         }
     }
@@ -1374,13 +1280,12 @@ mod tests {
             last_success: Some(ScreenResult {
                 at: time("2026-12-14T10:31:00-05:00[-05:00]"),
                 sell_at: time("2026-12-14T15:30:00-05:00[-05:00]"),
-                gainers: vec![example_assessed_mover()],
-                losers: vec![],
+                movers: vec![example_mover()],
                 skipped: vec![],
             }),
             last_error: Some(Failure {
                 at: time("2026-12-15T10:35:00-05:00[-05:00]"),
-                reason: "Assessments failed: A&B: 429 Too Many Requests".to_string(),
+                reason: "The screen failed: unable to check A&B: timed out".to_string(),
             }),
             in_progress_since: Some(time("2026-12-15T10:40:00-05:00[-05:00]")),
         };
@@ -1398,7 +1303,7 @@ mod tests {
             concat!(
                 "<dt>Last error</dt>\n",
                 "      <dd>{} (5m ago): ",
-                "Assessments failed: A&amp;B: 429 Too Many Requests</dd>",
+                "The screen failed: unable to check A&amp;B: timed out</dd>",
             ),
             time_element("2026-12-15T15:35:00Z", "2026-12-15 10:35:00 -05:00"),
         )));

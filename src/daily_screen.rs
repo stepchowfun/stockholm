@@ -1,17 +1,12 @@
 use crate::{
-    assessment::{self, Assessment},
     market_hours::{
         DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, eastern_time, todays_sell_start,
     },
-    screen::{self, Market, Mover, SkippedMover},
+    screen::{self, Mover, SkippedMover},
     web::Failure,
 };
-use async_openai::{Client as OpenAIClient, config::OpenAIConfig};
 use ibapi::Client;
-use jiff::{
-    SignedDuration, Timestamp, ZonedDateTime,
-    civil::{DateTime, Weekday},
-};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Weekday};
 use log::{info, warn};
 use tokio::sync::watch;
 
@@ -22,7 +17,7 @@ const RETRY_DELAY: SignedDuration = SignedDuration::from_mins(5);
 // survives reconnects but not restarts.
 #[derive(Clone, Default)]
 pub struct DailyScreen {
-    // The most recent screen in which every mover was assessed, if any
+    // The most recent screen that succeeded, if any
     pub last_success: Option<ScreenResult>,
 
     // The most recent error that made an attempt fail, if any has, kept after later successes like
@@ -48,8 +43,7 @@ impl DailyScreen {
     }
 }
 
-// This screen found the biggest movers and assessed every one of them. It's the bot's plan for the
-// day.
+// This screen found the biggest movers. It's the bot's plan for the day.
 #[derive(Clone)]
 pub struct ScreenResult {
     // When the screen finished
@@ -58,24 +52,11 @@ pub struct ScreenResult {
     // When to start selling that day, in Eastern time
     pub sell_at: ZonedDateTime,
 
-    // The stocks that rose the most, starting with the biggest move
-    pub gainers: Vec<AssessedMover>,
-
-    // The stocks that fell the most, starting with the biggest move
-    pub losers: Vec<AssessedMover>,
+    // The stocks to trade, all treated alike
+    pub movers: Vec<Mover>,
 
     // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
-}
-
-// This mover was found by the screen and assessed.
-#[derive(Clone)]
-pub struct AssessedMover {
-    // The stock and its market data
-    pub mover: Mover,
-
-    // The model's judgment of its move
-    pub assessment: Assessment,
 }
 
 // This guard marks a screen as in progress until the guard is dropped. A cancelled attempt drops it
@@ -120,17 +101,16 @@ fn screen_due(
         })
 }
 
-// Screen the market and assess every mover, marking the screen as in progress until it's over, and
-// record the result or why it failed for the status page.
+// Plan the day, marking the screen as in progress until it's over, and record the plan or why it
+// failed.
 pub async fn attempt(
     client: &Client,
-    openai: &OpenAIClient<OpenAIConfig>,
     args: &screen::Args,
     daily_screen: &watch::Sender<DailyScreen>,
 ) {
     info!("Running the daily screen.");
     let _in_progress = InProgress::start(daily_screen);
-    match screen_and_assess(client, openai, args).await {
+    match plan_day(client, args).await {
         Ok(result) => {
             info!("The daily screen succeeded.");
             daily_screen.send_modify(|daily_screen| {
@@ -153,14 +133,9 @@ pub async fn attempt(
     }
 }
 
-// Screen the market and assess every mover. A screen only succeeds if every assessment does, so
-// any failure is reported, naming each stock whose assessment failed.
-async fn screen_and_assess(
-    client: &Client,
-    openai: &OpenAIClient<OpenAIConfig>,
-    args: &screen::Args,
-) -> Result<ScreenResult, String> {
-    // Find when to sell today first, since there's nothing to screen if the market is closed.
+// Find when to sell today and which stocks to trade.
+async fn plan_day(client: &Client, args: &screen::Args) -> Result<ScreenResult, String> {
+    // Find when to sell first, since there's nothing to screen if the market is closed.
     let sell_at = todays_sell_start(client, Timestamp::now()).await?;
     info!(
         "Selling starts at {} Eastern today.",
@@ -172,69 +147,12 @@ async fn screen_and_assess(
         .await
         .map_err(|error| format!("The screen failed: {error}"))?;
 
-    // Assess both lists at once.
-    let (gainers, losers) = tokio::join!(
-        assess_movers(
-            openai,
-            &args.assessment,
-            screen.gainers,
-            &screen.market,
-            sell_at.datetime(),
-        ),
-        assess_movers(
-            openai,
-            &args.assessment,
-            screen.losers,
-            &screen.market,
-            sell_at.datetime(),
-        ),
-    );
-
-    // Succeed only if every assessment did.
-    match (gainers, losers) {
-        (Ok(gainers), Ok(losers)) => Ok(ScreenResult {
-            at: ZonedDateTime::now(),
-            sell_at,
-            gainers,
-            losers,
-            skipped: screen.skipped,
-        }),
-        (gainers, losers) => {
-            let failures = [gainers.err(), losers.err()]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect::<Vec<_>>();
-            Err(format!("Assessments failed: {}", failures.join("; ")))
-        }
-    }
-}
-
-// Assess every mover in a list at once, or say which assessments failed and why.
-async fn assess_movers(
-    openai: &OpenAIClient<OpenAIConfig>,
-    args: &assessment::Args,
-    movers: Vec<Mover>,
-    market: &Market,
-    sell_at: DateTime,
-) -> Result<Vec<AssessedMover>, Vec<String>> {
-    let assessments = assessment::assess_all(openai, args, &movers, market, sell_at).await;
-
-    // Pair each mover with its assessment, collecting the failures.
-    let mut assessed = Vec::new();
-    let mut failures = Vec::new();
-    for (mover, assessment) in movers.into_iter().zip(assessments) {
-        match assessment {
-            Ok(assessment) => assessed.push(AssessedMover { mover, assessment }),
-            Err(error) => failures.push(format!("{}: {error}", mover.contract.symbol)),
-        }
-    }
-
-    if failures.is_empty() {
-        Ok(assessed)
-    } else {
-        Err(failures)
-    }
+    Ok(ScreenResult {
+        at: ZonedDateTime::now(),
+        sell_at,
+        movers: screen.movers,
+        skipped: screen.skipped,
+    })
 }
 
 #[cfg(test)]

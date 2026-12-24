@@ -1,9 +1,5 @@
 use crate::{
-    SMART_EXCHANGE,
-    assessment::{self, Assessment},
-    bars::{self, Bar},
-    connection,
-    market_hours::todays_sell_start,
+    SMART_EXCHANGE, connection,
     options::{self, Failure, QuotedOption},
     value_parsers::{parse_nonnegative_f64, parse_percent},
 };
@@ -16,9 +12,8 @@ use ibapi::{
     prelude::{StreamExt, Subscription, SubscriptionItem},
     scanner::{ScannerData, ScannerSubscription},
 };
-use jiff::Timestamp;
 use log::debug;
-use std::{error::Error, fmt::Display, io::Write};
+use std::error::Error;
 use tokio::time::{self, Duration};
 
 // These codes select US stocks on major exchanges, excluding OTC markets, and the IBKR scans that
@@ -40,9 +35,6 @@ const MIN_AVERAGE_OPTION_VOLUME_FILTER: &str = "avgOptVolumeAbove";
 const STOCK_TYPE_FILTER: &str = "stkTypes";
 const COMMON_STOCK: &str = "inc:CORP";
 
-// This ETF, which tracks the S&P 500, shows how the broader market is moving.
-pub const MARKET_SYMBOL: &str = "SPY";
-
 // IBKR returns at most this many rows from a scan.
 const MAX_SCAN_ROWS: u16 = 50;
 
@@ -54,15 +46,14 @@ const CANDIDATES_PER_MOVER: u16 = 3;
 // simultaneous market data requests, which the trading bot may share.
 const CANDIDATES_PER_BATCH: usize = 5;
 
-// These timeouts bound the waits for scan results, market data snapshots, and a stock's details.
-// IBKR completes a snapshot in about 11 seconds.
+// These timeouts bound the waits for scan results and market data snapshots. IBKR completes a
+// snapshot in about 11 seconds.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const DETAILS_TIMEOUT: Duration = Duration::from_secs(30);
 
-// These defaults list five gainers and five losers, excluding penny stocks, thin trading, options
+// These defaults list two gainers and two losers, excluding penny stocks, thin trading, options
 // that are unusually expensive for the stock, thinly traded options, and options with wide spreads.
-const DEFAULT_COUNT: u16 = 5;
+const DEFAULT_COUNT: u16 = 2;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 const DEFAULT_MAX_IV_RANK: f64 = 80.0_f64;
@@ -106,15 +97,6 @@ pub struct Args {
         value_parser = parse_nonnegative_f64
     )]
     pub max_option_spread: f64,
-
-    /// Have an `OpenAI` model research the news behind each move and judge whether the market
-    /// overreacted. Needs the `OPENAI_API_KEY` environment variable.
-    #[arg(long)]
-    pub assess: bool,
-
-    // These arguments configure the model, if the movers are assessed.
-    #[command(flatten)]
-    pub assessment: assessment::Args,
 }
 
 // Supply the command-line defaults to callers that don't parse arguments, such as the trading bot.
@@ -127,27 +109,19 @@ impl Default for Args {
             max_iv_rank: DEFAULT_MAX_IV_RANK,
             min_average_option_volume: DEFAULT_MIN_AVERAGE_OPTION_VOLUME,
             max_option_spread: DEFAULT_MAX_OPTION_SPREAD,
-            assess: false,
-            assessment: assessment::Args::default(),
         }
     }
 }
 
-// This result lists the stocks that rose and fell the most since the previous close, each list
-// starting with the biggest move.
+// This result lists the stocks that rose and fell the most since the previous close.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Screen {
-    // The stocks that rose the most
-    pub gainers: Vec<Mover>,
-
-    // The stocks that fell the most
-    pub losers: Vec<Mover>,
+    // The stocks that rose the most and then those that fell the most, each starting with the
+    // biggest move
+    pub movers: Vec<Mover>,
 
     // The stocks that moved enough to be listed but were skipped
     pub skipped: Vec<SkippedMover>,
-
-    // How the broader market is moving
-    pub market: Market,
 }
 
 // This mover is one stock found by the screen.
@@ -161,50 +135,10 @@ pub struct Mover {
 
     // The option that bets against its move
     pub option: QuotedOption,
-
-    // Its 5-minute bars from today's regular session so far
-    pub bars: Vec<Bar>,
-
-    // The company behind it
-    pub company: Company,
 }
 
 // Derive figures from a mover's market data.
 impl Mover {
-    // Compute the percentage change from the previous close to the last trade, if both are known.
-    pub fn change_percent(&self) -> Option<f64> {
-        change_percent(self.quote.close?, self.quote.last?)
-    }
-}
-
-// This describes the company behind a stock as IBKR lists it, with an empty string for anything
-// IBKR leaves out.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Company {
-    // The company's full name
-    pub name: String,
-
-    // Its industry, category, and subcategory, from broadest to narrowest
-    pub industry: String,
-    pub category: String,
-    pub subcategory: String,
-}
-
-// This is the trading of an ETF that tracks the broader market.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Market {
-    // The ETF
-    pub contract: Contract,
-
-    // A snapshot of its market data
-    pub quote: Quote,
-
-    // Its 5-minute bars from today's regular session so far
-    pub bars: Vec<Bar>,
-}
-
-// Derive figures from the ETF's market data.
-impl Market {
     // Compute the percentage change from the previous close to the last trade, if both are known.
     pub fn change_percent(&self) -> Option<f64> {
         change_percent(self.quote.close?, self.quote.last?)
@@ -222,16 +156,8 @@ pub struct SkippedMover {
     pub reason: String,
 }
 
-// Connect to IB Gateway, screen the market once, and print the movers, along with an assessment
-// of each one if asked.
+// Connect to IB Gateway, screen the market once, and print the movers.
 pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(), Box<dyn Error>> {
-    // Set up the OpenAI client first, so a missing API key fails before the screen runs.
-    let openai = if args.assess {
-        Some(assessment::client()?)
-    } else {
-        None
-    };
-
     // Connect once, since a screen is a one-off request rather than a long-running session.
     let client = time::timeout(
         connection::CONNECT_TIMEOUT,
@@ -251,39 +177,22 @@ pub async fn run(ib_address: &str, ib_client_id: i32, args: &Args) -> Result<(),
         .switch_market_data_type(MarketDataType::Frozen)
         .await?;
 
-    // Screen the market and print both lists, along with the stocks skipped.
+    // Screen the market and print the movers, along with the stocks skipped.
     let screen = screen(&client, args)
         .await
         .map_err(|error| error as Box<dyn Error>)?;
     print!(
-        "{}\n{}\n{}",
-        format_movers("Biggest gainers since the previous close:", &screen.gainers),
-        format_movers("Biggest losers since the previous close:", &screen.losers),
+        "{}\n{}",
+        format_movers(&screen.movers),
         format_skipped(&screen.skipped),
     );
-
-    // Assess every mover at once, if asked, after showing the lists, since the research is slow.
-    if let Some(openai) = openai {
-        let sell_at = todays_sell_start(&client, Timestamp::now()).await?;
-        std::io::stdout().flush()?;
-        let movers = screen.gainers.iter().chain(&screen.losers);
-        let assessments = assessment::assess_all(
-            &openai,
-            &args.assessment,
-            movers.clone(),
-            &screen.market,
-            sell_at.datetime(),
-        )
-        .await;
-        print!("\n{}", format_assessments(movers.zip(assessments)));
-    }
 
     Ok(())
 }
 
 // Find the stocks that rose and fell the most since the previous close among those that qualify
-// under the arguments, along with a snapshot of each one's market data, its bars so far today, and
-// the option that bets against its move. Also find how the broader market is moving.
+// under the arguments, along with a snapshot of each one's market data and the option that bets
+// against its move.
 pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Error + Send + Sync>> {
     // Run both scans at once.
     let (gainers, losers) = tokio::try_join!(
@@ -296,46 +205,14 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
     let count = usize::from(args.count);
     let check =
         |right| move |contract| check_candidate(client, contract, right, args.max_option_spread);
-    let ((gainers, skipped_gainers), (losers, skipped_losers), market) = tokio::try_join!(
+    let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
         select_movers(gainers, count, check(OptionRight::Put)),
         select_movers(losers, count, check(OptionRight::Call)),
-        market(client),
     )?;
 
     Ok(Screen {
-        gainers,
-        losers,
+        movers: [gainers, losers].concat(),
         skipped: [skipped_gainers, skipped_losers].concat(),
-        market,
-    })
-}
-
-// Snapshot the market data of the ETF that tracks the broader market, and fetch its bars so far
-// today.
-async fn market(client: &Client) -> Result<Market, String> {
-    let contract = Contract::stock(MARKET_SYMBOL).build();
-    let unable = |reason| format!("unable to check {MARKET_SYMBOL}: {reason}");
-    let (ticks, bars) = tokio::try_join!(
-        async {
-            client
-                .market_data(&contract)
-                .fetch_snapshot(SNAPSHOT_TIMEOUT)
-                .await
-                .map_err(|error| unable(format!("unable to quote it: {error}")))
-        },
-        async {
-            bars::todays_bars(client, &contract, Timestamp::now())
-                .await
-                .map_err(
-                    |(Failure::Unsuitable(reason) | Failure::Unanswered(reason))| unable(reason),
-                )
-        },
-    )?;
-
-    Ok(Market {
-        contract,
-        quote: Quote::from_ticks(&ticks),
-        bars,
     })
 }
 
@@ -475,8 +352,8 @@ async fn check_candidate(
     }
 }
 
-// Snapshot a stock's market data, find the option that bets against its move, requiring a tight
-// enough spread, and fetch the stock's bars so far today and the company behind it.
+// Snapshot a stock's market data and find the option that bets against its move, requiring a tight
+// enough spread.
 async fn find_mover(
     client: &Client,
     contract: &Contract,
@@ -498,43 +375,11 @@ async fn find_mover(
     let option = options::find_option(client, contract, price, right).await?;
     let option = require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)?;
 
-    // Fetch the bars and the company last, since they're only needed for the movers that qualify.
-    let (bars, company) = tokio::try_join!(
-        bars::todays_bars(client, contract, Timestamp::now()),
-        company(client, contract),
-    )?;
-
     Ok(Mover {
         contract: contract.clone(),
         quote,
         option,
-        bars,
-        company,
     })
-}
-
-// Look up the name and industry of the company behind a stock. If IBKR finds no details for it,
-// they're all unknown.
-async fn company(client: &Client, contract: &Contract) -> Result<Company, Failure> {
-    let details = time::timeout(DETAILS_TIMEOUT, client.contract_details(contract).fetch())
-        .await
-        .map_err(|_| {
-            Failure::Unanswered(format!(
-                "its details didn't arrive within {} seconds",
-                DETAILS_TIMEOUT.as_secs(),
-            ))
-        })?
-        .map_err(|error| Failure::new("unable to look up its details", &error))?;
-
-    Ok(details
-        .into_iter()
-        .next()
-        .map_or_else(Company::default, |details| Company {
-            name: details.long_name,
-            industry: details.industry,
-            category: details.category,
-            subcategory: details.subcategory,
-        }))
 }
 
 // Accept an option if its spread is at most the maximum, or say how wide it is.
@@ -553,10 +398,10 @@ fn require_tight_spread(
     }
 }
 
-// Format a list of movers as a table under a heading, with a dash for each unknown figure.
-fn format_movers(heading: &str, movers: &[Mover]) -> String {
+// Format the movers as a table under a heading, with a dash for each unknown figure.
+fn format_movers(movers: &[Mover]) -> String {
     // Say so when no stock qualified rather than printing an empty table.
-    let mut lines = vec![heading.to_owned()];
+    let mut lines = vec!["Biggest movers since the previous close:".to_owned()];
     if movers.is_empty() {
         lines.push("  None".to_owned());
     } else {
@@ -612,54 +457,13 @@ fn format_skipped(skipped: &[SkippedMover]) -> String {
     lines.join("\n") + "\n"
 }
 
-// Format each mover's assessment, or why it failed, with its confidence, price target, and
-// the sources the model relied on. Every line of an explanation is indented under its stock, in
-// case the model wrote more than one.
-fn format_assessments<'a, E: Display>(
-    assessments: impl IntoIterator<Item = (&'a Mover, Result<Assessment, E>)>,
-) -> String {
-    let mut lines = vec!["Assessments:".to_owned()];
-    for (mover, assessment) in assessments {
-        let symbol = &mover.contract.symbol;
-        match assessment {
-            Ok(assessment) => {
-                lines.push(format!(
-                    "  {symbol}: {} ({} confidence, price target: ${:.2})",
-                    assessment.verdict,
-                    assessment.confidence,
-                    assessment.price_target,
-                ));
-                lines.extend(assessment.explanation.lines().map(|line| {
-                    if line.is_empty() {
-                        String::new()
-                    } else {
-                        format!("    {line}")
-                    }
-                }));
-                if !assessment.sources.is_empty() {
-                    lines.push("    Sources:".to_owned());
-                    for source in assessment.sources {
-                        lines.push(format!("      {source}"));
-                    }
-                }
-            }
-            Err(error) => lines.push(format!("  {symbol}: assessment failed: {error}")),
-        }
-    }
-
-    lines.join("\n") + "\n"
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Company, Mover, SkippedMover, change_percent, format_assessments, format_movers,
-        format_skipped, require_tight_spread, scanner_subscription, select_movers,
+        Args, Mover, SkippedMover, change_percent, format_movers, format_skipped,
+        require_tight_spread, scanner_subscription, select_movers,
     };
-    use crate::{
-        assessment::{Assessment, Confidence, Verdict},
-        options::tests::quoted_put,
-    };
+    use crate::options::tests::quoted_put;
     use clap::Parser;
     use ibapi::{
         contracts::{Contract, TagValue},
@@ -688,8 +492,6 @@ mod tests {
             contract: Contract::stock(symbol).build(),
             quote,
             option: quoted_put(symbol, 1.9_f64, 2.1_f64),
-            bars: Vec::new(),
-            company: Company::default(),
         }
     }
 
@@ -699,13 +501,12 @@ mod tests {
         let cli = TestCli::try_parse_from(["screen"]).unwrap();
 
         assert_eq!(cli.args, Args::default());
-        assert_eq!(cli.args.count, 5);
+        assert_eq!(cli.args.count, 2);
         assert!((cli.args.min_price - 10.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_volume, 1_000_000);
         assert!((cli.args.max_iv_rank - 80.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 50_000);
         assert!((cli.args.max_option_spread - 10.0_f64).abs() < f64::EPSILON);
-        assert!(!cli.args.assess);
     }
 
     #[test]
@@ -901,15 +702,13 @@ mod tests {
                 contract: Contract::stock("AAPL").build(),
                 quote: Quote::default(),
                 option: quoted_put("AAPL", 1.0_f64, 3.0_f64),
-                bars: Vec::new(),
-                company: Company::default(),
             },
         ];
 
         assert_eq!(
-            format_movers("Gainers:", &movers),
+            format_movers(&movers),
             concat!(
-                "Gainers:\n",
+                "Biggest movers since the previous close:\n",
                 "  Symbol         Last  Prev. close    Change         Volume",
                 "  Option                  Spread\n",
                 "  NVDA         112.00       100.00   +12.00%        1234567",
@@ -918,7 +717,10 @@ mod tests {
                 "  2026-12-18 $110 put     100.0%\n",
             ),
         );
-        assert_eq!(format_movers("Losers:", &[]), "Losers:\n  None\n");
+        assert_eq!(
+            format_movers(&[]),
+            "Biggest movers since the previous close:\n  None\n",
+        );
     }
 
     #[test]
@@ -952,56 +754,5 @@ mod tests {
             "Skipped:\n  SLS: no options expire 4 to 11 days out\n",
         );
         assert_eq!(format_skipped(&[]), "Skipped:\n  None\n");
-    }
-
-    #[test]
-    fn format_assessments_with_sources_and_failures() {
-        // Confirm each verdict is listed with its explanation and sources, and a failure with why.
-        let mover = |symbol| Mover {
-            contract: Contract::stock(symbol).build(),
-            quote: Quote::default(),
-            option: quoted_put(symbol, 1.9_f64, 2.1_f64),
-            bars: Vec::new(),
-            company: Company::default(),
-        };
-        let (gainer, loser, unknown) = (mover("NVDA"), mover("AAPL"), mover("MSFT"));
-
-        assert_eq!(
-            format_assessments([
-                (
-                    &gainer,
-                    Ok(Assessment {
-                        verdict: Verdict::Overreacted,
-                        confidence: Confidence::High,
-                        explanation: "The guidance was in line.".to_owned(),
-                        price_target: 140.25_f64,
-                        sources: vec!["https://a.example".to_owned()],
-                    }),
-                ),
-                (
-                    &loser,
-                    Ok(Assessment {
-                        verdict: Verdict::DidNotOverreact,
-                        confidence: Confidence::Low,
-                        explanation: "Earnings missed badly.\n\nGuidance was cut.".to_owned(),
-                        price_target: 180.0_f64,
-                        sources: vec![],
-                    }),
-                ),
-                (&unknown, Err("timed out")),
-            ]),
-            concat!(
-                "Assessments:\n",
-                "  NVDA: overreacted (high confidence, price target: $140.25)\n",
-                "    The guidance was in line.\n",
-                "    Sources:\n",
-                "      https://a.example\n",
-                "  AAPL: did not overreact (low confidence, price target: $180.00)\n",
-                "    Earnings missed badly.\n",
-                "\n",
-                "    Guidance was cut.\n",
-                "  MSFT: assessment failed: timed out\n",
-            ),
-        );
     }
 }

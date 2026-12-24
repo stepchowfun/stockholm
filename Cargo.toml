@@ -1,6 +1,6 @@
 [package]
 name = "stockholm"
-version = "0.4.10"
+version = "0.5.0"
 edition = "2024"
 description = "A laboratory for algorithmic trading."
 documentation = "https://github.com/stepchowfun/stockholm"
@@ -10,7 +10,6 @@ license = "MIT"
 keywords = ["algorithmic-trading", "interactive-brokers", "market-data", "stock-screener", "trading-bot"]
 
 [dependencies]
-async-openai = { version = "0.43.0", features = ["responses"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.6.10", features = ["derive"] }
 env_logger = "0.11.13"
@@ -18,8 +17,6 @@ futures = "0.3.34"
 ibapi = "6.2.0"
 jiff = { version = "1.1.1", default-features = false, features = ["static", "std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 log = "0.4.35"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1.54.2", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.3", features = ["v4"] }

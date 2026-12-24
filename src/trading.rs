@@ -1,11 +1,11 @@
 use crate::{
-    assessment::{Confidence, Verdict},
-    daily_screen::{AssessedMover, DailyScreen},
-    market_hours::{
-        DAILY_SCREEN_END_TIME, DAILY_SCREEN_START_TIME, SELLING_DURATION, eastern_time,
-        usual_sell_start,
+    daily_screen::DailyScreen,
+    market_hours::{SELLING_DURATION, USUAL_OPEN_TIME, eastern_time, usual_sell_start},
+    run::{
+        BrokerOrder, BrokerState, Holding, QuotedContract, SharedState, Side, contract_name,
+        remove_open_order, smart_routed,
     },
-    run::{BrokerOrder, Holding, QuotedContract, SharedState, Side, contract_name, smart_routed},
+    screen::Mover,
 };
 use ibapi::{
     Client,
@@ -24,15 +24,24 @@ use uuid::Uuid;
 // The bot's orders carry references with this prefix, which tells them apart from other orders.
 pub const ORDER_REF_PREFIX: &str = "stockholm:";
 
-// All the picks together get at most this fraction of the account's equity.
+// The day's picks share this fraction of the account's equity equally.
 const BUDGET: f64 = 0.4_f64;
+
+// The bot first tries to sell what it bought for this much more than it paid, as a fraction of the
+// price. Once this long has passed since the purchase, it sells at the ask instead.
+const MARKUP: f64 = 0.05_f64;
+const MARKUP_DURATION: SignedDuration = SignedDuration::from_mins(20);
+
+// An order keeps its price for at least this long, to give the market time to come to it. After
+// an order is refused, the bot also waits this long before it tries that option again.
+const TRADE_INTERVAL: SignedDuration = SignedDuration::from_mins(5);
+
+// Fills and position changes arrive separately, so the bot waits this long after either, or after
+// it sends anything, before it trades, for the account's orders and positions to agree.
+const SETTLE_DELAY: SignedDuration = SignedDuration::from_secs(10);
 
 // Each option the screen picks is for this many shares [ref:standard_options].
 const SHARES_PER_CONTRACT: f64 = 100.0_f64;
-
-// Fills and position changes arrive separately, so the bot waits this long after either before it
-// trades, for the account's orders and positions to agree.
-const SETTLE_DELAY: SignedDuration = SignedDuration::from_secs(10);
 
 // Every option accepts prices in nickels below this price and in dimes from it up, though many
 // accept finer ones.
@@ -40,94 +49,242 @@ const TICK_BREAK: f64 = 3.0_f64;
 const SMALL_TICK: f64 = 0.05_f64;
 const LARGE_TICK: f64 = 0.1_f64;
 
-// This order is one the bot is about to place.
+// This is one step toward the orders the bot wants to have open.
 #[derive(Debug, PartialEq)]
-struct NewOrder {
-    // The option, routed through the smart router
-    contract: Contract,
+enum Step {
+    // Place a new limit order.
+    Place {
+        // The option, routed through the smart router
+        contract: Box<Contract>,
 
-    // Whether the order buys or sells
-    side: Side,
+        // Whether the order buys or sells
+        side: Side,
 
-    // The number of contracts
-    quantity: f64,
+        // The number of contracts
+        quantity: f64,
 
-    // The limit price
-    limit: f64,
+        // The limit price
+        limit: f64,
+    },
+
+    // Change an open order's size or price.
+    Change {
+        // The connection's ID for the order
+        order_id: i32,
+
+        // The number of contracts still to be filled
+        remaining_quantity: f64,
+
+        // The limit price
+        limit: f64,
+    },
+
+    // Cancel an open order.
+    Cancel {
+        // The connection's ID for the order
+        order_id: i32,
+    },
 }
 
-// Buy options after the day's screen, sell them before the market closes, and keep every open order
-// at the midpoint of its option's bid and ask. Nothing happens until the initial snapshot of
-// positions has arrived and the account's orders and positions have settled.
+// Trade the day's picks and sell every other option in the account. This runs often, since it only
+// does what's needed to get from the open orders to the ones the bot wants.
 pub async fn trade(
     client: &Client,
     shared_state: &RwLock<SharedState>,
     daily_screen: &watch::Sender<DailyScreen>,
-    traded_screen: &mut Option<Timestamp>,
 ) -> Result<(), Box<dyn Error>> {
     // Decide what to do under one lock.
-    let now = Timestamp::now();
-    let selling = selling_time(sell_start(&daily_screen.borrow(), now), now);
-    let (cancellations, price_changes, new_orders) = {
-        let shared_state = shared_state.read().await;
-        let broker_state = &shared_state.broker;
-        let Some(positions) = &broker_state.positions else {
-            return Ok(());
-        };
-        if broker_state
-            .last_change
-            .is_some_and(|last_change| now < last_change + SETTLE_DELAY)
-        {
-            return Ok(());
-        }
-        let cancellations = broker_state
-            .open_orders
-            .iter()
-            .filter(|(_, order)| selling && order.side == Side::Buy)
-            .map(|(&order_id, _)| order_id)
-            .collect::<Vec<_>>();
-        let price_changes = plan_price_changes(&broker_state.open_orders, &broker_state.quotes)
-            .into_iter()
-            .filter(|(order_id, _)| !cancellations.contains(order_id))
-            .collect::<Vec<_>>();
-        let new_orders = if selling {
-            plan_sells(positions, &broker_state.open_orders, &broker_state.quotes)
-        } else {
-            plan_screen_buys(
-                &daily_screen.borrow(),
-                traded_screen,
-                positions,
-                &broker_state.open_orders,
-                broker_state.equity_with_loan_value,
-                now,
-            )
-        };
-        (cancellations, price_changes, new_orders)
-    };
+    let steps = plan_steps(
+        &shared_state.read().await.broker,
+        &daily_screen.borrow(),
+        Timestamp::now(),
+    );
 
-    // Cancel the buys still open once it's time to sell, move the other open orders to the
-    // midpoint, and place the new orders.
-    for order_id in cancellations {
-        cancel_order(client, shared_state, order_id).await?;
-    }
-    for (order_id, limit) in price_changes {
-        change_limit_price(client, shared_state, order_id, limit).await?;
-    }
-    for order in &new_orders {
-        place_order(client, shared_state, order).await?;
+    // Do it.
+    for step in steps {
+        match step {
+            Step::Place {
+                contract,
+                side,
+                quantity,
+                limit,
+            } => place_order(client, shared_state, *contract, side, quantity, limit).await?,
+            Step::Change {
+                order_id,
+                remaining_quantity,
+                limit,
+            } => change_order(client, shared_state, order_id, remaining_quantity, limit).await?,
+            Step::Cancel { order_id } => cancel_order(client, shared_state, order_id).await?,
+        }
     }
 
     Ok(())
 }
 
-// Say whether a screen that finished at one moment can be traded on at another: only if it finished
-// in that weekday's screening window, and only until it's time to sell.
-fn buying_time(screened_at: Timestamp, sell_at: DateTime, now: Timestamp) -> bool {
-    let (screened_at, now) = (eastern_time(screened_at), eastern_time(now));
-    !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
-        && screened_at.date() == now.date()
-        && (DAILY_SCREEN_START_TIME..DAILY_SCREEN_END_TIME).contains(&screened_at.time())
-        && now < sell_at
+// Get the stocks whose options the bot can buy now: the ones the day's screen found, until it's
+// time to sell.
+pub fn picks(daily_screen: &DailyScreen, now: Timestamp) -> &[Mover] {
+    let now = eastern_time(now);
+    daily_screen
+        .last_success
+        .as_ref()
+        .filter(|result| {
+            let sell_at = result.sell_at.datetime();
+            sell_at.date() == now.date() && now < sell_at
+        })
+        .map_or(&[], |result| &result.movers)
+}
+
+// Log how much of each pick's option the bot can afford at the price the screen saw, which explains
+// why it might not trade one.
+pub fn log_picks(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Timestamp) {
+    let picks = picks(daily_screen, now);
+    let Some(budget) = budget_per_pick(broker_state, picks) else {
+        return;
+    };
+    for pick in picks {
+        info!(
+            "The bot can afford {} of the {} {} at ${:.2}, with a budget of ${budget:.2}.",
+            affordable_quantity(budget, pick.option.bid),
+            pick.contract.symbol,
+            pick.option.name(),
+            pick.option.bid,
+        );
+    }
+}
+
+// Plan the steps to the orders the bot wants. There are none outside market hours, before the
+// initial snapshot of positions arrives, or until the account's orders and positions settle.
+fn plan_steps(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Timestamp) -> Vec<Step> {
+    // Wait until it's possible to trade and clear what the account holds.
+    let sell_at = sell_start(daily_screen, now);
+    let Some(positions) = &broker_state.positions else {
+        return Vec::new();
+    };
+    if !market_open(sell_at, now)
+        || broker_state
+            .last_change
+            .is_some_and(|last_change| now < last_change + SETTLE_DELAY)
+    {
+        return Vec::new();
+    }
+
+    // Consider every option that's picked, held, or being traded.
+    let picks = picks(daily_screen, now);
+    let picked = picks
+        .iter()
+        .map(|pick| (pick.option.contract.contract_id, &pick.option.contract))
+        .collect::<BTreeMap<_, _>>();
+    let held = positions
+        .iter()
+        .filter(|(_, holding)| holds_option(holding))
+        .map(|(&contract_id, holding)| (contract_id, &holding.contract));
+    let ordered = broker_state
+        .open_orders
+        .values()
+        .map(|order| (order.contract.contract_id, &order.contract));
+    let contracts = held
+        .chain(ordered)
+        .chain(picked.clone())
+        .collect::<BTreeMap<_, _>>();
+
+    // Plan the steps for each one.
+    let budget = budget_per_pick(broker_state, picks);
+    contracts
+        .into_iter()
+        .flat_map(|(contract_id, contract)| {
+            // Sell what's held, or else buy what's picked. IBKR doesn't allow open orders on both
+            // sides of the same option, so it's never both.
+            let quoted = broker_state.quotes.get(&contract_id);
+            let holding = positions
+                .get(&contract_id)
+                .filter(|holding| holds_option(holding));
+            let (side, order) = match holding {
+                Some(holding) => {
+                    let limit = markup_price(broker_state, contract_id, now)
+                        .filter(|_| eastern_time(now) < sell_at)
+                        .or(quoted.and_then(ask));
+                    (
+                        Some(Side::Sell),
+                        limit.map(|limit| (holding.quantity, limit)),
+                    )
+                }
+                None if picked.contains_key(&contract_id) => (
+                    Some(Side::Buy),
+                    budget
+                        .zip(quoted.and_then(bid))
+                        .map(|(budget, bid)| (affordable_quantity(budget, bid), bid)),
+                ),
+                None => (None, None),
+            };
+            plan_contract_steps(broker_state, contract, side, order, now)
+        })
+        .collect()
+}
+
+// Plan the steps to one open order for a contract, on the given side and with the given quantity
+// and price, or to none if there's no side. If the quantity and price aren't known, as before the
+// first quote arrives, any order on the right side stays as it is.
+fn plan_contract_steps(
+    broker_state: &BrokerState,
+    contract: &Contract,
+    side: Option<Side>,
+    order: Option<(f64, f64)>,
+    now: Timestamp,
+) -> Vec<Step> {
+    // Cancel every order but one on the right side.
+    let (mut right, mut wrong) = broker_state
+        .open_orders
+        .iter()
+        .filter(|(_, order)| order.contract.contract_id == contract.contract_id)
+        .partition::<Vec<_>, _>(|(_, order)| Some(order.side) == side && !order.canceling);
+    wrong.extend(right.split_off(right.len().min(1_usize)));
+    if !wrong.is_empty() {
+        return wrong
+            .into_iter()
+            .map(|(&order_id, _)| Step::Cancel { order_id })
+            .collect();
+    }
+
+    // Stop if there's nothing to order.
+    let (Some(side), Some((quantity, limit))) = (side, order) else {
+        return Vec::new();
+    };
+    if quantity < 1.0_f64 {
+        return Vec::new();
+    }
+
+    // Place an order if there isn't one, unless the last one was refused recently.
+    let Some((&order_id, order)) = right.first().copied() else {
+        let refused = broker_state
+            .refusals
+            .get(&contract.contract_id)
+            .is_some_and(|&refused_at| now < refused_at + TRADE_INTERVAL);
+        return if refused {
+            Vec::new()
+        } else {
+            vec![Step::Place {
+                contract: Box::new(smart_routed(contract)),
+                side,
+                quantity,
+                limit,
+            }]
+        };
+    };
+
+    // Otherwise, reprice it if it's had its price for long enough. Resize a sell right away, so it
+    // covers exactly what's held, but only resize a buy along with its price.
+    let reprice = now >= order.priced_at + TRADE_INTERVAL && differs(limit, order.price);
+    let resize = side == Side::Sell && differs(quantity, order.remaining_quantity);
+    if reprice || resize {
+        vec![Step::Change {
+            order_id,
+            remaining_quantity: quantity,
+            limit: if reprice { limit } else { order.price },
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 // Get when to start selling today from the day's screen. Without one, as after a restart at 2 PM,
@@ -142,225 +299,106 @@ fn sell_start(daily_screen: &DailyScreen, now: Timestamp) -> DateTime {
         .unwrap_or_else(|| usual_sell_start(today))
 }
 
-// Say whether it's time to sell: on a weekday, from the given time until the market closes.
-fn selling_time(sell_at: DateTime, now: Timestamp) -> bool {
+// Say whether the market is open, given when to start selling that day.
+fn market_open(sell_at: DateTime, now: Timestamp) -> bool {
     let now = eastern_time(now);
     !matches!(now.weekday(), Weekday::Saturday | Weekday::Sunday)
-        && (sell_at..sell_at + SELLING_DURATION).contains(&now)
+        && (now.date().to_datetime(USUAL_OPEN_TIME)..sell_at + SELLING_DURATION).contains(&now)
 }
 
-// Plan the buys for the latest screen, once per screen, if it can be traded on now. So the bot
-// never buys twice in a day, there are no buys if the account already has option positions or open
-// orders.
-fn plan_screen_buys(
-    daily_screen: &DailyScreen,
-    traded_screen: &mut Option<Timestamp>,
-    positions: &BTreeMap<i32, Holding>,
-    open_orders: &BTreeMap<i32, BrokerOrder>,
-    equity: Option<f64>,
-    now: Timestamp,
-) -> Vec<NewOrder> {
-    // Find a screen that hasn't been traded on and can be now, once the equity is known.
-    let Some(result) = &daily_screen.last_success else {
-        return Vec::new();
-    };
-    let screened_at = result.at.timestamp();
-    let sell_at = result.sell_at.datetime();
-    if *traded_screen == Some(screened_at) || !buying_time(screened_at, sell_at, now) {
-        return Vec::new();
-    }
-    let Some(equity) = equity else {
-        return Vec::new();
-    };
-
-    // Trade on it once, unless the account already has option positions or open orders.
-    *traded_screen = Some(screened_at);
-    if positions.values().any(holds_option) || !open_orders.is_empty() {
-        info!("Not buying today, since the account already has option positions or open orders.");
-        return Vec::new();
-    }
-    let buys = plan_buys(result.gainers.iter().chain(&result.losers), equity);
-    if buys.is_empty() {
-        info!("Not buying today, since no pick qualifies.");
-    }
-    buys
+// Divide the budget equally among the picks, if the account's equity is known.
+fn budget_per_pick(broker_state: &BrokerState, picks: &[Mover]) -> Option<f64> {
+    let count = u32::try_from(picks.len()).ok()?;
+    Some(broker_state.equity_with_loan_value? * BUDGET / f64::from(count))
 }
 
-// Plan buys of the options that bet against the moves the model judged overreactions with medium
-// or high confidence. Each pick gets a share of the equity that depends on the confidence, and all
-// the shares are scaled down together if they add up to more than the budget. A pick gets as many
-// contracts as its share affords at the midpoint, so one whose option costs too much is skipped.
-fn plan_buys<'a>(
-    movers: impl IntoIterator<Item = &'a AssessedMover>,
-    equity: f64,
-) -> Vec<NewOrder> {
-    // Find the picks and their shares of the equity.
-    let picks = movers
-        .into_iter()
-        .filter(|mover| mover.assessment.verdict == Verdict::Overreacted)
-        .filter_map(|mover| Some((mover, equity_share(mover.assessment.confidence)?)))
-        .collect::<Vec<_>>();
-
-    // Fit the shares in the budget.
-    let total_share = picks.iter().map(|(_, share)| share).sum::<f64>();
-    let scale = (BUDGET / total_share).min(1.0_f64);
-
-    // Size each buy.
-    picks
-        .into_iter()
-        .filter_map(|(mover, share)| {
-            let option = &mover.mover.option;
-            let limit = limit_price(Side::Buy, option.bid, option.ask);
-            let budget = equity * share * scale;
-            let cost = limit * SHARES_PER_CONTRACT;
-            let quantity = (budget / cost).floor();
-            if quantity < 1.0_f64 {
-                info!(
-                    "Skipping the {} {}, since one contract costs ${cost:.2}, more than its \
-                     ${budget:.2} share.",
-                    mover.mover.contract.symbol,
-                    option.name(),
-                );
-                return None;
-            }
-            Some(NewOrder {
-                contract: option.contract.clone(),
-                side: Side::Buy,
-                quantity,
-                limit,
-            })
-        })
-        .collect()
+// Count how many contracts a budget affords at a price.
+fn affordable_quantity(budget: f64, price: f64) -> f64 {
+    (budget / (price * SHARES_PER_CONTRACT)).floor()
 }
 
-// Give a pick's share of the equity by the model's confidence. Picks with low confidence get none.
-fn equity_share(confidence: Confidence) -> Option<f64> {
-    match confidence {
-        Confidence::Low => None,
-        Confidence::Medium => Some(0.2_f64),
-        Confidence::High => Some(0.4_f64),
-    }
-}
-
-// Plan sells of every long option position, less what open sells already cover. A position without
-// a quote with both a bid and an ask waits for one.
-fn plan_sells(
-    positions: &BTreeMap<i32, Holding>,
-    open_orders: &BTreeMap<i32, BrokerOrder>,
-    quotes: &BTreeMap<i32, QuotedContract>,
-) -> Vec<NewOrder> {
-    positions
-        .values()
-        .filter(|holding| holds_option(holding) && holding.quantity > 0.0_f64)
-        .filter_map(|holding| {
-            let contract_id = holding.contract.contract_id;
-            let open_sell_quantity = open_orders
-                .values()
-                .filter(|order| {
-                    order.contract.contract_id == contract_id && order.side == Side::Sell
-                })
-                .map(|order| order.remaining_quantity)
-                .sum::<f64>();
-            let quantity = holding.quantity - open_sell_quantity;
-            let (bid, ask) = two_sided(quotes.get(&contract_id)?)?;
-            (quantity >= 1.0_f64).then(|| NewOrder {
-                contract: smart_routed(&holding.contract),
-                side: Side::Sell,
-                quantity,
-                limit: limit_price(Side::Sell, bid, ask),
-            })
-        })
-        .collect()
-}
-
-// Say whether a holding is an open position in an option.
+// Say whether a holding is a long position in an option.
 fn holds_option(holding: &Holding) -> bool {
-    holding.contract.security_type == Some(SecurityType::Option) && holding.quantity != 0.0_f64
+    holding.contract.security_type == Some(SecurityType::Option) && holding.quantity > 0.0_f64
 }
 
-// Plan new limit prices for the open orders whose midpoints have moved, keyed by order ID. An order
-// without a quote with both a bid and an ask keeps its price.
-fn plan_price_changes(
-    open_orders: &BTreeMap<i32, BrokerOrder>,
-    quotes: &BTreeMap<i32, QuotedContract>,
-) -> Vec<(i32, f64)> {
-    open_orders
-        .iter()
-        .filter_map(|(&order_id, order)| {
-            let (bid, ask) = two_sided(quotes.get(&order.contract.contract_id)?)?;
-            let limit = limit_price(order.side, bid, ask);
-            ((limit - order.price).abs() >= 0.005_f64).then_some((order_id, limit))
-        })
-        .collect()
-}
-
-// Get a quote's bid and ask, if it has both and they aren't crossed.
-fn two_sided(quoted: &QuotedContract) -> Option<(f64, f64)> {
-    let (bid, ask) = (quoted.quote.bid?, quoted.quote.ask?);
-    (bid > 0.0_f64 && ask >= bid).then_some((bid, ask))
-}
-
-// Price an order at the midpoint of the bid and ask, rounded to a price every option accepts: down
-// for a buy and up for a sell. When the spread is too narrow for that, a buy waits at the bid and a
-// sell at the ask, which are always accepted prices, rather than crossing the spread.
-fn limit_price(side: Side, bid: f64, ask: f64) -> f64 {
-    let midpoint = f64::midpoint(bid, ask);
-    let tick = if midpoint < TICK_BREAK {
+// Mark up what the bot paid for a contract, if it bought it recently, rounded up to a price every
+// option accepts.
+fn markup_price(broker_state: &BrokerState, contract_id: i32, now: Timestamp) -> Option<f64> {
+    let last_buy = broker_state
+        .last_buys
+        .get(&contract_id)
+        .filter(|last_buy| now < last_buy.at + MARKUP_DURATION)?;
+    let price = last_buy.price * (1.0_f64 + MARKUP);
+    let tick = if price < TICK_BREAK {
         SMALL_TICK
     } else {
         LARGE_TICK
     };
-    let below = (midpoint / tick + 1e-6_f64).floor() * tick;
-    let above = (midpoint / tick - 1e-6_f64).ceil() * tick;
-    let price = match side {
-        Side::Buy => below.max(bid),
-        Side::Sell => above.min(ask),
-    };
-    (price * 100.0_f64).round() / 100.0_f64
+    let ticks = (price / tick - 1e-6_f64).ceil();
+    Some((ticks * tick * 100.0_f64).round() / 100.0_f64)
 }
 
-// Place a limit order, tagged as the bot's. A dry run only logs it.
+// Get the price to buy at, if there's an ask as well and the two aren't crossed.
+fn bid(quoted: &QuotedContract) -> Option<f64> {
+    let ask = ask(quoted)?;
+    quoted.quote.bid.filter(|&bid| bid > 0.0_f64 && bid <= ask)
+}
+
+// Get the price to sell at. There may be no bid, as when an option is nearly worthless.
+fn ask(quoted: &QuotedContract) -> Option<f64> {
+    quoted.quote.ask.filter(|&ask| ask > 0.0_f64)
+}
+
+// Say whether two prices or quantities differ by more than rounding.
+fn differs(left: f64, right: f64) -> bool {
+    (left - right).abs() >= 0.005_f64
+}
+
+// Place a limit order, tagged as the bot's. A dry run tracks it as open but doesn't send it.
 async fn place_order(
     client: &Client,
     shared_state: &RwLock<SharedState>,
-    order: &NewOrder,
+    contract: Contract,
+    side: Side,
+    quantity: f64,
+    limit: f64,
 ) -> Result<(), Box<dyn Error>> {
-    // Log the order instead of placing it during a dry run.
+    // Track the order before sending it, so the bot sees it even before IBKR reports it.
     let description = format!(
-        "{} {} {} at ${:.2}",
-        order.side,
-        order.quantity,
-        contract_name(&order.contract),
-        order.limit,
+        "{side} {quantity} {} at ${limit:.2}",
+        contract_name(&contract),
     );
-    if shared_state.read().await.dry_run {
-        info!("Dry run: would place an order to {description}.");
-        return Ok(());
-    }
-
-    // Track the order before sending it, so the next trade sees it even before IBKR reports it.
     let order_ref = format!("{ORDER_REF_PREFIX}{}", Uuid::new_v4().simple());
     let order_id = client.next_order_id();
-    shared_state.write().await.broker.open_orders.insert(
-        order_id,
-        BrokerOrder {
-            order_ref: order_ref.clone(),
-            contract: order.contract.clone(),
-            perm_id: None,
-            price: order.limit,
-            side: order.side,
-            filled_quantity: 0.0_f64,
-            remaining_quantity: order.quantity,
-        },
-    );
+    let dry_run = {
+        let mut shared_state = shared_state.write().await;
+        let now = Timestamp::now();
+        shared_state.broker.last_change = Some(now);
+        shared_state.broker.open_orders.insert(
+            order_id,
+            BrokerOrder {
+                order_ref: order_ref.clone(),
+                contract: contract.clone(),
+                perm_id: None,
+                price: limit,
+                side,
+                filled_quantity: 0.0_f64,
+                remaining_quantity: quantity,
+                priced_at: now,
+                canceling: false,
+            },
+        );
+        shared_state.dry_run
+    };
+
+    // Send it, unless this is a dry run.
+    if dry_run {
+        info!("Dry run: would place order {order_id} to {description}.");
+        return Ok(());
+    }
     send_limit_order(
-        client,
-        order_id,
-        &order_ref,
-        &order.contract,
-        order.side,
-        order.quantity,
-        order.limit,
+        client, order_id, &order_ref, &contract, side, quantity, limit,
     )
     .await?;
     info!("Placed order {order_id} to {description}.");
@@ -368,36 +406,43 @@ async fn place_order(
     Ok(())
 }
 
-// Move an open order to a new limit price, keeping everything else about it. A dry run only logs
-// the change.
-async fn change_limit_price(
+// Change how much of an open order remains and its limit price, keeping everything else about it. A
+// dry run only changes the tracked order.
+async fn change_order(
     client: &Client,
     shared_state: &RwLock<SharedState>,
     order_id: i32,
+    remaining_quantity: f64,
     limit: f64,
 ) -> Result<(), Box<dyn Error>> {
-    // Look up the order, recording its new price unless this is a dry run.
-    let (order_ref, contract, side, total_quantity, dry_run) = {
+    // Look up the order and record the change.
+    let (order_ref, contract, side, filled_quantity, dry_run) = {
         let mut shared_state = shared_state.write().await;
         let dry_run = shared_state.dry_run;
+        let now = Timestamp::now();
+        shared_state.broker.last_change = Some(now);
         let Some(order) = shared_state.broker.open_orders.get_mut(&order_id) else {
             return Ok(());
         };
-        if !dry_run {
-            order.price = limit;
+        if differs(limit, order.price) {
+            order.priced_at = now;
         }
+        order.price = limit;
+        order.remaining_quantity = remaining_quantity;
         (
             order.order_ref.clone(),
             order.contract.clone(),
             order.side,
-            order.filled_quantity + order.remaining_quantity,
+            order.filled_quantity,
             dry_run,
         )
     };
 
-    // Resend the order with its new price, giving its total quantity, filled contracts included.
+    // Resend the order, giving its total quantity, filled contracts included, unless this is a dry
+    // run.
+    let description = format!("{remaining_quantity} remaining at ${limit:.2}");
     if dry_run {
-        info!("Dry run: would move order {order_id} to ${limit:.2}.");
+        info!("Dry run: would change order {order_id} to {description}.");
         return Ok(());
     }
     send_limit_order(
@@ -406,23 +451,36 @@ async fn change_limit_price(
         &order_ref,
         &contract,
         side,
-        total_quantity,
+        filled_quantity + remaining_quantity,
         limit,
     )
     .await?;
-    info!("Moved order {order_id} to ${limit:.2}.");
+    info!("Changed order {order_id} to {description}.");
 
     Ok(())
 }
 
-// Ask IBKR to cancel an order. The order stays tracked until IBKR reports that it's over. A dry
-// run only logs the cancellation.
+// Ask IBKR to cancel an order. The order stays tracked until IBKR reports that it's over. A dry run
+// only stops tracking it.
 async fn cancel_order(
     client: &Client,
     shared_state: &RwLock<SharedState>,
     order_id: i32,
 ) -> Result<(), Box<dyn Error>> {
-    if shared_state.read().await.dry_run {
+    // Record that the bot wants the order canceled.
+    let dry_run = {
+        let mut shared_state = shared_state.write().await;
+        shared_state.broker.last_change = Some(Timestamp::now());
+        if shared_state.dry_run {
+            remove_open_order(&mut shared_state.broker, order_id, None);
+        } else if let Some(order) = shared_state.broker.open_orders.get_mut(&order_id) {
+            order.canceling = true;
+        }
+        shared_state.dry_run
+    };
+
+    // Cancel it, unless this is a dry run.
+    if dry_run {
         info!("Dry run: would cancel order {order_id}.");
         return Ok(());
     }
@@ -463,163 +521,493 @@ async fn send_limit_order(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        NewOrder, buying_time, limit_price, plan_buys, plan_price_changes, plan_screen_buys,
-        plan_sells, sell_start, selling_time,
-    };
+    use super::{Step, affordable_quantity, market_open, picks, plan_steps, sell_start};
     use crate::{
-        assessment::{Assessment, Confidence, Verdict},
-        daily_screen::{AssessedMover, DailyScreen, ScreenResult},
+        daily_screen::{DailyScreen, ScreenResult},
         options::tests::quoted_put,
-        run::{BrokerOrder, Holding, QuotedContract, Side},
-        screen::{Company, Mover},
+        run::{
+            BrokerOrder, BrokerState, Buy, Holding, QuotedContract, Side, initial_broker_state,
+            smart_routed,
+        },
+        screen::Mover,
     };
     use ibapi::{
         contracts::{Contract, SecurityType},
         market_data::realtime::Quote,
     };
-    use jiff::{Timestamp, civil::date};
+    use jiff::{SignedDuration, Timestamp, civil::date};
     use std::collections::BTreeMap;
+
+    // Trade at this moment unless a test says otherwise. It's an hour after the example screen.
+    const NOON: &str = "2026-12-17T12:00:00-05:00";
 
     // Parse a moment with its offset from UTC.
     fn at(text: &str) -> Timestamp {
         text.parse().unwrap()
     }
 
-    // Build a mover whose put has a bid and an ask, with the model's verdict and confidence.
-    fn mover(
-        symbol: &str,
-        bid: f64,
-        ask: f64,
-        verdict: Verdict,
-        confidence: Confidence,
-    ) -> AssessedMover {
-        AssessedMover {
-            mover: Mover {
-                contract: Contract::stock(symbol).build(),
-                quote: Quote::default(),
-                option: quoted_put(symbol, bid, ask),
-                bars: Vec::new(),
-                company: Company::default(),
-            },
-            assessment: Assessment {
-                verdict,
-                confidence,
-                explanation: String::new(),
-                price_target: 100.0_f64,
-                sources: Vec::new(),
-            },
-        }
-    }
-
-    // Build a contract with an ID and a security type, routed nowhere yet.
-    fn contract(contract_id: i32, security_type: SecurityType) -> Contract {
+    // Build an option contract with an ID.
+    fn option(contract_id: i32) -> Contract {
         Contract {
             contract_id,
-            security_type: Some(security_type),
-            exchange: "".into(),
-            ..Contract::default()
+            ..quoted_put("A", 1.9_f64, 2.1_f64).contract
         }
     }
 
-    // Build an open order with a remaining quantity.
-    fn order(contract: Contract, side: Side, price: f64, remaining_quantity: f64) -> BrokerOrder {
-        BrokerOrder {
-            order_ref: "stockholm:test".to_string(),
-            contract,
-            perm_id: None,
-            price,
-            side,
-            filled_quantity: 0.0_f64,
-            remaining_quantity,
+    // Finish a screen that picked options with the given contract IDs, on a day when selling starts
+    // at 3:30 PM.
+    fn screen(contract_ids: &[i32]) -> DailyScreen {
+        DailyScreen {
+            last_success: Some(ScreenResult {
+                at: "2026-12-17T11:00:00-05:00[-05:00]".parse().unwrap(),
+                sell_at: "2026-12-17T15:30:00-05:00[-05:00]".parse().unwrap(),
+                movers: contract_ids
+                    .iter()
+                    .map(|&contract_id| {
+                        let mut quoted = quoted_put("A", 1.9_f64, 2.1_f64);
+                        quoted.contract = option(contract_id);
+                        Mover {
+                            contract: Contract::stock("A").build(),
+                            quote: Quote::default(),
+                            option: quoted,
+                        }
+                    })
+                    .collect(),
+                skipped: Vec::new(),
+            }),
+            ..DailyScreen::default()
         }
     }
 
-    // Build a contract's quote with a bid and an ask.
-    fn quoted(contract: Contract, bid: f64, ask: f64) -> (i32, QuotedContract) {
+    // Build an account with $10,000 of equity and nothing in it, in a market where every option in
+    // the tests is quoted at $1.90 bid and $2.10 ask.
+    fn account() -> BrokerState {
         let mut quote = Quote::default();
-        quote.bid = Some(bid);
-        quote.ask = Some(ask);
-        (
-            contract.contract_id,
-            QuotedContract {
-                contract,
-                quote,
-                updated_at: None,
-            },
-        )
+        quote.bid = Some(1.9_f64);
+        quote.ask = Some(2.1_f64);
+        BrokerState {
+            positions: Some(BTreeMap::new()),
+            equity_with_loan_value: Some(10_000.0_f64),
+            quotes: (101_i32..=104_i32)
+                .map(|contract_id| {
+                    (
+                        contract_id,
+                        QuotedContract {
+                            contract: option(contract_id),
+                            quote: quote.clone(),
+                            updated_at: None,
+                        },
+                    )
+                })
+                .collect(),
+            ..initial_broker_state()
+        }
     }
 
-    // Compare prices to the cent.
-    fn assert_price(price: f64, expected: f64) {
-        assert!(
-            (price - expected).abs() < 0.001_f64,
-            "{price} != {expected}",
+    // Hold a quantity of an option.
+    fn hold(broker_state: &mut BrokerState, contract_id: i32, quantity: f64) {
+        broker_state.positions.as_mut().unwrap().insert(
+            contract_id,
+            Holding {
+                contract: option(contract_id),
+                quantity,
+            },
+        );
+    }
+
+    // Record that the bot paid $2.00 for an option at some moment.
+    fn buy(broker_state: &mut BrokerState, contract_id: i32, bought_at: &str) {
+        broker_state.last_buys.insert(
+            contract_id,
+            Buy {
+                price: 2.0_f64,
+                at: at(bought_at),
+            },
+        );
+    }
+
+    // Open an order for an option, priced long ago.
+    fn open(
+        broker_state: &mut BrokerState,
+        order_id: i32,
+        contract_id: i32,
+        side: Side,
+        price: f64,
+        remaining_quantity: f64,
+    ) {
+        broker_state.open_orders.insert(
+            order_id,
+            BrokerOrder {
+                order_ref: "stockholm:test".to_string(),
+                contract: option(contract_id),
+                perm_id: None,
+                price,
+                side,
+                filled_quantity: 0.0_f64,
+                remaining_quantity,
+                priced_at: Timestamp::UNIX_EPOCH,
+                canceling: false,
+            },
+        );
+    }
+
+    // Describe the placement of an order.
+    fn place(contract_id: i32, side: Side, quantity: f64, limit: f64) -> Step {
+        Step::Place {
+            contract: Box::new(smart_routed(&option(contract_id))),
+            side,
+            quantity,
+            limit,
+        }
+    }
+
+    #[test]
+    fn buy_each_pick_at_the_bid_with_an_equal_share() {
+        // Share 40% of $10,000 between two picks and then four. At $190 a contract, $2,000 buys 10
+        // contracts and $1,000 buys 5.
+        assert_eq!(
+            plan_steps(&account(), &screen(&[101_i32, 102_i32]), at(NOON)),
+            [101_i32, 102_i32].map(|id| place(id, Side::Buy, 10.0_f64, 1.9_f64)),
+        );
+        let four = [101_i32, 102_i32, 103_i32, 104_i32];
+        assert_eq!(
+            plan_steps(&account(), &screen(&four), at(NOON)),
+            four.map(|id| place(id, Side::Buy, 5.0_f64, 1.9_f64)),
         );
     }
 
     #[test]
-    fn price_at_the_midpoint_on_an_accepted_tick() {
-        // Round to dimes from $3 up and to nickels below, down for buys and up for sells.
-        assert_price(limit_price(Side::Buy, 14.2_f64, 15.3_f64), 14.7_f64);
-        assert_price(limit_price(Side::Sell, 14.2_f64, 15.3_f64), 14.8_f64);
-        assert_price(limit_price(Side::Buy, 1.21_f64, 1.3_f64), 1.25_f64);
-        assert_price(limit_price(Side::Sell, 1.21_f64, 1.3_f64), 1.3_f64);
-
-        // Keep a midpoint that's already on a tick.
-        assert_price(limit_price(Side::Buy, 2.9_f64, 3.1_f64), 3.0_f64);
-        assert_price(limit_price(Side::Sell, 2.9_f64, 3.1_f64), 3.0_f64);
-
-        // Wait at the bid or ask when the spread is too narrow to round inside it.
-        assert_price(limit_price(Side::Buy, 14.75_f64, 14.8_f64), 14.75_f64);
-        assert_price(limit_price(Side::Sell, 14.75_f64, 14.8_f64), 14.8_f64);
-        assert_price(limit_price(Side::Buy, 0.01_f64, 0.04_f64), 0.01_f64);
-        assert_price(limit_price(Side::Sell, 0.01_f64, 0.04_f64), 0.04_f64);
-    }
-
-    #[test]
-    fn buy_only_after_a_screen_in_the_window() {
-        // Trade on a screen from this weekday's window until it's time to sell.
-        let buying_time = |screened_at, now| {
-            let sell_at = date(2026, 12, 17).at(15, 30, 0, 0);
-            buying_time(at(screened_at), sell_at, at(now))
+    fn buy_nothing_unaffordable_or_unknown() {
+        // Skip picks when one contract costs more than its share, or when the equity, the quote,
+        // or the positions aren't known.
+        let daily_screen = screen(&[101_i32]);
+        let plan = |change: fn(&mut BrokerState)| {
+            let mut broker_state = account();
+            change(&mut broker_state);
+            plan_steps(&broker_state, &daily_screen, at(NOON))
         };
-        let screened_at = "2026-12-17T10:32:00-05:00";
-        assert!(buying_time(screened_at, "2026-12-17T10:33:00-05:00"));
-        assert!(buying_time(screened_at, "2026-12-17T15:29:59-05:00"));
-        assert!(!buying_time(screened_at, "2026-12-17T15:30:00-05:00"));
-
-        // Never trade on a screen from before or after the window, or from another day.
-        let now = "2026-12-17T12:30:00-05:00";
-        assert!(!buying_time("2026-12-17T10:29:00-05:00", now));
-        assert!(!buying_time("2026-12-17T12:01:00-05:00", now));
-        assert!(!buying_time("2026-12-16T10:32:00-05:00", now));
-
-        // Never trade on a weekend.
-        assert!(!super::buying_time(
-            at("2026-12-19T10:32:00-05:00"),
-            date(2026, 12, 19).at(15, 30, 0, 0),
-            at("2026-12-19T10:33:00-05:00"),
-        ));
+        assert_eq!(plan(|_| {}).len(), 1_usize);
+        assert_eq!(
+            plan(|state| state.equity_with_loan_value = Some(400.0_f64)),
+            Vec::new(),
+        );
+        assert_eq!(
+            plan(|state| state.equity_with_loan_value = None),
+            Vec::new(),
+        );
+        assert_eq!(plan(|state| state.quotes.clear()), Vec::new());
+        assert_eq!(plan(|state| state.positions = None), Vec::new());
     }
 
     #[test]
-    fn sell_for_the_last_half_hour_on_weekdays() {
+    fn sell_recent_purchases_at_a_markup_and_others_at_the_ask() {
+        // Hold one option bought 19 minutes ago, one bought 20 minutes ago, and one from another
+        // day.
+        let mut broker_state = account();
+        for contract_id in [101_i32, 102_i32, 103_i32] {
+            hold(&mut broker_state, contract_id, 3.0_f64);
+        }
+        buy(&mut broker_state, 101_i32, "2026-12-17T11:41:00-05:00");
+        buy(&mut broker_state, 102_i32, "2026-12-17T11:40:00-05:00");
+        broker_state.last_buys.get_mut(&101_i32).unwrap().price = 2.4_f64;
+
+        // Sell the first for 5% more than its $2.40, rounded up to a nickel, and the others at the
+        // ask, whether or not they were picked today.
+        assert_eq!(
+            plan_steps(&broker_state, &screen(&[101_i32]), at(NOON)),
+            vec![
+                place(101_i32, Side::Sell, 3.0_f64, 2.55_f64),
+                place(102_i32, Side::Sell, 3.0_f64, 2.1_f64),
+                place(103_i32, Side::Sell, 3.0_f64, 2.1_f64),
+            ],
+        );
+    }
+
+    #[test]
+    fn sell_without_a_bid_but_never_buy_without_one() {
+        // Hold one option and pick another, neither of which anyone is bidding for.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, 3.0_f64);
+        for quoted in broker_state.quotes.values_mut() {
+            quoted.quote.bid = None;
+        }
+
+        assert_eq!(
+            plan_steps(&broker_state, &screen(&[102_i32]), at(NOON)),
+            vec![place(101_i32, Side::Sell, 3.0_f64, 2.1_f64)],
+        );
+    }
+
+    #[test]
+    fn sell_only_long_options() {
+        // Hold a short option and a stock.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, -1.0_f64);
+        hold(&mut broker_state, 102_i32, 40.0_f64);
+        broker_state
+            .positions
+            .as_mut()
+            .unwrap()
+            .get_mut(&102_i32)
+            .unwrap()
+            .contract
+            .security_type = Some(SecurityType::Stock);
+
+        assert_eq!(
+            plan_steps(&broker_state, &screen(&[]), at(NOON)),
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn cancel_the_rest_of_a_buy_before_selling() {
+        // Fill part of a buy.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, 2.0_f64);
+        buy(&mut broker_state, 101_i32, "2026-12-17T11:59:00-05:00");
+        open(
+            &mut broker_state,
+            1_i32,
+            101_i32,
+            Side::Buy,
+            2.0_f64,
+            8.0_f64,
+        );
+        let daily_screen = screen(&[101_i32]);
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            vec![Step::Cancel { order_id: 1_i32 }],
+        );
+
+        // Sell only once the buy is over.
+        broker_state.open_orders.clear();
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            vec![place(101_i32, Side::Sell, 2.0_f64, 2.1_f64)],
+        );
+    }
+
+    #[test]
+    fn sell_everything_at_the_ask_before_the_close() {
+        // Hold a recent purchase with a sell at a markup, and have a buy open for another option.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, 2.0_f64);
+        buy(&mut broker_state, 101_i32, "2026-12-17T15:29:00-05:00");
+        broker_state.last_buys.get_mut(&101_i32).unwrap().price = 2.4_f64;
+        open(
+            &mut broker_state,
+            1_i32,
+            101_i32,
+            Side::Sell,
+            2.55_f64,
+            2.0_f64,
+        );
+        open(
+            &mut broker_state,
+            2_i32,
+            102_i32,
+            Side::Buy,
+            1.9_f64,
+            5.0_f64,
+        );
+        let daily_screen = screen(&[101_i32, 102_i32]);
+
+        // Leave both alone until it's time to sell. Then lower the sell and cancel the buy.
+        assert_eq!(
+            plan_steps(
+                &broker_state,
+                &daily_screen,
+                at("2026-12-17T15:29:59-05:00"),
+            ),
+            Vec::new(),
+        );
+        assert_eq!(
+            plan_steps(
+                &broker_state,
+                &daily_screen,
+                at("2026-12-17T15:30:00-05:00"),
+            ),
+            vec![
+                Step::Change {
+                    order_id: 1_i32,
+                    remaining_quantity: 2.0_f64,
+                    limit: 2.1_f64,
+                },
+                Step::Cancel { order_id: 2_i32 },
+            ],
+        );
+    }
+
+    #[test]
+    fn reprice_only_after_a_while() {
+        // Have a buy open below the bid, priced 5 minutes ago.
+        let mut broker_state = account();
+        open(
+            &mut broker_state,
+            1_i32,
+            101_i32,
+            Side::Buy,
+            1.8_f64,
+            22.0_f64,
+        );
+        broker_state.open_orders.get_mut(&1_i32).unwrap().priced_at =
+            at("2026-12-17T11:55:00-05:00");
+        let daily_screen = screen(&[101_i32]);
+
+        // Wait the full 5 minutes. Then move the buy to the bid, with as many contracts as the
+        // budget affords there.
+        assert_eq!(
+            plan_steps(
+                &broker_state,
+                &daily_screen,
+                at("2026-12-17T11:59:59-05:00"),
+            ),
+            Vec::new(),
+        );
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            vec![Step::Change {
+                order_id: 1_i32,
+                remaining_quantity: 21.0_f64,
+                limit: 1.9_f64,
+            }],
+        );
+
+        // Leave it alone when it's already at the bid, or there's no quote.
+        broker_state.open_orders.get_mut(&1_i32).unwrap().price = 1.9_f64;
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            Vec::new(),
+        );
+        broker_state.open_orders.get_mut(&1_i32).unwrap().price = 1.8_f64;
+        broker_state.quotes.clear();
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn resize_a_sell_right_away() {
+        // Hold more than a sell priced a moment ago covers, as when a buy fills while it's being
+        // canceled.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, 5.0_f64);
+        open(
+            &mut broker_state,
+            1_i32,
+            101_i32,
+            Side::Sell,
+            2.3_f64,
+            2.0_f64,
+        );
+        broker_state.open_orders.get_mut(&1_i32).unwrap().priced_at = at(NOON);
+
+        // Cover the rest without changing the price.
+        assert_eq!(
+            plan_steps(&broker_state, &screen(&[]), at(NOON)),
+            vec![Step::Change {
+                order_id: 1_i32,
+                remaining_quantity: 5.0_f64,
+                limit: 2.3_f64,
+            }],
+        );
+    }
+
+    #[test]
+    fn keep_one_order_per_option() {
+        // Open two sells for one holding, and a buy for an option that isn't picked.
+        let mut broker_state = account();
+        hold(&mut broker_state, 101_i32, 2.0_f64);
+        for order_id in [1_i32, 2_i32] {
+            open(
+                &mut broker_state,
+                order_id,
+                101_i32,
+                Side::Sell,
+                2.1_f64,
+                1.0_f64,
+            );
+        }
+        open(
+            &mut broker_state,
+            3_i32,
+            102_i32,
+            Side::Buy,
+            1.9_f64,
+            5.0_f64,
+        );
+
+        assert_eq!(
+            plan_steps(&broker_state, &screen(&[]), at(NOON)),
+            vec![
+                Step::Cancel { order_id: 2_i32 },
+                Step::Cancel { order_id: 3_i32 },
+            ],
+        );
+    }
+
+    #[test]
+    fn wait_for_the_account_to_settle_and_after_a_refusal() {
+        // Wait 10 seconds after a change to the account.
+        let daily_screen = screen(&[101_i32]);
+        let mut broker_state = account();
+        broker_state.last_change = Some(at(NOON) - SignedDuration::from_secs(9));
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            Vec::new(),
+        );
+        broker_state.last_change = Some(at(NOON) - SignedDuration::from_secs(10));
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)).len(),
+            1_usize,
+        );
+
+        // Wait 5 minutes after an order for the option is refused.
+        broker_state
+            .refusals
+            .insert(101_i32, at("2026-12-17T11:55:01-05:00"));
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)),
+            Vec::new(),
+        );
+        broker_state
+            .refusals
+            .insert(101_i32, at("2026-12-17T11:55:00-05:00"));
+        assert_eq!(
+            plan_steps(&broker_state, &daily_screen, at(NOON)).len(),
+            1_usize,
+        );
+    }
+
+    #[test]
+    fn pick_only_from_todays_screen_until_it_is_time_to_sell() {
+        let daily_screen = screen(&[101_i32]);
+        let count = |now| picks(&daily_screen, at(now)).len();
+        assert_eq!(count("2026-12-17T11:00:01-05:00"), 1_usize);
+        assert_eq!(count("2026-12-17T15:29:59-05:00"), 1_usize);
+        assert_eq!(count("2026-12-17T15:30:00-05:00"), 0_usize);
+        assert_eq!(count("2026-12-18T11:00:00-05:00"), 0_usize);
+        assert_eq!(picks(&DailyScreen::default(), at(NOON)), []);
+    }
+
+    #[test]
+    fn trade_only_while_the_market_is_open() {
         // Follow the usual hours.
         let sell_at = date(2026, 12, 17).at(15, 30, 0, 0);
-        assert!(!selling_time(sell_at, at("2026-12-17T15:29:59-05:00")));
-        assert!(selling_time(sell_at, at("2026-12-17T15:30:00-05:00")));
-        assert!(selling_time(sell_at, at("2026-12-17T15:59:59-05:00")));
-        assert!(!selling_time(sell_at, at("2026-12-17T16:00:00-05:00")));
+        assert!(!market_open(sell_at, at("2026-12-17T09:29:59-05:00")));
+        assert!(market_open(sell_at, at("2026-12-17T09:30:00-05:00")));
+        assert!(market_open(sell_at, at("2026-12-17T15:59:59-05:00")));
+        assert!(!market_open(sell_at, at("2026-12-17T16:00:00-05:00")));
 
         // Stop at an early close.
         let sell_at = date(2026, 12, 24).at(12, 30, 0, 0);
-        assert!(selling_time(sell_at, at("2026-12-24T12:30:00-05:00")));
-        assert!(!selling_time(sell_at, at("2026-12-24T13:00:00-05:00")));
+        assert!(market_open(sell_at, at("2026-12-24T12:59:59-05:00")));
+        assert!(!market_open(sell_at, at("2026-12-24T13:00:00-05:00")));
 
-        // Never sell on a weekend.
+        // Never trade on a weekend.
         let sell_at = date(2026, 12, 19).at(15, 30, 0, 0);
-        assert!(!selling_time(sell_at, at("2026-12-19T15:45:00-05:00")));
+        assert!(!market_open(sell_at, at("2026-12-19T12:00:00-05:00")));
     }
 
     #[test]
@@ -629,8 +1017,7 @@ mod tests {
             last_success: Some(ScreenResult {
                 at: "2026-12-24T10:32:00-05:00[-05:00]".parse().unwrap(),
                 sell_at: "2026-12-24T12:30:00-05:00[-05:00]".parse().unwrap(),
-                gainers: Vec::new(),
-                losers: Vec::new(),
+                movers: Vec::new(),
                 skipped: Vec::new(),
             }),
             ..DailyScreen::default()
@@ -654,226 +1041,9 @@ mod tests {
     }
 
     #[test]
-    fn size_buys_by_confidence_within_the_budget() {
-        // Offer picks with every combination that matters, on $10,000 of equity. The medium and
-        // high shares add up to 60%, so they're scaled down to 40%: $1,333.33 and $2,666.67.
-        let movers = [
-            mover(
-                "MED",
-                1.9_f64,
-                2.1_f64,
-                Verdict::Overreacted,
-                Confidence::Medium,
-            ),
-            mover(
-                "HIGH",
-                9.5_f64,
-                10.5_f64,
-                Verdict::Overreacted,
-                Confidence::High,
-            ),
-            mover(
-                "LOW",
-                1.9_f64,
-                2.1_f64,
-                Verdict::Overreacted,
-                Confidence::Low,
-            ),
-            mover(
-                "NOT",
-                1.9_f64,
-                2.1_f64,
-                Verdict::DidNotOverreact,
-                Confidence::High,
-            ),
-        ];
-        let buys = plan_buys(&movers, 10_000.0_f64);
-
-        // Buy 6 of the $200 medium contracts and 2 of the $1,000 high ones.
-        assert_eq!(
-            buys.iter()
-                .map(|buy| (buy.contract.symbol.as_str(), buy.quantity))
-                .collect::<Vec<_>>(),
-            vec![("MED", 6.0_f64), ("HIGH", 2.0_f64)],
-        );
-        assert!(buys.iter().all(|buy| buy.side == Side::Buy));
-        assert_price(buys[0].limit, 2.0_f64);
-        assert_price(buys[1].limit, 10.0_f64);
-
-        // Skip a pick whose option costs more than its share, giving the budget to no one else.
-        let movers = [
-            mover(
-                "MED",
-                1.9_f64,
-                2.1_f64,
-                Verdict::Overreacted,
-                Confidence::Medium,
-            ),
-            mover(
-                "PRICY",
-                25.0_f64,
-                26.0_f64,
-                Verdict::Overreacted,
-                Confidence::Medium,
-            ),
-        ];
-        let buys = plan_buys(&movers, 10_000.0_f64);
-        assert_eq!(buys.len(), 1_usize);
-        assert_eq!(buys[0].quantity, 10.0_f64);
-    }
-
-    #[test]
-    fn buy_once_per_screen_with_nothing_open() {
-        // Finish a screen in the window with one pick.
-        let daily_screen = DailyScreen {
-            last_success: Some(ScreenResult {
-                at: "2026-12-17T10:32:00-05:00[-05:00]".parse().unwrap(),
-                sell_at: "2026-12-17T15:30:00-05:00[-05:00]".parse().unwrap(),
-                gainers: vec![mover(
-                    "MED",
-                    1.9_f64,
-                    2.1_f64,
-                    Verdict::Overreacted,
-                    Confidence::Medium,
-                )],
-                losers: Vec::new(),
-                skipped: Vec::new(),
-            }),
-            ..DailyScreen::default()
-        };
-        let now = at("2026-12-17T10:33:00-05:00");
-        let positions = BTreeMap::new();
-        let open_orders = BTreeMap::new();
-
-        // Wait for the equity, then buy once.
-        let mut traded_screen = None;
-        let mut plan = |positions, open_orders, equity| {
-            plan_screen_buys(
-                &daily_screen,
-                &mut traded_screen,
-                positions,
-                open_orders,
-                equity,
-                now,
-            )
-        };
-        assert_eq!(plan(&positions, &open_orders, None), Vec::new());
-        assert_eq!(
-            plan(&positions, &open_orders, Some(10_000.0_f64)).len(),
-            1_usize,
-        );
-        assert_eq!(
-            plan(&positions, &open_orders, Some(10_000.0_f64)),
-            Vec::new(),
-        );
-
-        // Never buy while the account has an option position or an open order.
-        let option = contract(101_i32, SecurityType::Option);
-        let with_option = BTreeMap::from([(
-            101_i32,
-            Holding {
-                contract: option.clone(),
-                quantity: 1.0_f64,
-            },
-        )]);
-        let with_order = BTreeMap::from([(1_i32, order(option, Side::Sell, 1.0_f64, 1.0_f64))]);
-        for (positions, open_orders) in [(&with_option, &open_orders), (&positions, &with_order)] {
-            let mut traded_screen = None;
-            assert_eq!(
-                plan_screen_buys(
-                    &daily_screen,
-                    &mut traded_screen,
-                    positions,
-                    open_orders,
-                    Some(10_000.0_f64),
-                    now,
-                ),
-                Vec::new(),
-            );
-            assert!(traded_screen.is_some());
-        }
-    }
-
-    #[test]
-    fn sell_long_options_not_covered_by_open_sells() {
-        // Hold 3 contracts of an option with 1 already being sold, a covered option, an option
-        // without a quote, a short option, and a stock.
-        let partly_covered = contract(101_i32, SecurityType::Option);
-        let covered = contract(102_i32, SecurityType::Option);
-        let unquoted = contract(103_i32, SecurityType::Option);
-        let short = contract(104_i32, SecurityType::Option);
-        let stock = contract(105_i32, SecurityType::Stock);
-        let positions = [
-            (&partly_covered, 3.0_f64),
-            (&covered, 2.0_f64),
-            (&unquoted, 1.0_f64),
-            (&short, -1.0_f64),
-            (&stock, 40.0_f64),
-        ]
-        .into_iter()
-        .map(|(contract, quantity)| {
-            (
-                contract.contract_id,
-                Holding {
-                    contract: contract.clone(),
-                    quantity,
-                },
-            )
-        })
-        .collect();
-        let open_orders = BTreeMap::from([
-            (
-                1_i32,
-                order(partly_covered.clone(), Side::Sell, 2.0_f64, 1.0_f64),
-            ),
-            (2_i32, order(covered.clone(), Side::Sell, 2.0_f64, 2.0_f64)),
-            (
-                3_i32,
-                order(partly_covered.clone(), Side::Buy, 2.0_f64, 5.0_f64),
-            ),
-        ]);
-        let quotes = BTreeMap::from([
-            quoted(partly_covered.clone(), 1.9_f64, 2.1_f64),
-            quoted(covered, 1.9_f64, 2.1_f64),
-            quoted(short, 1.9_f64, 2.1_f64),
-            quoted(stock, 106.0_f64, 106.3_f64),
-        ]);
-
-        // Sell only the 2 uncovered contracts, at the midpoint through the smart router.
-        assert_eq!(
-            plan_sells(&positions, &open_orders, &quotes),
-            vec![NewOrder {
-                contract: Contract {
-                    exchange: "SMART".into(),
-                    ..partly_covered
-                },
-                side: Side::Sell,
-                quantity: 2.0_f64,
-                limit: 2.0_f64,
-            }],
-        );
-    }
-
-    #[test]
-    fn move_orders_whose_midpoints_moved() {
-        // Hold a buy whose midpoint moved, a sell whose midpoint didn't, and an unquoted order.
-        let moved = contract(101_i32, SecurityType::Option);
-        let unmoved = contract(102_i32, SecurityType::Option);
-        let unquoted = contract(103_i32, SecurityType::Option);
-        let open_orders = BTreeMap::from([
-            (1_i32, order(moved.clone(), Side::Buy, 2.0_f64, 1.0_f64)),
-            (2_i32, order(unmoved.clone(), Side::Sell, 2.0_f64, 1.0_f64)),
-            (3_i32, order(unquoted, Side::Sell, 2.0_f64, 1.0_f64)),
-        ]);
-        let quotes = BTreeMap::from([
-            quoted(moved, 2.1_f64, 2.3_f64),
-            quoted(unmoved, 1.9_f64, 2.1_f64),
-        ]);
-
-        // Move only the buy.
-        let changes = plan_price_changes(&open_orders, &quotes);
-        assert_eq!(changes.len(), 1_usize);
-        assert_eq!(changes[0].0, 1_i32);
-        assert_price(changes[0].1, 2.2_f64);
+    fn afford_whole_contracts() {
+        assert_eq!(affordable_quantity(1_000.0_f64, 1.9_f64), 5.0_f64);
+        assert_eq!(affordable_quantity(190.0_f64, 1.9_f64), 1.0_f64);
+        assert_eq!(affordable_quantity(189.0_f64, 1.9_f64), 0.0_f64);
     }
 }
