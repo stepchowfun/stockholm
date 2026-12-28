@@ -3,6 +3,7 @@ use crate::{
     daily_screen::{self, DailyScreen},
     screen::{self, Mover},
     trading::{self, ORDER_REF_PREFIX},
+    valuation::Valuation,
     web,
 };
 use clap::Args as ClapArgs;
@@ -111,9 +112,26 @@ pub struct BrokerState {
     // when IBKR refused it, keyed by contract ID
     pub refusals: BTreeMap<i32, Timestamp>,
 
-    // When an order or a position last changed, or the bot last sent an order or a change to one,
-    // if that has happened on this connection
-    pub last_change: Option<Timestamp>,
+    // When each contract's order or position last changed, or the bot last sent an order for it or
+    // a change to one, on this connection, keyed by contract ID
+    pub last_changes: BTreeMap<i32, Timestamp>,
+
+    // What each option picked today is worth, keyed by contract ID
+    pub valuations: BTreeMap<i32, Valuation>,
+
+    // How many times the bot has placed, changed, or canceled an order on this connection
+    pub order_requests: u32,
+
+    // How many of the bot's orders have finished with anything filled on this connection
+    pub filled_orders: u32,
+}
+
+impl BrokerState {
+    // Compute what IBKR calls the order efficiency ratio. IBKR may restrict accounts that stay
+    // above 20.
+    pub fn requests_per_fill(&self) -> f64 {
+        f64::from(self.order_requests) / (f64::from(self.filled_orders) + 1.0_f64)
+    }
 }
 
 // These details, reported by Interactive Brokers, describe one open Stockholm order.
@@ -289,7 +307,10 @@ pub fn initial_broker_state() -> BrokerState {
         net_liquidation: None,
         quotes: BTreeMap::new(),
         refusals: BTreeMap::new(),
-        last_change: None,
+        last_changes: BTreeMap::new(),
+        valuations: BTreeMap::new(),
+        order_requests: 0,
+        filled_orders: 0,
     }
 }
 
@@ -368,11 +389,12 @@ async fn run_control_step(
         let shared_state = connection_state.shared.read().await;
         let broker_state = &shared_state.broker;
         info!(
-            "Equity: {}; open orders: {}",
+            "Equity: {}; open orders: {}; order requests per fill: {:.1}",
             broker_state
                 .net_liquidation
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
             format_open_orders(&broker_state.open_orders),
+            broker_state.requests_per_fill(),
         );
     }
 
@@ -513,9 +535,9 @@ async fn reconcile_quote_streams(
     Ok(())
 }
 
-// List the contracts that need quotes, keyed by contract ID: every option picked, every contract
-// with a nonzero position, once the initial snapshot completes, and every contract with an open
-// order, routed through the smart router.
+// List the contracts that need quotes, keyed by contract ID: every option picked and its stock,
+// every contract with a nonzero position, once the initial snapshot completes, and every contract
+// with an open order, routed through the smart router.
 fn quote_contracts(
     picks: &[Mover],
     positions: Option<&BTreeMap<i32, Holding>>,
@@ -527,7 +549,11 @@ fn quote_contracts(
         .filter(|(_, holding)| holding.quantity.abs() > 0.0_f64)
         .map(|(_, holding)| &holding.contract)
         .chain(open_orders.values().map(|order| &order.contract))
-        .chain(picks.iter().map(|mover| &mover.option.contract))
+        .chain(
+            picks
+                .iter()
+                .flat_map(|mover| [&mover.contract, &mover.option.contract]),
+        )
         .map(|contract| (contract.contract_id, smart_routed(contract)))
         .collect()
 }
@@ -713,8 +739,13 @@ async fn stream_order_updates(
             OrderUpdate::OrderStatus(status) => {
                 update_order_status(shared_state, status).await;
             }
-            OrderUpdate::ExecutionData(_) => {
-                shared_state.write().await.broker.last_change = Some(Timestamp::now());
+            OrderUpdate::ExecutionData(data) => {
+                shared_state
+                    .write()
+                    .await
+                    .broker
+                    .last_changes
+                    .insert(data.contract.contract_id, Timestamp::now());
             }
             OrderUpdate::OpenOrder(_)
             | OrderUpdate::OrderBound(_)
@@ -809,7 +840,9 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
     broker_state
         .open_orders
         .insert(data.order.order_id, broker_order);
-    broker_state.last_change = Some(Timestamp::now());
+    broker_state
+        .last_changes
+        .insert(data.contract.contract_id, Timestamp::now());
 
     Ok(())
 }
@@ -817,22 +850,34 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
 // Apply an order's status, forgetting the order once it's over.
 async fn update_order_status(shared_state: &RwLock<SharedState>, status: &OrderStatus) {
     let broker_state = &mut shared_state.write().await.broker;
-    if status.status.is_terminal() {
-        let order = remove_open_order(
+    let contract_id = if status.status.is_terminal() {
+        // Forget the order, noting whether any of it was filled.
+        let Some(order) = remove_open_order(
             broker_state,
             status.order_id,
             (status.perm_id != 0).then_some(status.perm_id),
-        );
-        if let Some(order) = order
-            && status.status != OrderStatusKind::Filled
-        {
+        ) else {
+            return;
+        };
+        if status.status == OrderStatusKind::Filled || status.filled > 0.0_f64 {
+            broker_state.filled_orders += 1;
+        }
+        if status.status != OrderStatusKind::Filled {
             record_refusal(broker_state, &order);
         }
-    } else if let Some(order) = broker_state.open_orders.get_mut(&status.order_id) {
+        order.contract.contract_id
+    } else {
+        // Update the order's progress.
+        let Some(order) = broker_state.open_orders.get_mut(&status.order_id) else {
+            return;
+        };
         order.filled_quantity = status.filled;
         order.remaining_quantity = status.remaining;
-    }
-    broker_state.last_change = Some(Timestamp::now());
+        order.contract.contract_id
+    };
+    broker_state
+        .last_changes
+        .insert(contract_id, Timestamp::now());
 }
 
 // Stop tracking an order, returning it if it was tracked. It's found by the connection's order ID,
@@ -879,9 +924,12 @@ async fn stream_positions(
             continue;
         };
         let mut shared_state = shared_state.write().await;
-        shared_state.broker.last_change = Some(Timestamp::now());
         match update {
             PositionUpdate::Position(position) => {
+                shared_state
+                    .broker
+                    .last_changes
+                    .insert(position.contract.contract_id, Timestamp::now());
                 shared_state
                     .broker
                     .positions
@@ -1034,7 +1082,7 @@ mod tests {
         );
 
         // Quote long and short positions, but not closed ones, the order's contract, and the option
-        // picked, through the smart router.
+        // picked and its stock, through the smart router.
         let holding = |symbol: &str, contract_id, quantity| {
             (
                 contract_id,
@@ -1059,7 +1107,7 @@ mod tests {
         let contracts = quote_contracts(&picks, Some(&positions), &open_orders);
         assert_eq!(
             contracts.keys().copied().collect::<Vec<_>>(),
-            vec![101_i32, 103_i32, 104_i32, 105_i32],
+            vec![101_i32, 103_i32, 104_i32, 105_i32, 106_i32],
         );
         assert!(
             contracts

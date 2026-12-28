@@ -7,9 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.3] - 2026-12-28
 
+### Added
+
+- The bot estimates what each option it picks is worth, from the option's average price over the last 5 minutes and how far the stock has moved from its own average. The status page shows the estimate, and the log shows how many order requests the bot makes per order filled, which IBKR limits.
+
 ### Changed
 
-- The bot sells what it holds halfway between the bid and the ask, and it updates that price as often as every 30 seconds. Before, it asked for 3% more than it paid for 20 minutes and then sold at the ask, updated at most every 5 minutes. In replays of recent option quotes, this lost roughly half as much per trade, though it also traded more often. The bot ignores its own order when it works out the price, so it doesn't undercut itself, and it uses prices finer than nickels and dimes for options that are quoted in them.
+- The bot buys an option only when it looks cheap. It bids halfway between the bid and the ask once the option is worth at least 1% more than that, and it cancels the bid when the option is worth less. Before, it always bid as much as the highest bid.
+- The bot sells what it holds halfway between the bid and the ask, or for what the option is worth if that's more. It updates that price as often as every 30 seconds, when it would change by at least 2%. Before, it asked for 3% more than it paid for 20 minutes and then sold at the ask, updated at most every 5 minutes. In replays of recent option quotes, the new rules for buying and selling lost about 70% less per day than the old ones, but they still lost money.
+- The bot ignores its own order when it works out prices, so it doesn't chase itself, and it uses prices finer than nickels and dimes for options that are quoted in them.
+- After an order for one option changes, the bot no longer waits to trade the others.
 
 ### Removed
 

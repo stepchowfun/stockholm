@@ -7,6 +7,7 @@ mod options;
 mod run;
 mod screen;
 mod trading;
+mod valuation;
 mod value_parsers;
 mod web;
 
