@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The bot sells what it holds halfway between the bid and the ask, and it updates that price as often as every 30 seconds. Before, it asked for 3% more than it paid for 20 minutes and then sold at the ask, updated at most every 5 minutes. In replays of recent option quotes, this lost roughly half as much per trade. The bot ignores its own order when it works out the price, so it doesn't undercut itself, and it uses prices finer than nickels and dimes for options that are quoted in them.
+- The bot sells what it holds halfway between the bid and the ask, and it updates that price as often as every 30 seconds. Before, it asked for 3% more than it paid for 20 minutes and then sold at the ask, updated at most every 5 minutes. In replays of recent option quotes, this lost roughly half as much per trade, though it also traded more often. The bot ignores its own order when it works out the price, so it doesn't undercut itself, and it uses prices finer than nickels and dimes for options that are quoted in them.
 
 ### Removed
 
