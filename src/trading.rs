@@ -38,9 +38,8 @@ const MAX_SPREAD: f64 = 0.1_f64;
 const TRADE_INTERVAL: SignedDuration = SignedDuration::from_mins(5);
 
 // A sell follows the market more closely, since what the bot holds can lose value quickly. IBKR
-// frowns on changing orders much more often than they fill, so it still keeps its price for this
-// long, and until the price should change by at least this fraction.
-const SELL_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+// frowns on changing orders much more often than they fill, so a sell keeps its price until it
+// should change by at least this fraction.
 const MIN_SELL_CHANGE: f64 = 0.02_f64;
 
 // Fills and position changes arrive separately, so the bot waits this long after either, or after
@@ -317,15 +316,14 @@ fn plan_contract_steps(
         };
     };
 
-    // Otherwise, reprice it if it's had its price for long enough. Resize a sell right away, so it
-    // covers exactly what's held, but only resize a buy along with its price.
-    let (interval, min_change) = match side {
-        Side::Buy => (TRADE_INTERVAL, 0.0_f64),
-        Side::Sell => (SELL_INTERVAL, MIN_SELL_CHANGE * order.price),
-    };
-    let reprice = now >= order.priced_at + interval
-        && differs(limit, order.price)
-        && (limit - order.price).abs() >= min_change;
+    // Otherwise, reprice a buy if it's had its price for long enough, and a sell if its price is
+    // far enough off. Resize a sell right away, so it covers exactly what's held, but only resize a
+    // buy along with its price.
+    let reprice = differs(limit, order.price)
+        && match side {
+            Side::Buy => now >= order.priced_at + TRADE_INTERVAL,
+            Side::Sell => (limit - order.price).abs() >= MIN_SELL_CHANGE * order.price,
+        };
     let resize = side == Side::Sell && differs(quantity, order.remaining_quantity);
     if reprice || resize {
         vec![Step::Change {
@@ -520,7 +518,6 @@ async fn place_order(
             .broker
             .last_changes
             .insert(contract.contract_id, now);
-        shared_state.broker.order_requests += 1;
         let half_spread = shared_state
             .broker
             .quotes
@@ -579,7 +576,6 @@ async fn change_order(
         broker_state
             .last_changes
             .insert(order.contract.contract_id, now);
-        broker_state.order_requests += 1;
         order.half_spread = broker_state
             .quotes
             .get(&order.contract.contract_id)
@@ -639,7 +635,6 @@ async fn cancel_order(
         broker_state
             .last_changes
             .insert(order.contract.contract_id, Timestamp::now());
-        broker_state.order_requests += 1;
         if dry_run {
             remove_open_order(broker_state, order_id, None);
         }
@@ -957,7 +952,7 @@ mod tests {
             .contract
             .contract_id = 201_i32;
 
-        // Quote the stock at $100 for 3 minutes, and then at $99.
+        // Quote the stock at $100 and then at $99.
         let mut update = |second, stock| {
             let mut quote = Quote::default();
             quote.bid = Some(stock - 0.01_f64);
@@ -974,10 +969,8 @@ mod tests {
             update_valuations(&mut broker_state, picks(&daily_screen, now), now);
             broker_state.valuations[&101_i32].value
         };
-        for second in 0_i64..180_i64 {
-            assert_eq!(update(second, 100.0_f64), None);
-        }
-        assert!((update(180_i64, 99.0_f64).unwrap() - 2.5_f64).abs() < 1e-9_f64);
+        assert_eq!(update(0_i64, 100.0_f64), None);
+        assert!((update(1_i64, 99.0_f64).unwrap() - 2.5_f64).abs() < 1e-9_f64);
 
         // Forget it once it's no longer picked.
         update_valuations(&mut broker_state, &[], at(NOON));
@@ -1236,8 +1229,8 @@ mod tests {
     }
 
     #[test]
-    fn reprice_a_sell_sooner() {
-        // Have a sell open above the middle price, priced 30 seconds ago.
+    fn reprice_a_sell_that_is_far_enough_off() {
+        // Have a sell open above the middle price, priced a moment ago. Move it to the middle.
         let mut broker_state = account();
         hold(&mut broker_state, 101_i32, 2.0_f64);
         open(
@@ -1248,14 +1241,7 @@ mod tests {
             2.2_f64,
             2.0_f64,
         );
-        broker_state.open_orders.get_mut(&1_i32).unwrap().priced_at =
-            at("2026-12-17T11:59:30-05:00");
-
-        // Wait the full 30 seconds, and then move it to the middle.
-        assert_eq!(
-            plan_steps(&broker_state, &screen(&[]), at("2026-12-17T11:59:59-05:00")),
-            Vec::new(),
-        );
+        broker_state.open_orders.get_mut(&1_i32).unwrap().priced_at = at(NOON);
         assert_eq!(
             plan_steps(&broker_state, &screen(&[]), at(NOON)),
             vec![Step::Change {
@@ -1275,8 +1261,8 @@ mod tests {
 
     #[test]
     fn resize_a_sell_right_away() {
-        // Hold more than a sell priced a moment ago covers, as when a buy fills while it's being
-        // canceled.
+        // Hold more than a sell covers, as when a buy fills while it's being canceled, with the
+        // sell close to the right price.
         let mut broker_state = account();
         hold(&mut broker_state, 101_i32, 5.0_f64);
         open(
@@ -1284,10 +1270,9 @@ mod tests {
             1_i32,
             101_i32,
             Side::Sell,
-            2.3_f64,
+            2.03_f64,
             2.0_f64,
         );
-        broker_state.open_orders.get_mut(&1_i32).unwrap().priced_at = at(NOON);
 
         // Cover the rest without changing the price.
         assert_eq!(
@@ -1295,7 +1280,7 @@ mod tests {
             vec![Step::Change {
                 order_id: 1_i32,
                 remaining_quantity: 5.0_f64,
-                limit: 2.3_f64,
+                limit: 2.03_f64,
             }],
         );
     }

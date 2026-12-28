@@ -118,20 +118,6 @@ pub struct BrokerState {
 
     // What each option picked today is worth, keyed by contract ID
     pub valuations: BTreeMap<i32, Valuation>,
-
-    // How many times the bot has placed, changed, or canceled an order on this connection
-    pub order_requests: u32,
-
-    // How many of the bot's orders have finished with anything filled on this connection
-    pub filled_orders: u32,
-}
-
-impl BrokerState {
-    // Compute what IBKR calls the order efficiency ratio. IBKR may restrict accounts that stay
-    // above 20.
-    pub fn requests_per_fill(&self) -> f64 {
-        f64::from(self.order_requests) / (f64::from(self.filled_orders) + 1.0_f64)
-    }
 }
 
 // These details, reported by Interactive Brokers, describe one open Stockholm order.
@@ -309,8 +295,6 @@ pub fn initial_broker_state() -> BrokerState {
         refusals: BTreeMap::new(),
         last_changes: BTreeMap::new(),
         valuations: BTreeMap::new(),
-        order_requests: 0,
-        filled_orders: 0,
     }
 }
 
@@ -389,12 +373,11 @@ async fn run_control_step(
         let shared_state = connection_state.shared.read().await;
         let broker_state = &shared_state.broker;
         info!(
-            "Equity: {}; open orders: {}; order requests per fill: {:.1}",
+            "Equity: {}; open orders: {}",
             broker_state
                 .net_liquidation
                 .map_or_else(|| "unavailable".to_string(), |equity| equity.to_string()),
             format_open_orders(&broker_state.open_orders),
-            broker_state.requests_per_fill(),
         );
     }
 
@@ -851,7 +834,7 @@ async fn update_open_order(shared_state: &RwLock<SharedState>, data: &OrderData)
 async fn update_order_status(shared_state: &RwLock<SharedState>, status: &OrderStatus) {
     let broker_state = &mut shared_state.write().await.broker;
     let contract_id = if status.status.is_terminal() {
-        // Forget the order, noting whether any of it was filled.
+        // Forget the order, noting whether IBKR refused it.
         let Some(order) = remove_open_order(
             broker_state,
             status.order_id,
@@ -859,9 +842,6 @@ async fn update_order_status(shared_state: &RwLock<SharedState>, status: &OrderS
         ) else {
             return;
         };
-        if status.status == OrderStatusKind::Filled || status.filled > 0.0_f64 {
-            broker_state.filled_orders += 1;
-        }
         if status.status != OrderStatusKind::Filled {
             record_refusal(broker_state, &order);
         }

@@ -1,10 +1,8 @@
 use jiff::{SignedDuration, Timestamp};
 use std::collections::VecDeque;
 
-// An option's value is based on its price and its stock's over this long. There's no value until
-// there are prices from at least the shorter duration ago.
+// An option's value is based on its price and its stock's over this long.
 const WINDOW: SignedDuration = SignedDuration::from_mins(5);
-const MIN_WINDOW: SignedDuration = SignedDuration::from_mins(3);
 
 // This estimates what an option is worth from how its stock has moved. Many options' quotes lag
 // their stock's by several seconds, so the estimate says where the option's price is likely to go.
@@ -50,12 +48,8 @@ impl Valuation {
         }
 
         // Estimate the value from the prices before this one.
-        let averages = self
-            .samples
-            .front()
-            .filter(|sample| sample.at <= now - MIN_WINDOW)
-            .and_then(|_| self.averages());
-        self.value = averages
+        self.value = self
+            .averages()
             .zip(stock)
             .zip(delta)
             .map(|(((average_option, average_stock), stock), delta)| {
@@ -103,16 +97,13 @@ mod tests {
     }
 
     #[test]
-    fn follow_the_stock_once_there_are_enough_prices() {
-        // Wait for 3 minutes of prices, even if the stock moves.
+    fn follow_the_stock() {
+        // Know nothing without earlier prices. Then add half of the stock's move to the option's
+        // average price.
         let mut valuation = Valuation::default();
-        for second in 0_i64..180_i64 {
-            assert_eq!(update(&mut valuation, second, 100.0_f64), None);
-        }
-
-        // Then add half of the stock's move to the option's average price.
-        assert_eq!(update(&mut valuation, 180_i64, 100.0_f64), Some(2.0_f64));
-        assert_eq!(update(&mut valuation, 181_i64, 100.5_f64), Some(2.25_f64));
+        assert_eq!(update(&mut valuation, 0_i64, 100.0_f64), None);
+        assert_eq!(update(&mut valuation, 1_i64, 100.0_f64), Some(2.0_f64));
+        assert_eq!(update(&mut valuation, 2_i64, 100.5_f64), Some(2.25_f64));
     }
 
     #[test]
@@ -134,10 +125,8 @@ mod tests {
     fn know_nothing_without_every_input() {
         // Confirm there's no value while the stock's price or the delta is missing.
         let mut valuation = Valuation::default();
-        for second in 0_i64..200_i64 {
-            update(&mut valuation, second, 100.0_f64);
-        }
-        let now = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(200);
+        update(&mut valuation, 0_i64, 100.0_f64);
+        let now = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(1);
         valuation.update(now, Some(2.0_f64), None, Some(0.5_f64));
         assert_eq!(valuation.value, None);
         valuation.update(now, Some(2.0_f64), Some(100.0_f64), None);
