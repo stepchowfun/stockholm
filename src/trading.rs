@@ -142,8 +142,8 @@ pub fn picks(daily_screen: &DailyScreen, now: Timestamp) -> &[Mover] {
         .map_or(&[], |result| &result.movers)
 }
 
-// Log how much of each pick's option the bot can afford at the price the screen saw, which explains
-// why it might not trade one.
+// Log how much of each pick's option the bot can afford halfway between the bid and the ask the
+// screen saw, which explains why it might not trade one.
 pub fn log_picks(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Timestamp) {
     let picks = picks(daily_screen, now);
     let Some(budget) = budget_per_pick(broker_state, picks) else {
@@ -267,8 +267,8 @@ fn plan_steps(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Times
 }
 
 // Plan the steps to one open order for a contract, on the given side and with the given quantity
-// and price, or to none if there's no side. If the quantity and price aren't known, as before the
-// first quote arrives, any order on the right side stays as it is.
+// and price, or to none if there's no side. If the quantity and price aren't known, as when there's
+// no quote for an option the bot holds, any order on the right side stays as it is.
 fn plan_contract_steps(
     broker_state: &BrokerState,
     contract: &Contract,

@@ -147,8 +147,8 @@ pub struct BrokerOrder {
     // connection
     pub priced_at: Timestamp,
 
-    // Half the distance between the bid and what others asked when the bot set the limit price, if
-    // it's known
+    // Half the distance between what others bid and asked when the bot set the limit price, if it's
+    // known
     pub half_spread: Option<f64>,
 
     // Whether the bot has asked to cancel the order
@@ -360,8 +360,8 @@ async fn fetch_orders(
     Ok(())
 }
 
-// Run one control-loop step: log the bot's status, stream quotes for every contract the bot trades,
-// start the daily screen if it's due, and trade.
+// Run one control-loop step: log the bot's status, stream quotes for every contract that needs
+// them, start the daily screen if it's due, and trade.
 async fn run_control_step(
     client: &Arc<Client>,
     screen_args: &screen::Args,
@@ -381,7 +381,7 @@ async fn run_control_step(
         );
     }
 
-    // Keep a quote stream for every contract the bot trades.
+    // Keep a quote stream for every contract that needs one.
     let picks = trading::picks(&daily_screen.borrow(), Timestamp::now()).to_vec();
     reconcile_quote_streams(client, connection_state, &picks).await?;
 
@@ -435,9 +435,9 @@ fn format_open_orders(open_orders: &BTreeMap<i32, BrokerOrder>) -> String {
     format!("[{open_orders}]")
 }
 
-// Start and stop quote streams so there's one for every contract picked, held, or with an open
-// order, after collecting the streams that ended. A stream that ended unexpectedly starts again
-// after a delay, if it's still needed.
+// Start and stop quote streams so there's one for every contract that needs quotes, after
+// collecting the streams that ended. A stream that ended unexpectedly starts again after a delay,
+// if it's still needed.
 async fn reconcile_quote_streams(
     client: &Arc<Client>,
     connection_state: &mut ConnectionState,
