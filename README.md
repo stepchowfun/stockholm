@@ -35,7 +35,7 @@ Use the `run` subcommand to start the trading bot:
 stockholm run
 ```
 
-Each weekday morning, the bot screens the market for the biggest movers and picks an option that bets against each move. For the rest of the day, it acts like a market maker in those options: it tries to buy each one at the bid and sell it for a bit more, over and over. It stops buying and sells what it holds shortly before the market closes. The bot sells every option position in the account, so don't hold options of your own in an account it trades. Use `--dry-run` to log the orders instead of sending them.
+Each weekday morning, the bot screens the market for the biggest movers and picks an option that bets against each move. For the rest of the day, it acts like a market maker in those options: it tries to buy each one when it looks cheap and sell it for a bit more, over and over. It stops buying and sells what it holds shortly before the market closes. The bot sells every option position in the account, so don't hold options of your own in an account it trades. Use `--dry-run` to log the orders instead of sending them.
 
 While it runs, the bot serves a status page at `127.0.0.1:8000` by default. To view the page of a bot on a remote server, forward the port over SSH and open `http://localhost:8000`:
 

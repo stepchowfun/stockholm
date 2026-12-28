@@ -361,10 +361,10 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
         None => "<p>Unknown until the initial snapshot completes.</p>".to_string(),
     };
 
-    // List each streamed contract's quote, with the spread when both sides are known and when the
-    // latest update arrived.
+    // List each streamed contract's quote, with the spread when both sides are known, what the bot
+    // thinks it's worth, if anything, and when the latest update arrived.
     let quotes = render_table(
-        &["Symbol", "Bid", "Ask", "Spread", "Last", "Updated"],
+        &["Symbol", "Bid", "Ask", "Spread", "Last", "Value", "Updated"],
         broker_state
             .quotes
             .values()
@@ -379,6 +379,11 @@ fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) ->
                         _ => String::new(),
                     },
                     format_price(quote.last),
+                    broker_state
+                        .valuations
+                        .get(&quoted.contract.contract_id)
+                        .and_then(|valuation| valuation.value)
+                        .map_or_else(String::new, |value| format!("{value:.2}")),
                     quoted.updated_at.map_or_else(
                         || "Never".to_string(),
                         |updated_at| format_past_timestamp(updated_at, now),
@@ -693,6 +698,7 @@ mod tests {
                 filled_quantity: 1.0,
                 remaining_quantity: 2.0,
                 priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                half_spread: None,
                 canceling: false,
             },
         )]);
@@ -899,6 +905,7 @@ mod tests {
                 "          <td>None</td>\n",
                 "          <td></td>\n",
                 "          <td>None</td>\n",
+                "          <td></td>\n",
                 "          <td>{} (1m 3s ago)</td>",
             ),
             time_element("2026-12-12T15:31:00Z", "2026-12-12 10:31:00 -05:00"),
@@ -1065,8 +1072,14 @@ mod tests {
 
     #[test]
     fn render_spread() {
-        // Confirm a two-sided quote shows its spread.
+        // Confirm a two-sided quote shows its spread and what the contract is worth.
         let mut shared_state = example_state();
+        shared_state
+            .broker
+            .valuations
+            .entry(102_i32)
+            .or_default()
+            .value = Some(99.875_f64);
         shared_state
             .broker
             .quotes
@@ -1076,7 +1089,12 @@ mod tests {
             .ask = Some(99.75_f64);
         let html = render_with_state(&shared_state, &time("2026-12-12T10:32:00-05:00[-05:00]"));
 
-        assert!(html.contains(concat!("<td>99.75</td>\n", "          <td>0.25</td>")));
+        assert!(html.contains(concat!(
+            "<td>99.75</td>\n",
+            "          <td>0.25</td>\n",
+            "          <td>None</td>\n",
+            "          <td>99.88</td>",
+        )));
     }
 
     #[test]
@@ -1130,6 +1148,7 @@ mod tests {
                 filled_quantity: 0.0,
                 remaining_quantity: 1.0,
                 priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                half_spread: None,
                 canceling: false,
             },
         );
