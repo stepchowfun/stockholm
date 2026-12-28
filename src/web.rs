@@ -693,6 +693,7 @@ mod tests {
                 filled_quantity: 1.0,
                 remaining_quantity: 2.0,
                 priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                half_spread: None,
                 canceling: false,
             },
         )]);
@@ -1130,6 +1131,7 @@ mod tests {
                 filled_quantity: 0.0,
                 remaining_quantity: 1.0,
                 priced_at: "2026-12-12T15:30:00Z".parse().unwrap(),
+                half_spread: None,
                 canceling: false,
             },
         );
