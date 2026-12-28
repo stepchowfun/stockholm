@@ -1,7 +1,7 @@
 use crate::{
     SMART_EXCHANGE, connection,
     daily_screen::{self, DailyScreen},
-    screen::{self, Mover},
+    screen::{self, Mover, each_option},
     trading::{self, ORDER_REF_PREFIX},
     valuation::Valuation,
     web,
@@ -532,11 +532,7 @@ fn quote_contracts(
         .filter(|(_, holding)| holding.quantity.abs() > 0.0_f64)
         .map(|(_, holding)| &holding.contract)
         .chain(open_orders.values().map(|order| &order.contract))
-        .chain(
-            picks
-                .iter()
-                .flat_map(|mover| [&mover.contract, &mover.option.contract]),
-        )
+        .chain(each_option(picks).flat_map(|(mover, option)| [&mover.contract, &option.contract]))
         .map(|contract| (contract.contract_id, smart_routed(contract)))
         .collect()
 }
@@ -1082,7 +1078,7 @@ mod tests {
         let picks = [Mover {
             contract: contract("TSLA", 106_i32),
             quote: Quote::default(),
-            option,
+            options: vec![option],
         }];
         let contracts = quote_contracts(&picks, Some(&positions), &open_orders);
         assert_eq!(

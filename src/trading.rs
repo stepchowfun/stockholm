@@ -5,7 +5,7 @@ use crate::{
         BrokerOrder, BrokerState, Holding, QuotedContract, SharedState, Side, contract_name,
         remove_open_order, smart_routed,
     },
-    screen::Mover,
+    screen::{Mover, each_option},
 };
 use ibapi::{
     Client,
@@ -24,7 +24,7 @@ use uuid::Uuid;
 // The bot's orders carry references with this prefix, which tells them apart from other orders.
 pub const ORDER_REF_PREFIX: &str = "stockholm:";
 
-// The day's picks share this fraction of the account's equity equally.
+// The day's options share this fraction of the account's equity equally.
 const BUDGET: f64 = 0.4_f64;
 
 // The bot bids for an option only when it's worth at least this much more than its price, as a
@@ -142,33 +142,32 @@ pub fn picks(daily_screen: &DailyScreen, now: Timestamp) -> &[Mover] {
         .map_or(&[], |result| &result.movers)
 }
 
-// Log how much of each pick's option the bot can afford halfway between the bid and the ask the
-// screen saw, which explains why it might not trade one.
+// Log how much of each option the bot can afford halfway between the bid and the ask the screen
+// saw, which explains why it might not trade one.
 pub fn log_picks(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Timestamp) {
     let picks = picks(daily_screen, now);
-    let Some(budget) = budget_per_pick(broker_state, picks) else {
+    let Some(budget) = budget_per_option(broker_state, picks) else {
         return;
     };
-    for pick in picks {
-        let price = f64::midpoint(pick.option.bid, pick.option.ask);
+    for (pick, option) in each_option(picks) {
+        let price = f64::midpoint(option.bid, option.ask);
         info!(
             "The bot can afford {} of the {} {} at ${price:.2}, with a budget of ${budget:.2}.",
             affordable_quantity(budget, price),
             pick.contract.symbol,
-            pick.option.name(),
+            option.name(),
         );
     }
 }
 
-// Update what each pick's option is worth, and forget the options that are no longer picked.
+// Update what each option picked is worth, and forget the options that are no longer picked.
 fn update_valuations(broker_state: &mut BrokerState, picks: &[Mover], now: Timestamp) {
     let mut valuations = mem::take(&mut broker_state.valuations);
-    broker_state.valuations = picks
-        .iter()
-        .map(|pick| {
+    broker_state.valuations = each_option(picks)
+        .map(|(pick, option)| {
             // Leave the bot's own order out of the option's price. The stock's bid and ask can
             // cross for a moment, since they arrive separately, but the middle is still good.
-            let contract_id = pick.option.contract.contract_id;
+            let contract_id = option.contract.contract_id;
             let option = broker_state.quotes.get(&contract_id);
             let stock = broker_state.quotes.get(&pick.contract.contract_id);
             let mut valuation = valuations.remove(&contract_id).unwrap_or_default();
@@ -205,9 +204,8 @@ fn plan_steps(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Times
 
     // Consider every option that's picked, held, or being traded.
     let picks = picks(daily_screen, now);
-    let picked = picks
-        .iter()
-        .map(|pick| (pick.option.contract.contract_id, &pick.option.contract))
+    let picked = each_option(picks)
+        .map(|(_, option)| (option.contract.contract_id, &option.contract))
         .collect::<BTreeMap<_, _>>();
     let held = positions
         .iter()
@@ -223,7 +221,7 @@ fn plan_steps(broker_state: &BrokerState, daily_screen: &DailyScreen, now: Times
         .collect::<BTreeMap<_, _>>();
 
     // Plan the steps for each one.
-    let budget = budget_per_pick(broker_state, picks);
+    let budget = budget_per_option(broker_state, picks);
     contracts
         .into_iter()
         .filter(|(contract_id, _)| {
@@ -355,9 +353,9 @@ fn market_open(sell_at: DateTime, now: Timestamp) -> bool {
         && (now.date().to_datetime(USUAL_OPEN_TIME)..sell_at + SELLING_DURATION).contains(&now)
 }
 
-// Divide the budget equally among the picks, if the account's equity is known.
-fn budget_per_pick(broker_state: &BrokerState, picks: &[Mover]) -> Option<f64> {
-    let count = u32::try_from(picks.len()).ok()?;
+// Divide the budget equally among the options picked, if the account's equity is known.
+fn budget_per_option(broker_state: &BrokerState, picks: &[Mover]) -> Option<f64> {
+    let count = u32::try_from(each_option(picks).count()).ok()?;
     Some(broker_state.net_liquidation? * BUDGET / f64::from(count))
 }
 
@@ -688,7 +686,7 @@ mod tests {
     };
     use crate::{
         daily_screen::{DailyScreen, ScreenResult},
-        options::tests::quoted_put,
+        options::{QuotedOption, tests::quoted_put},
         run::{
             BrokerOrder, BrokerState, Holding, QuotedContract, Side, initial_broker_state,
             smart_routed,
@@ -725,18 +723,17 @@ mod tests {
             last_success: Some(ScreenResult {
                 at: "2026-12-17T11:00:00-05:00[-05:00]".parse().unwrap(),
                 sell_at: "2026-12-17T15:30:00-05:00[-05:00]".parse().unwrap(),
-                movers: contract_ids
-                    .iter()
-                    .map(|&contract_id| {
-                        let mut quoted = quoted_put("A", 1.9_f64, 2.1_f64);
-                        quoted.contract = option(contract_id);
-                        Mover {
-                            contract: Contract::stock("A").build(),
-                            quote: Quote::default(),
-                            option: quoted,
-                        }
-                    })
-                    .collect(),
+                movers: vec![Mover {
+                    contract: Contract::stock("A").build(),
+                    quote: Quote::default(),
+                    options: contract_ids
+                        .iter()
+                        .map(|&contract_id| QuotedOption {
+                            contract: option(contract_id),
+                            ..quoted_put("A", 1.9_f64, 2.1_f64)
+                        })
+                        .collect(),
+                }],
                 skipped: Vec::new(),
             }),
             ..DailyScreen::default()
@@ -836,8 +833,8 @@ mod tests {
 
     #[test]
     fn buy_each_cheap_pick_with_an_equal_share() {
-        // Share 40% of $10,000 between two picks and then four, bidding halfway between the bid and
-        // the ask. At $200 a contract, $2,000 buys 10 contracts and $1,000 buys 5.
+        // Share 40% of $10,000 between two options and then four, bidding halfway between the bid
+        // and the ask. At $200 a contract, $2,000 buys 10 contracts and $1,000 buys 5.
         let four = [101_i32, 102_i32, 103_i32, 104_i32];
         let mut broker_state = account();
         value(&mut broker_state, &four, 2.1_f64);

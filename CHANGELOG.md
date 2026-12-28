@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-28
+
+### Changed
+
+- The bot trades both a call and a put on each stock its daily screen picks, instead of only the option that bets against the stock's move. Both need tight enough spreads. In replays of recent option quotes, this made the daily results steadier without clearly changing the average.
+- The screen lists one gainer and one loser by default, instead of two of each, so the bot still trades four options with the same budget for each. It looks at as many candidates as before.
+
 ## [0.5.3] - 2026-12-28
 
 ### Added

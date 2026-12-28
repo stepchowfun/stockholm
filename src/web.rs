@@ -2,7 +2,7 @@ use crate::{
     TIMESTAMP_FORMAT,
     daily_screen::DailyScreen,
     run::{SharedState, contract_name},
-    screen::{Mover, SkippedMover},
+    screen::{Mover, SkippedMover, each_option},
 };
 use axum::{Router, extract::State, response::Html, routing::get};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
@@ -527,8 +527,8 @@ fn render_daily_screen(daily_screen: &DailyScreen, now: &ZonedDateTime) -> Strin
     html
 }
 
-// Build a table of movers, with their prices, change, the option that bets against the move, and
-// its spread.
+// Build a table of the movers' options, with each stock's prices and change and each option's
+// spread.
 fn render_movers(movers: &[Mover]) -> String {
     render_table(
         &[
@@ -539,9 +539,8 @@ fn render_movers(movers: &[Mover]) -> String {
             "Option",
             "Spread",
         ],
-        movers
-            .iter()
-            .map(|mover| {
+        each_option(movers)
+            .map(|(mover, option)| {
                 let price = |price: Option<f64>| {
                     price.map_or_else(|| "Unknown".to_string(), |price| format!("{price:.2}"))
                 };
@@ -552,8 +551,8 @@ fn render_movers(movers: &[Mover]) -> String {
                     mover
                         .change_percent()
                         .map_or_else(|| "Unknown".to_string(), |change| format!("{change:+.2}%")),
-                    escape(&mover.option.name()),
-                    format!("{:.1}%", mover.option.spread_percent()),
+                    escape(&option.name()),
+                    format!("{:.1}%", option.spread_percent()),
                 ]
             })
             .collect(),
@@ -733,7 +732,7 @@ mod tests {
         Mover {
             contract: Contract::stock("A&B").build(),
             quote,
-            option: quoted_put("A&B", 1.9_f64, 2.1_f64),
+            options: vec![quoted_put("A&B", 1.9_f64, 2.1_f64)],
         }
     }
 
