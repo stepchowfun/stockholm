@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-29
+
+### Added
+
+- The screen has a new `--min-option-price` option, which skips stocks whose call or put costs less than that. It's $3 by default, for the bot too, because fees and price increments take a bigger share of cheaper options. The bot may find only one stock to trade, or none, on days when the biggest movers all have cheap options.
+
 ## [0.5.4] - 2026-12-28
 
 ### Changed
