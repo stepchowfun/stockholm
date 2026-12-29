@@ -39,7 +39,7 @@ const COMMON_STOCK: &str = "inc:CORP";
 const MAX_SCAN_ROWS: u16 = 50;
 
 // Scan for this many candidates for each mover wanted, since some are skipped for their options'
-// spreads. Looking further would turn up stocks that barely moved.
+// prices or spreads. Looking further would turn up stocks that barely moved.
 const CANDIDATES_PER_MOVER: u16 = 6;
 
 // Check this many candidates at once in each direction, to stay within IBKR's limit of 100
@@ -53,12 +53,14 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // These defaults list one gainer and one loser, excluding penny stocks, thin trading, options
-// that are unusually expensive for the stock, thinly traded options, and options with wide spreads.
+// that are unusually expensive for the stock, thinly traded options, options so cheap that fees and
+// price increments eat up any gains, and options with wide spreads.
 const DEFAULT_COUNT: u16 = 1;
 const DEFAULT_MIN_PRICE: f64 = 10.0_f64;
 const DEFAULT_MIN_AVERAGE_VOLUME: u64 = 1_000_000;
 const DEFAULT_MAX_IV_RANK: f64 = 80.0_f64;
 const DEFAULT_MIN_AVERAGE_OPTION_VOLUME: u64 = 50_000;
+const DEFAULT_MIN_OPTION_PRICE: f64 = 3.0_f64;
 const DEFAULT_MAX_OPTION_SPREAD: f64 = 10.0_f64;
 
 // These arguments say how many movers to find in each direction and which stocks qualify.
@@ -89,8 +91,12 @@ pub struct Args {
     #[arg(long, default_value_t = DEFAULT_MIN_AVERAGE_OPTION_VOLUME)]
     pub min_average_option_volume: u64,
 
-    /// Maximum bid-ask spread, as a percentage of the midpoint, of the stock's call and put. Each
-    /// is about a week from expiring and at about the stock's price.
+    /// Minimum price in dollars, halfway between the bid and the ask, of the stock's call and put.
+    /// Each is about a week from expiring and at about the stock's price.
+    #[arg(long, default_value_t = DEFAULT_MIN_OPTION_PRICE, value_parser = parse_nonnegative_f64)]
+    pub min_option_price: f64,
+
+    /// Maximum bid-ask spread, as a percentage of the midpoint, of the stock's call and put.
     #[arg(
         long,
         default_value_t = DEFAULT_MAX_OPTION_SPREAD,
@@ -108,6 +114,7 @@ impl Default for Args {
             min_average_volume: DEFAULT_MIN_AVERAGE_VOLUME,
             max_iv_rank: DEFAULT_MAX_IV_RANK,
             min_average_option_volume: DEFAULT_MIN_AVERAGE_OPTION_VOLUME,
+            min_option_price: DEFAULT_MIN_OPTION_PRICE,
             max_option_spread: DEFAULT_MAX_OPTION_SPREAD,
         }
     }
@@ -208,7 +215,7 @@ pub async fn screen(client: &Client, args: &Args) -> Result<Screen, Box<dyn Erro
     // Keep the biggest movers in each direction whose options qualify. If IBKR doesn't answer for
     // one of them, the whole screen fails, rather than a lower-ranked stock taking its place.
     let count = usize::from(args.count);
-    let check = |contract| check_candidate(client, contract, args.max_option_spread);
+    let check = |contract| check_candidate(client, contract, args);
     let ((gainers, skipped_gainers), (losers, skipped_losers)) = tokio::try_join!(
         select_movers(gainers, count, check),
         select_movers(losers, count, check),
@@ -336,14 +343,14 @@ async fn select_movers<E, F: Future<Output = Result<Result<Mover, SkippedMover>,
     Ok((movers, skipped))
 }
 
-// Snapshot a candidate's market data and check that its options have tight enough spreads. If IBKR
-// doesn't answer, say why instead of skipping the candidate.
+// Snapshot a candidate's market data and check that its options qualify under the arguments. If
+// IBKR doesn't answer, say why instead of skipping the candidate.
 async fn check_candidate(
     client: &Client,
     contract: Contract,
-    max_option_spread: f64,
+    args: &Args,
 ) -> Result<Result<Mover, SkippedMover>, String> {
-    match find_mover(client, &contract, max_option_spread).await {
+    match find_mover(client, &contract, args).await {
         Ok(mover) => Ok(Ok(mover)),
         Err(Failure::Unsuitable(reason)) => Ok(Err(SkippedMover {
             symbol: contract.symbol,
@@ -355,12 +362,9 @@ async fn check_candidate(
     }
 }
 
-// Snapshot a stock's market data and find its call and its put, requiring tight enough spreads.
-async fn find_mover(
-    client: &Client,
-    contract: &Contract,
-    max_option_spread: f64,
-) -> Result<Mover, Failure> {
+// Snapshot a stock's market data and find its call and its put, requiring both to qualify under the
+// arguments.
+async fn find_mover(client: &Client, contract: &Contract, args: &Args) -> Result<Mover, Failure> {
     // Snapshot the stock's market data, since choosing a strike takes its price.
     let ticks = client
         .market_data(contract)
@@ -372,11 +376,11 @@ async fn find_mover(
         .last
         .ok_or_else(|| Failure::Unsuitable("its price is unknown".to_owned()))?;
 
-    // Find the options and check their spreads.
+    // Find the options and check their prices and spreads.
     let options = try_join_all(
         [OptionRight::Call, OptionRight::Put].map(|right| async move {
             let option = options::find_option(client, contract, price, right).await?;
-            require_tight_spread(option, max_option_spread).map_err(Failure::Unsuitable)
+            require_qualified(option, args).map_err(Failure::Unsuitable)
         }),
     )
     .await?;
@@ -388,20 +392,29 @@ async fn find_mover(
     })
 }
 
-// Accept an option if its spread is at most the maximum, or say how wide it is.
-fn require_tight_spread(
-    option: QuotedOption,
-    max_option_spread: f64,
-) -> Result<QuotedOption, String> {
-    let spread = option.spread_percent();
-    if spread <= max_option_spread {
-        Ok(option)
-    } else {
-        Err(format!(
-            "the {} has a {spread:.1}% spread, over the {max_option_spread}% maximum",
+// Accept an option if its price and spread qualify under the arguments, or say why they don't.
+fn require_qualified(option: QuotedOption, args: &Args) -> Result<QuotedOption, String> {
+    // Require a high enough price.
+    let price = f64::midpoint(option.bid, option.ask);
+    let min_price = args.min_option_price;
+    if price < min_price {
+        return Err(format!(
+            "the {} costs ${price:.2}, under the ${min_price:.2} minimum",
             option.name(),
-        ))
+        ));
     }
+
+    // Require a tight enough spread.
+    let spread = option.spread_percent();
+    let max_spread = args.max_option_spread;
+    if spread > max_spread {
+        return Err(format!(
+            "the {} has a {spread:.1}% spread, over the {max_spread}% maximum",
+            option.name(),
+        ));
+    }
+
+    Ok(option)
 }
 
 // Format the movers as a table under a heading, with a dash for each unknown figure.
@@ -467,7 +480,7 @@ fn format_skipped(skipped: &[SkippedMover]) -> String {
 mod tests {
     use super::{
         Args, Mover, SkippedMover, change_percent, format_movers, format_skipped,
-        require_tight_spread, scanner_subscription, select_movers,
+        require_qualified, scanner_subscription, select_movers,
     };
     use crate::options::tests::quoted_put;
     use clap::Parser;
@@ -512,13 +525,14 @@ mod tests {
         assert_eq!(cli.args.min_average_volume, 1_000_000);
         assert!((cli.args.max_iv_rank - 80.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 50_000);
+        assert!((cli.args.min_option_price - 3.0_f64).abs() < f64::EPSILON);
         assert!((cli.args.max_option_spread - 10.0_f64).abs() < f64::EPSILON);
     }
 
     #[test]
     fn validate_args() {
-        // Confirm the count must fit in one scan, the price, option volume, and option spread can't
-        // be negative, and the IV rank is from 0 to 100.
+        // Confirm the count must fit in one scan, the prices, volumes, and option spread can't be
+        // negative, and the IV rank is from 0 to 100.
         let cli = TestCli::try_parse_from([
             "screen",
             "--count",
@@ -531,6 +545,8 @@ mod tests {
             "100",
             "--min-average-option-volume",
             "0",
+            "--min-option-price",
+            "0",
             "--max-option-spread",
             "200",
         ])
@@ -539,6 +555,7 @@ mod tests {
         assert_eq!(cli.args.count, 50);
         assert!((cli.args.max_iv_rank - 100.0_f64).abs() < f64::EPSILON);
         assert_eq!(cli.args.min_average_option_volume, 0);
+        assert!(cli.args.min_option_price.abs() < f64::EPSILON);
         assert!((cli.args.max_option_spread - 200.0_f64).abs() < f64::EPSILON);
         assert!(TestCli::try_parse_from(["screen", "--count", "0"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--count", "51"]).is_err());
@@ -547,6 +564,7 @@ mod tests {
         assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "-1"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--max-iv-rank", "101"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--min-average-option-volume", "-1"]).is_err());
+        assert!(TestCli::try_parse_from(["screen", "--min-option-price", "-1"]).is_err());
         assert!(TestCli::try_parse_from(["screen", "--max-option-spread", "-1"]).is_err());
     }
 
@@ -681,15 +699,27 @@ mod tests {
     }
 
     #[test]
-    fn skip_wide_spreads() {
-        // Confirm a spread at the maximum is accepted and a wider one is described.
+    fn skip_cheap_options_and_wide_spreads() {
+        // Confirm a price at the minimum and a spread at the maximum are accepted, and that a lower
+        // price and a wider spread are described.
         let option = quoted_put("NVDA", 3.0_f64, 5.0_f64);
+        let check = |min_option_price, max_option_spread| {
+            require_qualified(
+                option.clone(),
+                &Args {
+                    min_option_price,
+                    max_option_spread,
+                    ..Args::default()
+                },
+            )
+        };
+        assert_eq!(check(4.0_f64, 50.0_f64), Ok(option.clone()));
         assert_eq!(
-            require_tight_spread(option.clone(), 50.0_f64),
-            Ok(option.clone()),
+            check(4.5_f64, 50.0_f64),
+            Err("the 2026-12-18 $110 put costs $4.00, under the $4.50 minimum".to_owned()),
         );
         assert_eq!(
-            require_tight_spread(option, 12.5_f64),
+            check(4.0_f64, 12.5_f64),
             Err("the 2026-12-18 $110 put has a 50.0% spread, over the 12.5% maximum".to_owned()),
         );
     }
