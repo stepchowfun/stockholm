@@ -460,7 +460,7 @@ fn format_movers(movers: &[Mover]) -> String {
 
 // Compute the percentage change from a previous close to a later price.
 fn change_percent(previous_close: f64, price: f64) -> Option<f64> {
-    (previous_close > 0.0_f64).then(|| (price / previous_close - 1.0_f64) * 100.0_f64)
+    (previous_close > 0.0_f64).then_some((price / previous_close - 1.0_f64) * 100.0_f64)
 }
 
 // Format the stocks skipped, each with why.
