@@ -76,7 +76,7 @@ impl Valuation {
             .fold((0.0_f64, 0.0_f64), |(options, stocks), sample| {
                 (options + sample.option, stocks + sample.stock)
             });
-        (count > 0.0_f64).then(|| (options / count, stocks / count))
+        (count > 0.0_f64).then_some((options / count, stocks / count))
     }
 }
 

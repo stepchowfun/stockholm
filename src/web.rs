@@ -337,10 +337,6 @@ fn render_summary(connected: bool, history: &ConnectionHistory, now: &ZonedDateT
 
 // Build the HTML for the details of the current connection. Its maps are ordered by ID, so each
 // table lists its rows by contract ID or order ID.
-#[allow(
-    clippy::too_many_lines,
-    reason = "The tables are built side by side so the page's sections read in order."
-)]
 fn render_connection_details(shared_state: &SharedState, now: &ZonedDateTime) -> String {
     // List the positions, which are unknown until the initial snapshot completes. Text that comes
     // from outside the program, such as symbols, is escaped in every table.
